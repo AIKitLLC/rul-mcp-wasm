@@ -14,6 +14,9 @@
 //! - `guest_alloc(len) -> ptr`: (re)size the shared scratch buffer and
 //!   return its offset. The host writes input bytes there, then calls
 //!   `guest_register` / `guest_execute`, which read from the scratch.
+//!   Returns `ALLOC_REFUSED` (`u32::MAX`) when the host's memory cap
+//!   refuses the growth — deliberately NOT a trap, so no guest lock is
+//!   ever held across one (see `ALLOC_REFUSED`).
 //! - `guest_register(fn_id, len) -> i32`: scratch holds `len` bytes of
 //!   UTF-8 `.rls` source. Returns 0 on success, else:
 //!   1 = assemble error, 2 = capability rejected (declared mask is not
@@ -45,12 +48,35 @@ fn set_last_error(code: i32) {
     *LAST_ERROR.lock().unwrap() = code;
 }
 
+/// Returned by `guest_alloc` when the guest's memory cannot grow to
+/// the requested size (the host's `ResourceLimiter` refused the growth
+/// past the memory cap). The host's follow-up `memory.write` to this
+/// offset fails cleanly with a host-side error — the point is that the
+/// refusal happens WITHOUT a wasm trap: a trap aborts the call without
+/// dropping Mutex guards, so a trap taken while a guest lock is held
+/// would leave that lock held forever and poison every later call
+/// (observed in the issue #3 calibration: after a fuel trap, the next
+/// `guest_register` panicked on the still-held PROGRAMS lock).
+pub const ALLOC_REFUSED: u32 = u32::MAX;
+
 /// (Re)size the shared scratch buffer; returns its offset in memory.
+///
+/// Growth is fallible (`try_reserve_exact`): if the runtime refuses to
+/// grow linear memory past the cap, this returns `ALLOC_REFUSED`
+/// instead of trapping inside the allocator while the SCRATCH lock is
+/// held (see `ALLOC_REFUSED`).
 #[no_mangle]
 pub extern "C" fn guest_alloc(len: u32) -> u32 {
+    let len = len as usize;
     let mut scratch = SCRATCH.lock().unwrap();
-    if scratch.len() < len as usize {
-        scratch.resize(len as usize, 0);
+    if scratch.len() < len {
+        let extra = len.saturating_sub(scratch.capacity());
+        if extra > 0 && scratch.try_reserve_exact(extra).is_err() {
+            return ALLOC_REFUSED;
+        }
+        // Capacity is now reserved, so this resize cannot allocate
+        // and therefore cannot trap.
+        scratch.resize(len, 0);
     }
     scratch.as_mut_ptr() as u32
 }
@@ -86,6 +112,17 @@ pub extern "C" fn guest_register(fn_id: u32, len: u32) -> i32 {
 }
 
 /// Execute the cached program `fn_id` over the f64 frame in the scratch.
+///
+/// Trap survival (issue #3): NO guest lock is held while the program
+/// runs. A wasm trap (fuel exhaustion, memory refusal inside the
+/// engine) aborts the call without dropping Mutex guards, so holding
+/// PROGRAMS across `execute_tier2_fused` would leave it locked forever
+/// and poison the whole guest — every later register/execute would
+/// panic on the contended lock. Instead the program is CLONED out of
+/// the cache and the guard dropped before execution. The clone costs
+/// O(program size) per execute; programs are small bytecode (the frame
+/// and arena data dominate real work), and it buys a store that
+/// survives any trap the sandbox can produce.
 #[no_mangle]
 pub extern "C" fn guest_execute(fn_id: u32, len: u32) -> f64 {
     set_last_error(0);
@@ -96,18 +133,32 @@ pub extern "C" fn guest_execute(fn_id: u32, len: u32) -> f64 {
             set_last_error(2);
             return f64::NAN;
         }
+        // Fallible copy out of the scratch: an allocation refusal here
+        // must surface as an execution error, not a trap taken while
+        // the SCRATCH lock is held (see guest_alloc / ALLOC_REFUSED).
+        let mut bytes: Vec<u8> = Vec::new();
+        if bytes.try_reserve_exact(n).is_err() {
+            set_last_error(3);
+            return f64::NAN;
+        }
+        bytes.extend_from_slice(&scratch[..n]);
         // n is a multiple of 8 (checked above), so the remainder is empty.
-        scratch[..n]
+        bytes
             .as_chunks::<8>()
             .0
             .iter()
             .map(|c| f64::from_le_bytes(*c))
             .collect()
     };
-    let programs = PROGRAMS.lock().unwrap();
-    let Some(program) = programs.get(&fn_id) else {
-        set_last_error(1);
-        return f64::NAN;
+    let program = {
+        let programs = PROGRAMS.lock().unwrap();
+        match programs.get(&fn_id) {
+            Some(p) => p.clone(),
+            None => {
+                set_last_error(1);
+                return f64::NAN;
+            }
+        }
     };
     let expected: usize = program
         .arenas
@@ -130,7 +181,7 @@ pub extern "C" fn guest_execute(fn_id: u32, len: u32) -> f64 {
     // API (same finding as rulite's F8 plan-cache work). Our verify-once
     // guarantee covers this layer: registration is the only admission
     // path, and it verifies before caching.
-    match execute_tier2_fused(program, &inputs) {
+    match execute_tier2_fused(&program, &inputs) {
         Ok(report) => match report.output {
             RuntimeValue::Scalar(v) => v,
             _ => {

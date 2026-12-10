@@ -37,6 +37,22 @@ pub const EXECUTE_FUEL: u64 = 500_000_000;
 /// Hard cap on guest linear memory (256 MiB).
 pub const MAX_GUEST_MEMORY: usize = 256 * 1024 * 1024;
 
+/// Map a wasmtime error to `HostError::Runtime`, naming the trap when
+/// the error is one. `Error::to_string` on a trap that carries a
+/// backtrace can render as only the backtrace preamble, hiding the
+/// actual cause (e.g. "all fuel consumed by WebAssembly") from
+/// callers — the limit tests (issue #3) assert on that cause.
+fn runtime_error(e: wasmtime::Error) -> HostError {
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(trap) => HostError::Runtime(format!("wasm trap: {trap}")),
+        None => HostError::Runtime(e.to_string()),
+    }
+}
+
+/// Offset the guest returns from `guest_alloc` when the host memory
+/// cap refused the scratch growth (the guest's `ALLOC_REFUSED`).
+const ALLOC_REFUSED: u32 = u32::MAX;
+
 #[derive(Debug)]
 pub enum HostError {
     Runtime(String),
@@ -178,8 +194,8 @@ impl Host {
     pub fn load_guest(wasm: &[u8]) -> Result<Host, HostError> {
         let mut config = Config::new();
         config.consume_fuel(true);
-        let engine = Engine::new(&config).map_err(|e| HostError::Runtime(e.to_string()))?;
-        let module = Module::new(&engine, wasm).map_err(|e| HostError::Runtime(e.to_string()))?;
+        let engine = Engine::new(&config).map_err(runtime_error)?;
+        let module = Module::new(&engine, wasm).map_err(runtime_error)?;
         let mut store = Store::new(
             &engine,
             HostState {
@@ -187,8 +203,7 @@ impl Host {
             },
         );
         store.limiter(|state| &mut state.limits);
-        let instance = wasmtime::Instance::new(&mut store, &module, &[])
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).map_err(runtime_error)?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| HostError::Runtime("guest exports no memory".into()))?;
@@ -249,10 +264,21 @@ impl Host {
         let ptr = self
             .alloc
             .call(&mut self.store, bytes.len() as u32)
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+            .map_err(runtime_error)?;
+        if ptr == ALLOC_REFUSED {
+            // The guest refused the growth without trapping (by
+            // design): the requested buffer would push guest memory
+            // past MAX_GUEST_MEMORY and the limiter said no.
+            return Err(HostError::Runtime(format!(
+                "guest refused a {}-byte scratch allocation: \
+                 memory cap of {} bytes would be exceeded",
+                bytes.len(),
+                MAX_GUEST_MEMORY
+            )));
+        }
         self.memory
             .write(&mut self.store, ptr as usize, bytes)
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+            .map_err(|e| HostError::Runtime(format!("guest memory write: {e}")))?;
         Ok(ptr)
     }
 
@@ -270,14 +296,12 @@ impl Host {
         let fn_id = self.next_id;
         // Fuel must be topped up BEFORE any guest call (a fresh store
         // has zero fuel, and even guest_alloc does real work).
-        self.store
-            .set_fuel(REGISTER_FUEL)
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+        self.store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
         self.write_scratch(source.as_bytes())?;
         let code = self
             .register_fn
             .call(&mut self.store, (fn_id, source.len() as u32))
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+            .map_err(runtime_error)?;
         if code != 0 {
             let reason = match code {
                 1 => "assemble error (invalid .rls source)",
@@ -291,7 +315,7 @@ impl Host {
         let frame_len = self
             .frame_len_fn
             .call(&mut self.store, fn_id)
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+            .map_err(runtime_error)?;
         if frame_len < 0 {
             return Err(HostError::Runtime(
                 "guest lost the program it just registered".into(),
@@ -380,18 +404,16 @@ impl Host {
         for v in frame {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.store
-            .set_fuel(EXECUTE_FUEL)
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+        self.store.set_fuel(EXECUTE_FUEL).map_err(runtime_error)?;
         self.write_scratch(&bytes)?;
         let result = self
             .execute_fn
             .call(&mut self.store, (fn_id, bytes.len() as u32))
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+            .map_err(runtime_error)?;
         let code = self
             .last_error_fn
             .call(&mut self.store, ())
-            .map_err(|e| HostError::Runtime(e.to_string()))?;
+            .map_err(runtime_error)?;
         if code != 0 {
             return Err(HostError::ExecuteFailed { code });
         }
