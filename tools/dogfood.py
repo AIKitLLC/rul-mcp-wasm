@@ -17,6 +17,11 @@ JSON-RPC on its stdin/stdout, and checks:
      EXACTLY equal (bit-for-bit f64 equality via JSON round-trip) to
      the same computations performed natively here in the client
      (Python floats are IEEE-754 doubles, same arithmetic).
+  5. Runtime registration (issue #5 / ADR-004): a second server
+     instance started with `--enable-register` lists four meta-tools
+     and completes register -> search -> execute (exact) ->
+     unregister -> execute-fails with `unknown fn_id`. The default
+     instance above proves registration stays OFF unless opted in.
 
 Usage:
     python3 tools/dogfood.py [--server PATH] [--guest PATH]
@@ -49,9 +54,9 @@ def check(label, cond, detail=""):
 
 
 class Client:
-    def __init__(self, server, guest):
+    def __init__(self, server, guest, extra_args=None):
         self.proc = subprocess.Popen(
-            [server, "--guest", guest],
+            [server, "--guest", guest] + (extra_args or []),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -203,6 +208,91 @@ def main():
         )
     finally:
         client.close()
+
+    # --- 5. Registration flow on an --enable-register instance.
+    print("dogfood: registration flow (--enable-register instance)")
+    reg = Client(server, guest, ["--enable-register"])
+    try:
+        resp = reg.send("tools/list", {"_meta": MODERN_META})
+        names = [t["name"] for t in resp["result"]["tools"]]
+        check(
+            "enabled tools/list is the four meta-tools",
+            names
+            == [
+                "functions.search",
+                "functions.execute",
+                "functions.register",
+                "functions.unregister",
+            ],
+            f"got {names}",
+        )
+        double_src = (
+            "cap 0x0\n"
+            "arena 0 len=8 lane=f64x8\n"
+            "node $v = ArenaInput f64x8 a=0\n"
+            "node $two = ConstF64 f64x1 const=2.0\n"
+            "node $d = Mul f64x8 a=$v b=$two\n"
+            "node $s = ReduceSum f64x1 a=$d\n"
+            "output $s\n"
+        )
+        resp = reg.call_tool(
+            "functions.register",
+            {
+                "name": "double_sum",
+                "description": "Double each value then sum the doubled values",
+                "tags": ["double", "sum"],
+                "source": double_src,
+            },
+        )
+        check(
+            "register double_sum not a tool error",
+            resp["result"].get("isError") is False,
+            f"got {resp}",
+        )
+        payload = tool_payload(resp)
+        fn_id = payload["fn_id"]
+        check(
+            "register returns fn_id 3 at registry_version 4",
+            fn_id == 3 and payload["registry_version"] == 4,
+            f"got {payload}",
+        )
+        resp = reg.call_tool(
+            "functions.search", {"query": "double doubled values", "k": 3}
+        )
+        payload = tool_payload(resp)
+        check(
+            "search finds double_sum top-1",
+            payload["results"] and payload["results"][0]["name"] == "double_sum",
+            f"got {payload['results']}",
+        )
+        inputs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        resp = reg.call_tool(
+            "functions.execute", {"fn_id": fn_id, "inputs": inputs}
+        )
+        payload = tool_payload(resp)
+        check(
+            "execute double_sum exact-equality (native 72.0)",
+            payload["result"] == 2.0 * sum(inputs),
+            f"got {payload['result']}",
+        )
+        resp = reg.call_tool("functions.unregister", {"fn_id": fn_id})
+        payload = tool_payload(resp)
+        check(
+            "unregister bumps registry_version to 5",
+            payload["registry_version"] == 5,
+            f"got {payload}",
+        )
+        resp = reg.call_tool(
+            "functions.execute", {"fn_id": fn_id, "inputs": inputs}
+        )
+        check(
+            "execute after unregister is a tool error (unknown fn_id)",
+            resp["result"].get("isError") is True
+            and "unknown fn_id" in resp["result"]["content"][0]["text"],
+            f"got {resp}",
+        )
+    finally:
+        reg.close()
 
     if failures:
         print(f"\nDOGFOOD VERDICT: FAIL ({len(failures)} check(s) failed)")

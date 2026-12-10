@@ -216,3 +216,39 @@ fn search_top1_for_distinctive_term() {
     );
     assert!(hits[0].score > 0.0);
 }
+
+#[test]
+fn unregister_removes_function_and_retires_its_id() {
+    // Issue #5, host layer: unregister drops the function from the
+    // registry, the SEARCH index and the guest cache; the version
+    // bumps; the id is never reused.
+    let mut host = load_host();
+    let a = host.register_function("a", "first", &[], SUM_SRC).unwrap();
+    let b = host.register_function("b", "second", &[], SUM_SRC).unwrap();
+    assert_eq!(host.registry_version(), 2);
+
+    host.unregister_function(a).expect("unregister a");
+    assert_eq!(host.registry_version(), 3);
+    assert_eq!(host.function_count(), 1);
+    assert!(host.meta(a).is_none());
+    match host.execute(a, &[1.0; 8]) {
+        Err(HostError::UnknownFunction(id)) => assert_eq!(id, a),
+        other => panic!("expected UnknownFunction({a}), got {other:?}"),
+    }
+    // SEARCH no longer surfaces the removed function.
+    assert!(host.search("first", 5).iter().all(|h| h.fn_id != a));
+
+    // Unregistering the same id again is UnknownFunction, no bump.
+    match host.unregister_function(a) {
+        Err(HostError::UnknownFunction(id)) => assert_eq!(id, a),
+        other => panic!("expected UnknownFunction({a}), got {other:?}"),
+    }
+    assert_eq!(host.registry_version(), 3);
+
+    // A fresh registration gets a NEW id (> b), never the retired one,
+    // and the surviving function still executes exactly.
+    let c = host.register_function("c", "third", &[], SUM_SRC).unwrap();
+    assert!(c > b, "fn_id must be monotonic: a={a} b={b} c={c}");
+    assert_eq!(host.execute(b, &[1.0; 8]).unwrap().result, 8.0);
+    assert_eq!(host.execute(c, &[2.0; 8]).unwrap().result, 16.0);
+}

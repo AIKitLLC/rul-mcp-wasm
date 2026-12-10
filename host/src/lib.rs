@@ -14,9 +14,11 @@
 //!
 //! Admission control is verify-once: a function enters the registry
 //! only after the guest has assembled it, passed the CAP_NONE gate and
-//! verified it (see the guest crate). The host assigns `fn_id`s and
-//! bumps `registry_version` on every successful registration; execute
-//! results carry that version so callers can detect registry changes.
+//! verified it (see the guest crate). The host assigns `fn_id`s
+//! (monotonic, never reused) and bumps `registry_version` on every
+//! successful mutation — registration and unregistration (issue #5);
+//! execute results carry that version so callers can detect registry
+//! changes.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -174,6 +176,7 @@ pub struct Host {
     memory: Memory,
     alloc: TypedFunc<u32, u32>,
     register_fn: TypedFunc<(u32, u32), i32>,
+    unregister_fn: TypedFunc<u32, i32>,
     execute_fn: TypedFunc<(u32, u32), f64>,
     last_error_fn: TypedFunc<(), i32>,
     frame_len_fn: TypedFunc<u32, i32>,
@@ -214,6 +217,9 @@ impl Host {
         let register_fn: TypedFunc<(u32, u32), i32> = instance
             .get_typed_func(&mut store, "guest_register")
             .map_err(lookup)?;
+        let unregister_fn: TypedFunc<u32, i32> = instance
+            .get_typed_func(&mut store, "guest_unregister")
+            .map_err(lookup)?;
         let execute_fn: TypedFunc<(u32, u32), f64> = instance
             .get_typed_func(&mut store, "guest_execute")
             .map_err(lookup)?;
@@ -226,6 +232,7 @@ impl Host {
         Ok(Host {
             alloc,
             register_fn,
+            unregister_fn,
             execute_fn,
             last_error_fn,
             frame_len_fn,
@@ -341,6 +348,44 @@ impl Host {
         self.next_id += 1;
         self.registry_version += 1;
         Ok(fn_id)
+    }
+
+    /// Unregister a function (issue #5): drop the program from the
+    /// guest cache and from the host registry + SEARCH index, and
+    /// bump the registry version. The `fn_id` is retired forever —
+    /// `next_id` never goes backwards, so a later registration can
+    /// never reuse it within this registry epoch and a stale handle
+    /// fails with `UnknownFunction` instead of landing on a different
+    /// program. Big O: O(N) in registry size (vector removal plus the
+    /// `by_id` rebuild); unregistration is a rare administrative
+    /// operation, so no attempt is made to make it sublinear.
+    pub fn unregister_function(&mut self, fn_id: u32) -> Result<(), HostError> {
+        let index = *self
+            .by_id
+            .get(&fn_id)
+            .ok_or(HostError::UnknownFunction(fn_id))?;
+        // Guest first: if the guest refuses, host state stays untouched.
+        self.store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
+        let code = self
+            .unregister_fn
+            .call(&mut self.store, fn_id)
+            .map_err(runtime_error)?;
+        if code != 0 {
+            return Err(HostError::Runtime(format!(
+                "guest lost fn_id {fn_id} the host registry still holds"
+            )));
+        }
+        self.registry.remove(index);
+        self.embeddings.remove(index);
+        self.token_hashes.remove(index);
+        self.by_id = self
+            .registry
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.fn_id, i))
+            .collect();
+        self.registry_version += 1;
+        Ok(())
     }
 
     /// SEARCH: exact nearest-k with a two-signal lexical ranker.

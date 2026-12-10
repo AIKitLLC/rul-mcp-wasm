@@ -1,9 +1,15 @@
 //! Stdio shell for the rul-mcp-wasm MCP server.
 //!
-//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>]`
+//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register]`
 //! The guest path falls back to $RUL_MCP_GUEST_WASM, then to the
 //! workspace build output `target/wasm32-unknown-unknown/release/
 //! rul_mcp_guest.wasm` relative to the current directory.
+//!
+//! `--enable-register` exposes the runtime-registration tools
+//! (`functions.register` / `functions.unregister`, issue #5). It is
+//! OFF by default — see ADR-004: a publicly reachable deployment
+//! must not let any client mutate the registry unless its operator
+//! explicitly opted in.
 //!
 //! The read loop is byte-based and bounded (issue #2): it never
 //! buffers more than `MAX_REQUEST_LINE_BYTES` for one request,
@@ -110,11 +116,16 @@ fn read_request_line(reader: &mut impl BufRead) -> std::io::Result<RawLine> {
     }
 }
 
+fn registration_enabled() -> bool {
+    std::env::args().skip(1).any(|a| a == "--enable-register")
+}
+
 fn run() -> Result<(), String> {
     let path = guest_path();
     let mut host = Host::load_guest_file(&path).map_err(|e| e.to_string())?;
     register_samples(&mut host);
     let mut server = Server::new(host);
+    server.set_registration_enabled(registration_enabled());
 
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());

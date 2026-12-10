@@ -28,6 +28,11 @@
 //!   Returns the scalar result, or NaN on error with the code available
 //!   via `guest_last_error()`: 1 = unknown fn_id, 2 = frame length
 //!   mismatch, 3 = execution error, 4 = non-scalar output.
+//! - `guest_unregister(fn_id) -> i32`: drop the cached program for
+//!   `fn_id` (issue #5 runtime registration). Returns 0 on success,
+//!   1 when the fn_id is unknown. Removal is a plain cache delete —
+//!   no lock is held across execution anywhere, so it cannot poison
+//!   the guest the way a trap mid-execute could (see `guest_execute`).
 //! - `guest_frame_len(fn_id) -> i32`: total f64 elements the program
 //!   expects, or -1 for an unknown fn_id.
 //! - `guest_program_count() -> u32`, `guest_last_error() -> i32`.
@@ -193,6 +198,21 @@ pub extern "C" fn guest_execute(fn_id: u32, len: u32) -> f64 {
             set_last_error(3);
             f64::NAN
         }
+    }
+}
+
+/// Remove the cached program for `fn_id`. Returns 0 on success, 1
+/// when the fn_id is unknown. The host mirrors the removal in its
+/// registry/index; the fn_id is never reused by the host's monotonic
+/// allocator, so a stale handle can never silently land on a
+/// different program.
+#[no_mangle]
+pub extern "C" fn guest_unregister(fn_id: u32) -> i32 {
+    let mut programs = PROGRAMS.lock().unwrap();
+    if programs.remove(&fn_id).is_some() {
+        0
+    } else {
+        1
     }
 }
 

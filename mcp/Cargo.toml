@@ -2,7 +2,7 @@
 name = "rul-mcp-wasm"
 version = "0.1.0"
 edition = "2021"
-description = "MCP stdio server for rul-mcp-wasm: exposes exactly two meta-tools, functions.search and functions.execute."
+description = "MCP stdio server for rul-mcp-wasm: exposes the functions.search and functions.execute meta-tools, plus opt-in functions.register/functions.unregister."
 publish = false
 
 [dependencies]

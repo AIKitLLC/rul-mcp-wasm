@@ -1,10 +1,20 @@
 //! MCP server logic (stdio JSON-RPC) for rul-mcp-wasm.
 //!
-//! The server exposes exactly TWO meta-tools, never one tool per
-//! registered function:
+//! The server exposes meta-tools, never one tool per registered
+//! function:
 //!
 //! - `functions.search`  — `{query, k?}` -> `[{fn_id, name, description, score}]`
 //! - `functions.execute` — `{fn_id, inputs: [f64]}` -> `{fn_id, result, registry_version}`
+//! - `functions.register` / `functions.unregister` (issue #5,
+//!   ADR-004) — runtime registration, **only when the operator
+//!   enables it** (`--enable-register` on the binary). Registration
+//!   is OFF by default: the two registration tools are then absent
+//!   from `tools/list` and calling them gets the same -32602
+//!   "unknown tool" answer as any unlisted tool. When enabled, a
+//!   registered program goes through the guest's exact same
+//!   verify-once + CAP_NONE admission gate as the startup samples;
+//!   `registry_version` bumps on every successful register and
+//!   unregister, and `fn_id`s are monotonic and never reused.
 //!
 //! Agents discover functions through SEARCH and invoke them by numeric
 //! `fn_id` with a flat f64 frame, instead of swallowing a `tools/list`
@@ -59,6 +69,8 @@ use serde_json::{json, Value};
 
 pub const TOOL_SEARCH: &str = "functions.search";
 pub const TOOL_EXECUTE: &str = "functions.execute";
+pub const TOOL_REGISTER: &str = "functions.register";
+pub const TOOL_UNREGISTER: &str = "functions.unregister";
 
 /// Current protocol version (stateless core).
 pub const PROTOCOL_VERSION_MODERN: &str = "2026-07-28";
@@ -70,9 +82,11 @@ pub const SUPPORTED_VERSIONS: [&str; 2] = [PROTOCOL_VERSION_MODERN, PROTOCOL_VER
 pub const SERVER_NAME: &str = "rul-mcp-wasm";
 pub const SERVER_VERSION: &str = "0.1.0";
 
-/// `tools/list` is constant (exactly two meta-tools), so clients may
-/// cache it for one hour. `cacheScope: "public"` — the list is the same
-/// for every client.
+/// `tools/list` is constant for a given server configuration (the
+/// two always-on meta-tools, plus the registration pair when the
+/// operator enabled it), so clients may cache it for one hour.
+/// `cacheScope: "public"` — the list is the same for every client of
+/// the same server.
 pub const TOOLS_LIST_TTL_MS: u64 = 3_600_000;
 pub const TOOLS_LIST_CACHE_SCOPE: &str = "public";
 
@@ -136,6 +150,11 @@ pub struct Server {
     /// gates legacy `ping` — it is not a session: no session id exists,
     /// and modern requests never consult it.
     legacy_initialized: bool,
+    /// Whether the runtime-registration tools (`functions.register` /
+    /// `functions.unregister`, issue #5) are exposed. OFF by default
+    /// (ADR-004): a publicly reachable deployment must not let any
+    /// client mutate the registry unless its operator opted in.
+    registration_enabled: bool,
 }
 
 impl Server {
@@ -143,7 +162,18 @@ impl Server {
         Server {
             host,
             legacy_initialized: false,
+            registration_enabled: false,
         }
+    }
+
+    /// Enable or disable the runtime-registration tools (issue #5).
+    /// The server binary wires this to `--enable-register`.
+    pub fn set_registration_enabled(&mut self, enabled: bool) {
+        self.registration_enabled = enabled;
+    }
+
+    pub fn registration_enabled(&self) -> bool {
+        self.registration_enabled
     }
 
     pub fn host(&mut self) -> &mut Host {
@@ -244,7 +274,7 @@ impl Server {
                 shape_result(
                     json!({
                         "resultType": "complete",
-                        "tools": tools_list(),
+                        "tools": tools_list(self.registration_enabled),
                         "ttlMs": TOOLS_LIST_TTL_MS,
                         "cacheScope": TOOLS_LIST_CACHE_SCOPE,
                     }),
@@ -377,6 +407,105 @@ impl Server {
                     Err(e) => tool_result(id, &format!("execute failed: {e}"), true, era),
                 }
             }
+            TOOL_REGISTER if self.registration_enabled => {
+                let Some(name) = args.get("name").and_then(Value::as_str) else {
+                    return error_line(
+                        id,
+                        -32602,
+                        "functions.register requires string argument `name`",
+                    );
+                };
+                if name.is_empty() {
+                    return error_line(
+                        id,
+                        -32602,
+                        "functions.register argument `name` must not be empty",
+                    );
+                }
+                let description = args
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let tags: Vec<String> = match args.get("tags") {
+                    None => Vec::new(),
+                    Some(Value::Array(items)) => {
+                        let mut tags = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Some(tag) = item.as_str() else {
+                                return error_line(
+                                    id,
+                                    -32602,
+                                    "functions.register argument `tags` must contain only strings",
+                                );
+                            };
+                            tags.push(tag.to_string());
+                        }
+                        tags
+                    }
+                    Some(_) => {
+                        return error_line(
+                            id,
+                            -32602,
+                            "functions.register requires array-of-strings argument `tags`",
+                        );
+                    }
+                };
+                let Some(source) = args.get("source").and_then(Value::as_str) else {
+                    return error_line(
+                        id,
+                        -32602,
+                        "functions.register requires string argument `source`",
+                    );
+                };
+                let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+                match self
+                    .host
+                    .register_function(name, description, &tag_refs, source)
+                {
+                    Ok(fn_id) => tool_result(
+                        id,
+                        &json!({
+                            "fn_id": fn_id,
+                            "registry_version": self.host.registry_version(),
+                        })
+                        .to_string(),
+                        false,
+                        era,
+                    ),
+                    Err(e) => tool_result(id, &format!("register failed: {e}"), true, era),
+                }
+            }
+            TOOL_UNREGISTER if self.registration_enabled => {
+                let Some(fn_id_raw) = args.get("fn_id").and_then(Value::as_u64) else {
+                    return error_line(
+                        id,
+                        -32602,
+                        "functions.unregister requires integer argument `fn_id`",
+                    );
+                };
+                // Same range check as EXECUTE (#2): never wrap a
+                // wider integer into a live u32 handle.
+                let Ok(fn_id) = u32::try_from(fn_id_raw) else {
+                    return error_line(
+                        id,
+                        -32602,
+                        "functions.unregister argument `fn_id` is out of range",
+                    );
+                };
+                match self.host.unregister_function(fn_id) {
+                    Ok(()) => tool_result(
+                        id,
+                        &json!({
+                            "fn_id": fn_id,
+                            "registry_version": self.host.registry_version(),
+                        })
+                        .to_string(),
+                        false,
+                        era,
+                    ),
+                    Err(e) => tool_result(id, &format!("unregister failed: {e}"), true, era),
+                }
+            }
             other => error_line(id, -32602, &format!("unknown tool: {other}")),
         }
     }
@@ -487,9 +616,9 @@ fn shape_result(mut result: Value, era: Era) -> Value {
     }
 }
 
-fn tools_list() -> Value {
-    json!([
-        {
+fn tools_list(registration_enabled: bool) -> Value {
+    let mut tools = vec![
+        json!({
             "name": TOOL_SEARCH,
             "description": "Search the registered rul function registry by free text. Returns the nearest-k functions as {fn_id, name, description, score}. Use this instead of listing every function.",
             "inputSchema": {
@@ -500,8 +629,8 @@ fn tools_list() -> Value {
                 },
                 "required": ["query"]
             }
-        },
-        {
+        }),
+        json!({
             "name": TOOL_EXECUTE,
             "description": "Execute a registered rul function by numeric fn_id over a flat f64 frame (concatenated arena columns, arena lengths are fixed per function). Runs inside the WASM guest; returns the program's single scalar result.",
             "inputSchema": {
@@ -512,8 +641,40 @@ fn tools_list() -> Value {
                 },
                 "required": ["fn_id", "inputs"]
             }
-        }
-    ])
+        }),
+    ];
+    // Issue #5 / ADR-004: the registration pair is listed only when
+    // the operator enabled it — an unlisted tool is not callable
+    // (handle_tools_call answers it with -32602 like any unknown
+    // tool), so the advertised surface and the real surface agree.
+    if registration_enabled {
+        tools.push(json!({
+            "name": TOOL_REGISTER,
+            "description": "Register a new rul program at runtime (only present when the operator started the server with --enable-register). The program goes through the same guest verify-once + CAP_NONE admission gate as startup functions. Returns {fn_id, registry_version}; fn_ids are monotonic and never reused.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Function name (searchable)."},
+                    "description": {"type": "string", "description": "What the program computes (searchable)."},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Search tags."},
+                    "source": {"type": "string", "description": "The .rls program source text."}
+                },
+                "required": ["name", "source"]
+            }
+        }));
+        tools.push(json!({
+            "name": TOOL_UNREGISTER,
+            "description": "Remove a registered function by fn_id (only present when the operator started the server with --enable-register). Returns {fn_id, registry_version}. The fn_id is retired and never reused; later executes on it fail with 'unknown fn_id'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fn_id": {"type": "integer", "description": "Function id returned by functions.search or functions.register."}
+                },
+                "required": ["fn_id"]
+            }
+        }));
+    }
+    Value::Array(tools)
 }
 
 fn result_line(id: &Value, result: Value) -> String {
@@ -544,7 +705,8 @@ fn tool_result(id: &Value, text: &str, is_error: bool, era: Era) -> String {
 }
 
 /// Built-in sample functions registered by the server binary at
-/// startup (Slice 1 bootstrap; a registration surface is Slice 2).
+/// startup. Runtime registration over MCP (issue #5) is a separate,
+/// opt-in surface — see `Server::set_registration_enabled` / ADR-004.
 /// Returns their fn_ids in registration order.
 pub fn register_samples(host: &mut Host) -> Vec<u32> {
     vec![
