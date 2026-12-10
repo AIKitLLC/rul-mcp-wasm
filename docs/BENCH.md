@@ -214,3 +214,43 @@ recording VM and CI runners, and pretending otherwise would make
 the gate flaky and dishonest. If the baseline machine changes,
 re-record the baseline in one session and update the JSON with the
 new context string; never edit a single number in isolation.
+
+---
+
+# BENCH — Issue #7 addendum: precompile cache (cold vs warm load)
+
+Same bench binary, same session, back-to-back runs: BEFORE = the
+pre-#7 code (every `load_guest_file` compiles), AFTER = the #7 code
+with the bench's new explicit rows — the cold row now disables the
+cache (`load_guest_file_with_cache(path, None)`) so it keeps pricing
+the honest Cranelift compile, and the warm row loads through a cache
+dir populated once (untimed) so every timed load is a deserialize
+hit. ADR-006 has the design and the trust argument.
+
+**Context:** 2026-12-10 · same shared sandbox VM as the sections
+above (AMD EPYC 9D25, ~1.5 vCPU effective) · rustc 1.100.1 ·
+wasmtime 51.0.1 · medians are the headline.
+
+| Measurement | BEFORE (mean / median / p95) | AFTER (mean / median / p95) | Iters |
+|---|---|---|---|
+| Guest load COLD — compile + instantiate (fresh Host) | 977,455.0 / **961,223.6** / 1,136,252.4 µs | 973,225.6 / **946,708.5** / 1,137,247.1 µs | 10 |
+| Guest load WARM — precompile cache hit (fresh Host) | — (no cache existed) | 2,329.9 / **2,314.4** / 2,674.4 µs | 10 |
+
+## How to read this (honest scope)
+
+- **The issue gate is met with ~43× headroom:** warm median
+  **2.31 ms** vs the <100 ms target. The cold path is unchanged
+  (961.2 → 946.7 ms median, inside the run-to-run noise this VM
+  shows on this row — Slice 3 recorded 2.25 s for the same compile).
+- Warm ≈ **410× faster** than cold at the median in this session.
+  A warm load is an O(artifact size) file read + wasmtime's
+  deserialize validation + instantiate; the compile it replaces is
+  the same O(module size) class with a ~100× larger constant
+  (ADR-006 §4).
+- The first load in a fresh cache dir still pays the full compile
+  plus one `precompile_module` serialization; the cache only pays
+  off from the second process on. Long-lived servers see no change;
+  short-lived processes and per-process test binaries stop paying
+  ~1 s each.
+- `tools/bench_gate.py` now gates this on every push: warm median
+  < 100 ms absolute and strictly below the same run's cold median.

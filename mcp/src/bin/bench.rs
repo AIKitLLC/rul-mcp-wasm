@@ -145,16 +145,37 @@ fn era_execute_stats_interleaved(
 fn main() {
     let path = guest_path();
 
-    // --- (0) Guest module load: compile + instantiate, fresh Host
-    // each time (Slice 3: the JIT-vs-interpreter one-time cost). ---
+    // --- (0) Guest module load, cold: compile + instantiate, fresh
+    // Host each time, precompile cache explicitly DISABLED so this
+    // row stays the honest Cranelift cost (Slice 3). ---
     let mut load_samples = Vec::new();
     for _ in 0..10 {
         let start = Instant::now();
-        let h = Host::load_guest_file(&path).expect("load guest (timing)");
+        let h = Host::load_guest_file_with_cache(&path, None).expect("load guest (timing)");
         load_samples.push(start.elapsed());
         drop(h);
     }
     let (load_mean, load_median, load_p95) = stats(load_samples);
+
+    // --- (0b) Guest module load, WARM (issue #7): same fresh-Host
+    // load through a precompile cache dir populated once (untimed);
+    // every timed load must be a cache hit (deserialize, no JIT). ---
+    let warm_dir = std::env::temp_dir().join(format!("rul-mcp-bench-warm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&warm_dir);
+    drop(
+        Host::load_guest_file_with_cache(&path, Some(&warm_dir))
+            .expect("load guest (warm populate)"),
+    );
+    let mut warm_samples = Vec::new();
+    for _ in 0..10 {
+        let start = Instant::now();
+        let h =
+            Host::load_guest_file_with_cache(&path, Some(&warm_dir)).expect("load guest (warm)");
+        warm_samples.push(start.elapsed());
+        drop(h);
+    }
+    let (warm_mean, warm_median, warm_p95) = stats(warm_samples);
+    let _ = std::fs::remove_dir_all(&warm_dir);
 
     let mut host = Host::load_guest_file(&path).expect("load guest");
 
@@ -252,6 +273,12 @@ fn main() {
         fmt_d(load_mean),
         fmt_d(load_median),
         fmt_d(load_p95)
+    );
+    println!(
+        "| Guest load WARM — precompile cache hit (fresh Host) | {} | {} | {} | 10 |",
+        fmt_d(warm_mean),
+        fmt_d(warm_median),
+        fmt_d(warm_p95)
     );
     println!(
         "| SEARCH over 1,000-function registry (k=5) | {} | {} | {} | 300 |",

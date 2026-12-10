@@ -37,6 +37,23 @@
 //! contains a program the guest now rejects aborts the restore (and
 //! the server's startup) instead of silently serving a partial or
 //! empty registry.
+//!
+//! # Precompile cache (issue #7, ADR-006)
+//!
+//! Cranelift-compiling the guest costs ~1–2.25 s per process on the
+//! bench VM (Slice 3). `Host::load_guest_file` therefore caches the
+//! compiled module (`Engine::precompile_module`) in a cache
+//! directory, keyed by an FNV-1a hash of the guest `.wasm` bytes +
+//! the wasmtime version + the target — a rebuilt guest hashes
+//! differently, so a stale artifact is never even opened. A cache
+//! hit deserializes the artifact instead of compiling; a miss (or a
+//! corrupt/incompatible artifact — deserialize validates it) falls
+//! back to compiling from the `.wasm` and repopulates the cache
+//! atomically. The cache is an optimization only: populating it is
+//! best-effort and can never fail a load. It is ON by default and
+//! opt-out via `RUL_MCP_PRECOMPILE_CACHE_DIR=off` (any other value
+//! names the cache directory; unset uses a per-user temp dir).
+//! `Host::load_guest` (in-memory bytes) never touches the cache.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -252,19 +269,34 @@ impl Host {
     /// Load a guest `.wasm` module and instantiate it under wasmtime
     /// (Cranelift JIT) with fuel metering on and a hard memory cap.
     /// The guest imports nothing, so instantiation needs no linker.
+    /// This in-memory path always compiles and never touches the
+    /// precompile cache (issue #7).
     pub fn load_guest(wasm: &[u8]) -> Result<Host, HostError> {
+        let engine = Self::new_engine()?;
+        let module = Module::new(&engine, wasm).map_err(runtime_error)?;
+        Self::instantiate(&engine, &module)
+    }
+
+    /// The one engine configuration every load path shares. The
+    /// precompile cache's artifacts are only valid for THIS config —
+    /// wasmtime's deserialize checks compatibility and errors out on
+    /// a mismatch, which the cache loader treats as a miss.
+    fn new_engine() -> Result<Engine, HostError> {
         let mut config = Config::new();
         config.consume_fuel(true);
-        let engine = Engine::new(&config).map_err(runtime_error)?;
-        let module = Module::new(&engine, wasm).map_err(runtime_error)?;
+        Engine::new(&config).map_err(runtime_error)
+    }
+
+    /// Instantiate a compiled module and wire up the guest exports.
+    fn instantiate(engine: &Engine, module: &Module) -> Result<Host, HostError> {
         let mut store = Store::new(
-            &engine,
+            engine,
             HostState {
                 limits: GuestLimits,
             },
         );
         store.limiter(|state| &mut state.limits);
-        let instance = wasmtime::Instance::new(&mut store, &module, &[]).map_err(runtime_error)?;
+        let instance = wasmtime::Instance::new(&mut store, module, &[]).map_err(runtime_error)?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| HostError::Runtime("guest exports no memory".into()))?;
@@ -307,10 +339,51 @@ impl Host {
     }
 
     /// Convenience loader reading the guest module from a file path.
+    /// Uses the precompile cache (issue #7): the cache directory is
+    /// `$RUL_MCP_PRECOMPILE_CACHE_DIR` when set (`off` or empty
+    /// disables the cache), otherwise a per-user temp directory.
     pub fn load_guest_file(path: &std::path::Path) -> Result<Host, HostError> {
+        Self::load_guest_file_with_cache(path, precompile_cache_dir().as_deref())
+    }
+
+    /// `load_guest_file` with an explicit cache directory (`None` =
+    /// cache disabled, always compile). On a cache hit the compiled
+    /// artifact is deserialized; on a miss, a corrupt artifact, or a
+    /// deserialize error the guest is compiled from its `.wasm`
+    /// bytes and the cache is repopulated. Cache population is
+    /// best-effort: it can never fail the load.
+    pub fn load_guest_file_with_cache(
+        path: &std::path::Path,
+        cache_dir: Option<&std::path::Path>,
+    ) -> Result<Host, HostError> {
         let bytes = std::fs::read(path)
             .map_err(|e| HostError::Runtime(format!("read guest {}: {e}", path.display())))?;
-        Host::load_guest(&bytes)
+        let engine = Self::new_engine()?;
+        let artifact_path = cache_dir.map(|dir| dir.join(precompile_cache_key(&bytes)));
+        if let Some(artifact) = &artifact_path {
+            if let Ok(compiled) = std::fs::read(artifact) {
+                // SAFETY: `compiled` comes from our own cache dir and
+                // was produced by `Engine::precompile_module` under a
+                // file name keyed by the hash of THESE guest bytes +
+                // wasmtime version + target. `Module::deserialize`
+                // validates the artifact's compatibility with this
+                // engine (version + config) and errors on anything
+                // malformed; every error path falls back to compiling
+                // the trusted `.wasm`. The cache dir is operator-
+                // controlled — the same trust domain as the guest
+                // file itself (ADR-006).
+                if let Ok(module) = unsafe { Module::deserialize(&engine, &compiled) } {
+                    return Self::instantiate(&engine, &module);
+                }
+            }
+        }
+        let module = Module::new(&engine, &bytes).map_err(runtime_error)?;
+        if let Some(artifact) = &artifact_path {
+            if let Ok(compiled) = engine.precompile_module(&bytes) {
+                let _ = write_cache_artifact(artifact, &compiled);
+            }
+        }
+        Self::instantiate(&engine, &module)
     }
 
     pub fn registry_version(&self) -> u64 {
@@ -789,6 +862,79 @@ fn parse_snapshot(bytes: &[u8]) -> Result<RegistrySnapshot, String> {
         next_id,
         functions,
     })
+}
+
+/// Environment variable controlling the precompile cache (issue #7).
+pub const PRECOMPILE_CACHE_ENV: &str = "RUL_MCP_PRECOMPILE_CACHE_DIR";
+
+/// Resolve the precompile cache directory from the environment:
+/// unset → a per-user temp dir (cache ON); `off` or empty → `None`
+/// (cache OFF, the opt-out); any other value → that directory.
+fn precompile_cache_dir() -> Option<std::path::PathBuf> {
+    match std::env::var(PRECOMPILE_CACHE_ENV) {
+        Err(_) => Some(std::env::temp_dir().join("rul-mcp-wasm-precompile")),
+        Ok(v) if v.is_empty() || v == "off" => None,
+        Ok(v) => Some(std::path::PathBuf::from(v)),
+    }
+}
+
+/// FNV-1a over raw bytes (the cache-key sibling of `fnv1a`, which
+/// lowercases text tokens for SEARCH).
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Cache artifact file name for a guest module: a hash of the guest
+/// `.wasm` bytes + the wasmtime version + the target, so a rebuilt
+/// guest, a runtime upgrade, or a different target all key to a
+/// DIFFERENT artifact — a stale one is never opened (issue #7 gate).
+/// Keying is O(guest size), paid once per process, and replaces an
+/// O(guest size) Cranelift compile that is ~100× more expensive.
+fn precompile_cache_key(wasm: &[u8]) -> String {
+    let mut h = fnv1a_bytes(wasm);
+    for part in [
+        wasmtime_environ::VERSION.as_bytes(),
+        std::env::consts::ARCH.as_bytes(),
+        std::env::consts::OS.as_bytes(),
+    ] {
+        for &b in part {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("rul-guest-{}-{h:016x}.cwasm", wasm.len())
+}
+
+/// Write a precompile cache artifact atomically (temp file in the
+/// same directory + rename, the #6 snapshot pattern), creating the
+/// cache directory if needed. Concurrent writers can only ever
+/// replace the artifact with an identical-keyed one; readers that
+/// race a rename get either the old or the new bytes, both valid
+/// for the same key, and any deserialize failure falls back to
+/// compiling — so no locking is needed.
+fn write_cache_artifact(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
 }
 
 /// Write a snapshot so a crash mid-write can never tear the file

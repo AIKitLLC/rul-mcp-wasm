@@ -5,6 +5,13 @@
 //! workspace build output `target/wasm32-unknown-unknown/release/
 //! rul_mcp_guest.wasm` relative to the current directory.
 //!
+//! Guest loading uses the wasmtime precompile cache (issue #7,
+//! ADR-006): the compiled module is cached under
+//! $RUL_MCP_PRECOMPILE_CACHE_DIR (default: a per-user temp dir),
+//! keyed by the guest bytes + wasmtime version + target, so repeat
+//! starts deserialize instead of paying the ~1–2.25 s Cranelift
+//! compile. Set $RUL_MCP_PRECOMPILE_CACHE_DIR=off to disable it.
+//!
 //! `--enable-register` exposes the runtime-registration tools
 //! (`functions.register` / `functions.unregister`, issue #5). It is
 //! OFF by default — see ADR-004: a publicly reachable deployment

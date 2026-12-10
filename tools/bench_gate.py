@@ -36,6 +36,7 @@ ROW_KEYS = {
     "EXECUTE Slice 2 LEGACY era — initialize, then tools/call without _meta": "execute_legacy_era",
     "EXECUTE Slice 2 MODERN era — no initialize, tools/call with _meta (2026-07-28)": "execute_modern_era",
     "Guest load — compile + instantiate module (fresh Host)": "guest_load",
+    "Guest load WARM — precompile cache hit (fresh Host)": "guest_load_warm",
 }
 
 ROW_RE = re.compile(r"^\| (.+?) \| ([\d.]+) µs \| ([\d.]+) µs \| ([\d.]+) µs \| (\d+) \|$")
@@ -92,6 +93,33 @@ def main():
         print(f"  {status}  {key}: median {got} (baseline {base_val}, limit {limit:.1f})")
     if "guest_load" in medians:
         print(f"  info  guest_load: median {medians['guest_load']} (recorded only, not gated)")
+
+    # Issue #7 gate, as a tool: a warm (precompile-cache-hit) load
+    # must clear the issue's absolute bar — median < 100 ms on the
+    # bench VM — and must beat the same run's cold compile. The
+    # 100 ms bar is absolute (not baseline-relative) because
+    # deserialize cost is dominated by artifact size, not runner
+    # class; the warm-vs-cold comparison is same-run, so VM load
+    # drift hits both sides.
+    warm = medians.get("guest_load_warm")
+    if warm is None:
+        failures.append("guest_load_warm: row missing from bench output")
+        print("  FAIL  guest_load_warm: row missing from bench output")
+    else:
+        if warm < 100_000:
+            print(f"  ok    guest_load_warm: median {warm} µs < 100 ms (issue #7 gate)")
+        else:
+            failures.append(f"guest_load_warm: median {warm} µs >= 100 ms (issue #7 gate)")
+            print(f"  FAIL  guest_load_warm: median {warm} µs >= 100 ms (issue #7 gate)")
+        cold = medians.get("guest_load")
+        if cold is not None:
+            if warm < cold:
+                print(f"  ok    invariant: guest_load_warm ({warm}) < guest_load cold ({cold})")
+            else:
+                failures.append(
+                    f"invariant: guest_load_warm median {warm} !< guest_load cold {cold}"
+                )
+                print(f"  FAIL  invariant: guest_load_warm ({warm}) !< guest_load cold ({cold})")
 
     after = medians.get("execute_after_fn_id")
     before = medians.get("execute_before_json")

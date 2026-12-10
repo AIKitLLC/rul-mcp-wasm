@@ -14,6 +14,10 @@ wasmtime = { version = "51", default-features = false, features = [
     "runtime",
     "std",
 ] }
+# Only for `VERSION`: the precompile cache key (issue #7) mixes the
+# exact runtime version in, and the wasmtime crate itself does not
+# re-export it. Already in the tree as wasmtime's own dependency.
+wasmtime-environ = { version = "51", default-features = false }
 # Snapshot/restore of the registry (issue #6, ADR-005): the snapshot
 # file is JSON so an operator can inspect exactly what will be
 # restored; restore never trusts it (every program is re-verified in
