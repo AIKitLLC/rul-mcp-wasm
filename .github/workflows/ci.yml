@@ -1,4 +1,4 @@
-# CI for rul-mcp-wasm (issue #1).
+# CI for rul-mcp-wasm (issue #1; gate tooling added 2026-12-10).
 #
 # fmt + clippy + native tests run on the default members (host + mcp).
 # The guest only makes sense for wasm32-unknown-unknown, so it is built
@@ -6,6 +6,17 @@
 # test job as an artifact — the host integration and MCP e2e tests load
 # that file and assert it exists (see host/tests/integration.rs).
 # No coverage upload, no deploy, no secrets.
+#
+# Gate-as-tooling (Tony, 2026-12-10): every gate is a runnable tool in
+# this repo, and the product gates itself —
+#   * `dogfood` job: tools/dogfood.py drives the REAL server binary
+#     over stdio as an MCP client (server/discover -> functions.search
+#     -> functions.execute) and asserts exact-equality against native
+#     computation in the client.
+#   * `bench-gate` job: tools/bench_gate.py runs the bench and fails
+#     on a large median regression vs docs/bench-baseline.json
+#     (thresholds + noise reasoning in docs/BENCH.md).
+# Locally, tools/verify.sh runs the same gates in one command.
 
 name: CI
 
@@ -56,3 +67,37 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace
+
+  dogfood:
+    name: dogfood (product drives itself over MCP stdio)
+    runs-on: ubuntu-latest
+    needs: guest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: fetch guest wasm
+        uses: actions/download-artifact@v4
+        with:
+          name: rul-mcp-guest
+          path: target/wasm32-unknown-unknown/release
+      - name: build server (release)
+        run: cargo build --release -p rul-mcp-wasm
+      - name: dogfood — real server, real MCP client, exact-equality
+        run: python3 tools/dogfood.py
+
+  bench-gate:
+    name: bench gate (medians vs checked-in baseline)
+    runs-on: ubuntu-latest
+    needs: guest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: fetch guest wasm
+        uses: actions/download-artifact@v4
+        with:
+          name: rul-mcp-guest
+          path: target/wasm32-unknown-unknown/release
+      - name: bench gate
+        run: python3 tools/bench_gate.py

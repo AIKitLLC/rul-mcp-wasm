@@ -177,3 +177,40 @@ EXECUTE is still O(frame) to write the frame plus the program's own
 complexity, and the new term is guest load: a one-time
 O(module size) JIT compile (~2.25 s median here for 477 KB),
 amortized over every call the process ever serves.
+
+---
+
+# Bench GATE — thresholds as a tool (2026-12-10)
+
+The bench is now a gate, not just a record: `tools/bench_gate.py`
+(runs in CI on every push, and via `tools/verify.sh --bench`) runs
+the bench binary and compares **medians** against the checked-in
+baseline `docs/bench-baseline.json` (recorded 2026-12-10, same VM
+context as the Slice-3 section: shared sandbox, ~1.5 vCPU effective).
+
+**Thresholds.**
+- Each gated median FAILS at **> 4.0× its baseline median**
+  (`max_factor` in the baseline file). Gated rows: SEARCH,
+  EXECUTE BEFORE, EXECUTE AFTER, EXECUTE legacy era, EXECUTE
+  modern era.
+- One exact, machine-independent invariant: in the same run,
+  EXECUTE AFTER (fn_id/frame) median must be **strictly less** than
+  EXECUTE BEFORE (JSON/by-name) median — the dispatch win is
+  structural, so it must hold on any runner.
+- Guest load is **recorded, never gated**.
+
+**Why 4×, and why medians.** Two runs of the identical code on the
+recording VM minutes apart moved the guest-load median from
+2,798.9 ms to 1,222.3 ms (2.3×) and SEARCH's median from 132.4 µs
+to 85.2 µs — shared-runner noise is large, and means are worse
+(heavy-tailed scheduling spikes). Medians are the stable statistic.
+A 4× factor is far above observed same-code noise (≤ ~1.6× on the
+gated rows across those runs) yet far below the regression this
+gate exists to catch: falling back to an interpreter-class execute
+path measured ~11× at the median in Slice 3 (36.8 µs vs 2.9 µs).
+Small constant-factor drift (< 4×) is explicitly NOT gated — it is
+indistinguishable from runner-class differences between the
+recording VM and CI runners, and pretending otherwise would make
+the gate flaky and dishonest. If the baseline machine changes,
+re-record the baseline in one session and update the JSON with the
+new context string; never edit a single number in isolation.

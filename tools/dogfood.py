@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Dogfood client: drive the REAL rul-mcp-wasm server binary over stdio
+exactly as an MCP client would, and assert product-level behaviour.
+
+This is the product gating itself (Tony, 2026-12-10: GATE = TOOL,
+DOGFOOD first). It is NOT a mock and does not link the server library:
+it spawns the compiled `rul-mcp-wasm` binary, speaks newline-delimited
+JSON-RPC on its stdin/stdout, and checks:
+
+  1. `server/discover` (modern era, per-request `_meta`, no handshake)
+     advertises both protocol versions and this server's identity.
+  2. `tools/list` is exactly the two meta-tools — never one tool per
+     registered function.
+  3. `functions.search` finds each built-in sample by a natural query
+     with the right function at top-1.
+  4. `functions.execute` on real Rul programs returns results that are
+     EXACTLY equal (bit-for-bit f64 equality via JSON round-trip) to
+     the same computations performed natively here in the client
+     (Python floats are IEEE-754 doubles, same arithmetic).
+
+Usage:
+    python3 tools/dogfood.py [--server PATH] [--guest PATH]
+
+Defaults: server = target/release/rul-mcp-wasm (falls back to
+target/debug), guest = the workspace build output used by main.rs.
+Exit code 0 = dogfood PASS, 1 = FAIL (every failure is printed).
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+
+MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/clientInfo": {"name": "dogfood", "version": "1"},
+}
+
+failures = []
+
+
+def check(label, cond, detail=""):
+    if cond:
+        print(f"  ok    {label}")
+    else:
+        print(f"  FAIL  {label}  {detail}")
+        failures.append(label)
+
+
+class Client:
+    def __init__(self, server, guest):
+        self.proc = subprocess.Popen(
+            [server, "--guest", guest],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.next_id = 0
+
+    def send(self, method, params=None):
+        self.next_id += 1
+        req = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
+        if params is not None:
+            req["params"] = params
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"server closed stdout on {method}")
+        return json.loads(line)
+
+    def call_tool(self, name, arguments, modern=True):
+        params = {"name": name, "arguments": arguments}
+        if modern:
+            params["_meta"] = MODERN_META
+        return self.send("tools/call", params)
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=10)
+        except Exception:
+            self.proc.kill()
+
+
+def tool_payload(resp):
+    text = resp["result"]["content"][0]["text"]
+    return json.loads(text)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--server", default=None)
+    ap.add_argument("--guest", default=None)
+    args = ap.parse_args()
+
+    server = args.server
+    if server is None:
+        import os
+
+        for cand in ("target/release/rul-mcp-wasm", "target/debug/rul-mcp-wasm"):
+            if os.path.exists(cand):
+                server = cand
+                break
+    guest = args.guest or "target/wasm32-unknown-unknown/release/rul_mcp_guest.wasm"
+
+    print(f"dogfood: server={server} guest={guest}")
+    client = Client(server, guest)
+    try:
+        # --- 1. server/discover, modern era, as the very first request.
+        resp = client.send("server/discover", {"_meta": MODERN_META})
+        result = resp.get("result", {})
+        check(
+            "discover supportedVersions",
+            result.get("supportedVersions") == ["2026-07-28", "2025-06-18"],
+            f"got {result.get('supportedVersions')}",
+        )
+        check(
+            "discover serverInfo",
+            result.get("serverInfo", {}).get("name") == "rul-mcp-wasm",
+            f"got {result.get('serverInfo')}",
+        )
+
+        # --- 2. tools/list: exactly the two meta-tools.
+        resp = client.send("tools/list", {"_meta": MODERN_META})
+        names = [t["name"] for t in resp["result"]["tools"]]
+        check(
+            "tools/list is exactly the two meta-tools",
+            names == ["functions.search", "functions.execute"],
+            f"got {names}",
+        )
+
+        # --- 3+4. search -> execute each sample, exact-equality vs native.
+        # (query, expected top-1 name, inputs, native computation)
+        cases = [
+            (
+                "sum all values total aggregate",
+                "sum_values",
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+                lambda xs: sum(xs),
+            ),
+            (
+                "weighted dot product",
+                "weighted_sum",
+                [1, 2, 3, 4, 5, 6, 7, 8, 0.5, 1.0, 1.5, 2.0, 0.5, 1.0, 1.5, 2.0],
+                lambda xs: sum(a * b for a, b in zip(xs[:8], xs[8:])),
+            ),
+            (
+                "clamp each value into range then sum",
+                "clamp_sum",
+                [-5.0, 15.0, 3.0, 0.0, 10.0, 7.5, -1.0, 20.0],
+                lambda xs: sum(min(max(x, 0.0), 10.0) for x in xs),
+            ),
+        ]
+        for query, want_name, inputs, native in cases:
+            resp = client.call_tool("functions.search", {"query": query, "k": 3})
+            check(
+                f"search '{query}' not a tool error",
+                resp["result"].get("isError") is False,
+                f"got {resp}",
+            )
+            payload = tool_payload(resp)
+            results = payload["results"]
+            check(
+                f"search '{query}' top-1 is {want_name}",
+                results and results[0]["name"] == want_name,
+                f"got {[r['name'] for r in results]}",
+            )
+            fn_id = results[0]["fn_id"]
+
+            resp = client.call_tool(
+                "functions.execute", {"fn_id": fn_id, "inputs": inputs}
+            )
+            check(
+                f"execute {want_name} not a tool error",
+                resp["result"].get("isError") is False,
+                f"got {resp}",
+            )
+            payload = tool_payload(resp)
+            expected = native([float(x) for x in inputs])
+            check(
+                f"execute {want_name} exact-equality (native {expected})",
+                payload["result"] == expected,
+                f"got {payload['result']}",
+            )
+
+        # --- Cross-request health: an error must not poison the server.
+        resp = client.call_tool("functions.execute", {"fn_id": 9999, "inputs": [1.0]})
+        check(
+            "execute unknown fn_id is a tool error, not a crash",
+            resp["result"].get("isError") is True,
+            f"got {resp}",
+        )
+        resp = client.call_tool(
+            "functions.execute", {"fn_id": 0, "inputs": [1, 1, 1, 1, 1, 1, 1, 1]}
+        )
+        payload = tool_payload(resp)
+        check(
+            "server still exact after an error (sum of 8x1.0 == 8.0)",
+            payload["result"] == 8.0,
+            f"got {payload['result']}",
+        )
+    finally:
+        client.close()
+
+    if failures:
+        print(f"\nDOGFOOD VERDICT: FAIL ({len(failures)} check(s) failed)")
+        return 1
+    print("\nDOGFOOD VERDICT: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
