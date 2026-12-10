@@ -43,6 +43,16 @@
 //!
 //! `handle_line` is transport-free so tests and the bench can drive the
 //! exact JSON-RPC path in-process; `main.rs` is a thin stdio shell.
+//!
+//! # Adversarial hardening (issue #2)
+//!
+//! Request lines are capped at `MAX_REQUEST_LINE_BYTES`; a parsed
+//! top-level value that is not a request object gets -32600; `fn_id`
+//! is range-checked instead of wrapping; non-finite execute results
+//! are tool errors, never a silent `"result": null`. The stdio shell
+//! reads bytes with the same cap and answers invalid UTF-8 lines
+//! with -32700 instead of dying. The corpus that pins all of this
+//! lives in `mcp/tests/adversarial.rs`.
 
 use rul_mcp_host::Host;
 use serde_json::{json, Value};
@@ -83,6 +93,42 @@ pub const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// for the modern error — see ADR-002 §5.)
 pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
+/// Hard cap on one request line, in bytes (16 MiB). Requests are
+/// single-line JSON; the largest legitimate payload is an execute
+/// frame, and 16 MiB of JSON numbers is ~700k f64 elements — far
+/// beyond any registered function's frame. The cap exists because the
+/// stdio shell buffers one whole line before parsing: without it a
+/// peer can force unbounded memory growth with a line that never
+/// ends (issue #2). Enforced in `handle_line` (defense in depth for
+/// in-process callers) and again by the bounded reader in `main.rs`,
+/// which never buffers more than this plus one chunk.
+pub const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The response for a request line longer than
+/// `MAX_REQUEST_LINE_BYTES`. Shared by `handle_line` and the stdio
+/// shell so both layers answer identically: -32600 (the request was
+/// never parsed, so it cannot be treated as a valid Request object).
+pub fn oversized_line_response() -> String {
+    error_line(
+        &Value::Null,
+        -32600,
+        &format!("invalid request: request line exceeds the {MAX_REQUEST_LINE_BYTES}-byte limit"),
+    )
+}
+
+/// The response for a stdio line that is not valid UTF-8: -32700,
+/// the same family as a JSON parse error (the line never became
+/// text, let alone JSON). The stdio shell emits this and keeps
+/// serving — before issue #2 an invalid-UTF-8 line killed the
+/// whole server process.
+pub fn invalid_utf8_response() -> String {
+    error_line(
+        &Value::Null,
+        -32700,
+        "parse error: request line is not valid UTF-8",
+    )
+}
+
 pub struct Server {
     host: Host,
     /// True once a legacy client completed `initialize`. This is the
@@ -107,6 +153,13 @@ impl Server {
     /// Handle one JSON-RPC line. Returns the response line, or None for
     /// notifications (which must not be answered).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
+        // FIX(#2): reject oversized lines before parsing — parsing a
+        // peer-controlled line of unbounded length is the memory-DoS
+        // surface; the stdio shell enforces the same cap while
+        // reading, this guard covers in-process callers.
+        if line.len() > MAX_REQUEST_LINE_BYTES {
+            return Some(oversized_line_response());
+        }
         let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
@@ -117,6 +170,17 @@ impl Server {
                 ));
             }
         };
+        // FIX(#2): a parsed top-level value that is not an object —
+        // a batch array, a bare scalar — is not a Request object.
+        // It used to fall through to "method not found: " (-32601);
+        // JSON-RPC defines -32600 Invalid Request for exactly this.
+        if !req.is_object() {
+            return Some(error_line(
+                &Value::Null,
+                -32600,
+                "invalid request: top-level value must be a JSON-RPC request object",
+            ));
+        }
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         if method.starts_with("notifications/") || method == "initialized" {
@@ -256,11 +320,22 @@ impl Server {
                 tool_result(id, &json!({"results": results}).to_string(), false, era)
             }
             TOOL_EXECUTE => {
-                let Some(fn_id) = args.get("fn_id").and_then(Value::as_u64) else {
+                let Some(fn_id_raw) = args.get("fn_id").and_then(Value::as_u64) else {
                     return error_line(
                         id,
                         -32602,
                         "functions.execute requires integer argument `fn_id`",
+                    );
+                };
+                // FIX(#2): fn_id is a u32 handle. A plain `as u32`
+                // cast silently wrapped out-of-range values — fn_id
+                // 4294967296 (2^32) executed function 0 and returned
+                // its result as if nothing was wrong. Reject instead.
+                let Ok(fn_id) = u32::try_from(fn_id_raw) else {
+                    return error_line(
+                        id,
+                        -32602,
+                        "functions.execute argument `fn_id` is out of range",
                     );
                 };
                 let Some(inputs) = args.get("inputs").and_then(Value::as_array) else {
@@ -274,7 +349,20 @@ impl Server {
                 if frame.len() != inputs.len() {
                     return error_line(id, -32602, "`inputs` must contain only numbers");
                 }
-                match self.host.execute(fn_id as u32, &frame) {
+                match self.host.execute(fn_id, &frame) {
+                    // FIX(#2): a non-finite result (inf from overflow,
+                    // NaN from inf + -inf, both reachable with finite
+                    // inputs like 1e308 * 1e308) used to serialize as
+                    // `"result": null` with isError=false — valid JSON
+                    // but silently wrong data. Report it as a tool
+                    // error instead; the wire format stays valid and
+                    // the failure is visible to the caller.
+                    Ok(outcome) if !outcome.result.is_finite() => tool_result(
+                        id,
+                        "execute failed: program produced a non-finite result (inf or NaN)",
+                        true,
+                        era,
+                    ),
                     Ok(outcome) => tool_result(
                         id,
                         &json!({

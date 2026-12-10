@@ -4,13 +4,24 @@
 //! The guest path falls back to $RUL_MCP_GUEST_WASM, then to the
 //! workspace build output `target/wasm32-unknown-unknown/release/
 //! rul_mcp_guest.wasm` relative to the current directory.
+//!
+//! The read loop is byte-based and bounded (issue #2): it never
+//! buffers more than `MAX_REQUEST_LINE_BYTES` for one request,
+//! answers an overlong line with the shared -32600 response and
+//! drains the rest of that line, and answers a line that is not
+//! valid UTF-8 with -32700 — in both cases the server keeps
+//! serving. (The previous `BufRead::lines()` loop had no length
+//! limit and let a single invalid-UTF-8 line kill the process.)
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rul_mcp_host::Host;
-use rul_mcp_wasm::{register_samples, Server};
+use rul_mcp_wasm::{
+    invalid_utf8_response, oversized_line_response, register_samples, Server,
+    MAX_REQUEST_LINE_BYTES,
+};
 
 fn guest_path() -> PathBuf {
     let mut args = std::env::args().skip(1);
@@ -27,6 +38,78 @@ fn guest_path() -> PathBuf {
     PathBuf::from("target/wasm32-unknown-unknown/release/rul_mcp_guest.wasm")
 }
 
+/// One raw request line as read from stdin.
+enum RawLine {
+    /// Clean end of input: no bytes, no partial line pending.
+    Eof,
+    /// A complete (or EOF-terminated) line, newline stripped.
+    Text(String),
+    /// The line exceeded `MAX_REQUEST_LINE_BYTES`; the rest of it
+    /// has already been drained and discarded.
+    Oversized,
+    /// The line's bytes are not valid UTF-8.
+    InvalidUtf8,
+}
+
+/// Read one line from `reader` without ever buffering more than
+/// `MAX_REQUEST_LINE_BYTES` + one chunk. Reading is chunked through
+/// a `take` adapter so a peer streaming an endless line cannot grow
+/// memory: once the cap trips, further chunks are discarded until
+/// the line finally ends (or EOF does).
+fn read_request_line(reader: &mut impl BufRead) -> std::io::Result<RawLine> {
+    const CHUNK: u64 = 8192;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    loop {
+        let mut chunk: Vec<u8> = Vec::new();
+        let n = reader.by_ref().take(CHUNK).read_until(b'\n', &mut chunk)?;
+        if n == 0 {
+            // EOF. A pending partial line still counts as a line
+            // (the pre-#2 `lines()` loop yielded it too); a pending
+            // oversized line still counts as oversized.
+            if oversized {
+                return Ok(RawLine::Oversized);
+            }
+            if buf.is_empty() {
+                return Ok(RawLine::Eof);
+            }
+            break;
+        }
+        let ends_line = chunk.ends_with(b"\n");
+        if !oversized {
+            // +1 tolerates the trailing '\n' itself.
+            if buf.len() + chunk.len() > MAX_REQUEST_LINE_BYTES + 1 {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(&chunk);
+            }
+        }
+        if ends_line {
+            break;
+        }
+        if n < CHUNK as usize {
+            // read_until stopped short of the chunk budget without a
+            // newline: that is EOF — this was the final line.
+            break;
+        }
+    }
+    if oversized {
+        return Ok(RawLine::Oversized);
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => Ok(RawLine::Text(text)),
+        Err(_) => Ok(RawLine::InvalidUtf8),
+    }
+}
+
 fn run() -> Result<(), String> {
     let path = guest_path();
     let mut host = Host::load_guest_file(&path).map_err(|e| e.to_string())?;
@@ -34,13 +117,21 @@ fn run() -> Result<(), String> {
     let mut server = Server::new(host);
 
     let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
     let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(response) = server.handle_line(&line) {
+    loop {
+        let response = match read_request_line(&mut reader).map_err(|e| e.to_string())? {
+            RawLine::Eof => break,
+            RawLine::Oversized => Some(oversized_line_response()),
+            RawLine::InvalidUtf8 => Some(invalid_utf8_response()),
+            RawLine::Text(line) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                server.handle_line(&line)
+            }
+        };
+        if let Some(response) = response {
             writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;
         }
