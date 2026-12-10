@@ -1,0 +1,58 @@
+# CI for rul-mcp-wasm (issue #1).
+#
+# fmt + clippy + native tests run on the default members (host + mcp).
+# The guest only makes sense for wasm32-unknown-unknown, so it is built
+# in its own job (scripts/build-guest.sh) and its .wasm is passed to the
+# test job as an artifact — the host integration and MCP e2e tests load
+# that file and assert it exists (see host/tests/integration.rs).
+# No coverage upload, no deploy, no secrets.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  guest:
+    name: guest wasm32 build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: build guest
+        run: scripts/build-guest.sh
+      - name: verify artifact exists
+        run: test -s target/wasm32-unknown-unknown/release/rul_mcp_guest.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rul-mcp-guest
+          path: target/wasm32-unknown-unknown/release/rul_mcp_guest.wasm
+          if-no-files-found: error
+
+  check:
+    name: fmt / clippy / test
+    runs-on: ubuntu-latest
+    needs: guest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: fetch guest wasm (needed by host/mcp tests)
+        uses: actions/download-artifact@v4
+        with:
+          name: rul-mcp-guest
+          path: target/wasm32-unknown-unknown/release
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace

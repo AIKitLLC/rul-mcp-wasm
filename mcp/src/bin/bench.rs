@@ -18,7 +18,7 @@
 //! bench does NOT measure TurboMCP itself and does NOT compare against
 //! native rul execution.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rul_mcp_host::Host;
@@ -52,7 +52,7 @@ fn fmt_d(d: Duration) -> String {
 /// Legacy sends `initialize` first, then bare `tools/call` lines;
 /// modern never initializes and carries `_meta` on every request.
 /// Same tiny program (sum of 8 f64), same guest execution underneath.
-fn era_server(path: &PathBuf, modern: bool) -> (Server, String) {
+fn era_server(path: &Path, modern: bool) -> (Server, String) {
     let mut host = Host::load_guest_file(path).expect("load guest (era bench)");
     host.register_function(
         "sum_values",
@@ -117,7 +117,7 @@ fn era_call(server: &mut Server, request: &str) -> Duration {
 /// second block — always modern — absorbed whatever load arrived
 /// mid-run, and sequential runs overstated the modern delta.)
 fn era_execute_stats_interleaved(
-    path: &PathBuf,
+    path: &Path,
 ) -> (
     (Duration, Duration, Duration),
     (Duration, Duration, Duration),

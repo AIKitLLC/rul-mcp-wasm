@@ -92,13 +92,16 @@ pub extern "C" fn guest_execute(fn_id: u32, len: u32) -> f64 {
     let frame: Vec<f64> = {
         let scratch = SCRATCH.lock().unwrap();
         let n = (len as usize).min(scratch.len());
-        if n % 8 != 0 {
+        if !n.is_multiple_of(8) {
             set_last_error(2);
             return f64::NAN;
         }
+        // n is a multiple of 8 (checked above), so the remainder is empty.
         scratch[..n]
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
             .collect()
     };
     let programs = PROGRAMS.lock().unwrap();
