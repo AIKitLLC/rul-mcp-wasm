@@ -9,8 +9,11 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-# AIKitLLC/rul fork checkout (branch ci/wasm-verify, HEAD b5a7353) which
-# includes PR #74 (commit 9e8b92a) making the rul library compile for
-# wasm32-unknown-unknown. Pristine upstream rul does NOT compile for
-# wasm32 (Tier-0 OS surface in engine.rs). See docs/ADR-001.md.
-rul = { path = "../../rul-upstream/rul-fork" }
+# Vendored rul library (vendor/rul), pinned at AIKitLLC/rul fork commit
+# b5a7353cf93a54f58b8c9de93813b78d03fe97ce (branch ci/wasm-verify),
+# which includes PR #74 (commit 9e8b92a) making the rul library compile
+# for wasm32-unknown-unknown. Pristine upstream rul does NOT compile
+# for wasm32 (Tier-0 OS surface in engine.rs). The repo is
+# self-contained: no path outside this tree is referenced.
+# See vendor/PROVENANCE.md and docs/ADR-003.md.
+rul = { path = "../vendor/rul" }

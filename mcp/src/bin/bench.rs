@@ -144,6 +144,18 @@ fn era_execute_stats_interleaved(
 
 fn main() {
     let path = guest_path();
+
+    // --- (0) Guest module load: compile + instantiate, fresh Host
+    // each time (Slice 3: the JIT-vs-interpreter one-time cost). ---
+    let mut load_samples = Vec::new();
+    for _ in 0..10 {
+        let start = Instant::now();
+        let h = Host::load_guest_file(&path).expect("load guest (timing)");
+        load_samples.push(start.elapsed());
+        drop(h);
+    }
+    let (load_mean, load_median, load_p95) = stats(load_samples);
+
     let mut host = Host::load_guest_file(&path).expect("load guest");
 
     // --- Registry of 1,000 synthetic functions (setup, not timed) ---
@@ -235,6 +247,12 @@ fn main() {
 
     println!("| Measurement | Mean | Median | p95 | Iters |");
     println!("|---|---|---|---|---|");
+    println!(
+        "| Guest load — compile + instantiate module (fresh Host) | {} | {} | {} | 10 |",
+        fmt_d(load_mean),
+        fmt_d(load_median),
+        fmt_d(load_p95)
+    );
     println!(
         "| SEARCH over 1,000-function registry (k=5) | {} | {} | {} | 300 |",
         fmt_d(search_mean),

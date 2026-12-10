@@ -1,0 +1,44 @@
+# Vendored copy of the `rul` library crate — see PROVENANCE.md in this
+# directory for the exact upstream commit and the refresh procedure.
+# Trimmed vs upstream: the [[bin]] targets (rul / rul-bench / rul-mcp)
+# and their sources (src/bin/) are NOT vendored; only the library is
+# needed by the guest and by the host's native-oracle tests. The empty
+# [workspace] table detaches this crate from the surrounding
+# rul-mcp-wasm workspace so it builds purely as a path dependency.
+[workspace]
+
+[package]
+name = "rul"
+version = "1.2.0"
+edition = "2021"
+authors = ["Tran Trong Tri (Tymon Tran) <tymon3568@gmail.com>"]
+description = "The Rul Programming Language For AI/SI Agents."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rul-lang/rul"
+homepage = "https://rul-lang.org"
+readme = "README.md"
+keywords = ["ai-agents", "compiler", "binary-ir", "simd", "columnar"]
+categories = ["compilers", "science", "concurrency"]
+
+[lib]
+name = "rul"
+path = "src/lib.rs"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unused_lifetimes = "warn"
+
+[lints.clippy]
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+clone_on_ref_ptr = "warn"
+implicit_clone = "warn"
+map_err_ignore = "warn"
+unused_result_ok = "warn"

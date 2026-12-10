@@ -11,4 +11,5 @@ wasmi = "2.0.5"
 [dev-dependencies]
 # Native oracle for the exact-equality tests only. The host library
 # itself never links rul: all rul execution happens inside the guest.
-rul = { path = "../../rul-upstream/rul-fork" }
+# Same vendored copy the guest is built from (vendor/PROVENANCE.md).
+rul = { path = "../vendor/rul" }
