@@ -19,6 +19,24 @@
 //! successful mutation — registration and unregistration (issue #5);
 //! execute results carry that version so callers can detect registry
 //! changes.
+//!
+//! # Persistence (issue #6, ADR-005)
+//!
+//! The registry is in-memory by default. When the operator points
+//! the host at a snapshot file (`Host::set_snapshot_path`, wired to
+//! `--registry-file` in the server binary), every successful
+//! mutation rewrites the snapshot atomically — write to a temp file
+//! in the same directory, fsync, rename over the old snapshot, fsync
+//! the directory — so a `kill -9` mid-write leaves either the old or
+//! the new snapshot, never a torn one. On startup the binary loads
+//! the snapshot and restores it: every program goes back through the
+//! guest's assemble + CAP_NONE + verify-once admission gate (disk
+//! bytes are never trusted), and `fn_id`s, `next_id` and
+//! `registry_version` are restored exactly, so handles survive
+//! restarts. A snapshot that fails to parse, fails validation, or
+//! contains a program the guest now rejects aborts the restore (and
+//! the server's startup) instead of silently serving a partial or
+//! empty registry.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -73,6 +91,10 @@ pub enum HostError {
     ExecuteFailed {
         code: i32,
     },
+    /// Snapshot save/load/restore failure (issue #6). Restore
+    /// failures abort startup: the server must never silently serve
+    /// a partial or empty registry in place of the persisted one.
+    Persistence(String),
 }
 
 impl fmt::Display for HostError {
@@ -91,6 +113,7 @@ impl fmt::Display for HostError {
                 write!(f, "fn_id {fn_id} expects {expected} f64 inputs, got {got}")
             }
             HostError::ExecuteFailed { code } => write!(f, "guest execute failed (code {code})"),
+            HostError::Persistence(m) => write!(f, "registry persistence error: {m}"),
         }
     }
 }
@@ -107,6 +130,36 @@ pub struct FunctionMeta {
     /// Total f64 elements the program's arenas expect.
     pub frame_len: usize,
 }
+
+/// One function's persisted state (issue #6): everything needed to
+/// re-admit the program through the guest on restore. `frame_len`
+/// is deliberately NOT persisted — it is recomputed by the guest's
+/// admission path on restore, so a tampered snapshot cannot smuggle
+/// in a frame shape the verifier never saw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotEntry {
+    pub fn_id: u32,
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub source: String,
+}
+
+/// A whole-registry snapshot (issue #6, ADR-005): the entries plus
+/// the two counters that make handles meaningful across restarts —
+/// `next_id` (so a post-restore registration can never reuse a
+/// retired id) and `registry_version` (so clients comparing versions
+/// across a restart see continuity, not a reset).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegistrySnapshot {
+    pub registry_version: u64,
+    pub next_id: u32,
+    pub functions: Vec<SnapshotEntry>,
+}
+
+/// Snapshot file format version written by `Host::save_snapshot`.
+/// A file carrying any other version is rejected at load.
+pub const SNAPSHOT_FORMAT: u64 = 1;
 
 #[derive(Clone, Debug)]
 pub struct SearchHit {
@@ -188,6 +241,11 @@ pub struct Host {
     by_id: HashMap<u32, usize>,
     next_id: u32,
     registry_version: u64,
+    /// Snapshot file for registry persistence (issue #6). `None`
+    /// (the default) keeps the registry purely in-memory, exactly
+    /// the pre-#6 behavior; `Some` makes every successful mutation
+    /// rewrite the snapshot atomically.
+    snapshot_path: Option<std::path::PathBuf>,
 }
 
 impl Host {
@@ -244,6 +302,7 @@ impl Host {
             by_id: HashMap::new(),
             next_id: 0,
             registry_version: 0,
+            snapshot_path: None,
         })
     }
 
@@ -301,6 +360,28 @@ impl Host {
         source: &str,
     ) -> Result<u32, HostError> {
         let fn_id = self.next_id;
+        self.register_admitted(fn_id, name, description, tags, source)?;
+        self.next_id += 1;
+        self.registry_version += 1;
+        self.persist_snapshot()?;
+        Ok(fn_id)
+    }
+
+    /// The admission half of registration, shared by
+    /// `register_function` (fresh id from `next_id`) and snapshot
+    /// restore (issue #6: the id comes from the snapshot and must be
+    /// preserved exactly). Runs the guest's verify-once path and, on
+    /// success, indexes the metadata for SEARCH. Does NOT touch
+    /// `next_id` / `registry_version` and does NOT persist — the
+    /// caller owns the bookkeeping.
+    fn register_admitted(
+        &mut self,
+        fn_id: u32,
+        name: &str,
+        description: &str,
+        tags: &[&str],
+        source: &str,
+    ) -> Result<(), HostError> {
         // Fuel must be topped up BEFORE any guest call (a fresh store
         // has zero fuel, and even guest_alloc does real work).
         self.store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
@@ -345,9 +426,7 @@ impl Host {
         self.embeddings.push(embedding);
         self.token_hashes.push(hashes);
         self.by_id.insert(fn_id, self.registry.len() - 1);
-        self.next_id += 1;
-        self.registry_version += 1;
-        Ok(fn_id)
+        Ok(())
     }
 
     /// Unregister a function (issue #5): drop the program from the
@@ -385,6 +464,135 @@ impl Host {
             .map(|(i, m)| (m.fn_id, i))
             .collect();
         self.registry_version += 1;
+        self.persist_snapshot()?;
+        Ok(())
+    }
+
+    // ---- Registry persistence (issue #6, ADR-005) ----
+
+    /// Point this host at a snapshot file. From now on every
+    /// successful register/unregister rewrites the snapshot
+    /// atomically. Setting the path does not itself write anything —
+    /// the server binary calls `save_snapshot` once at startup when
+    /// it seeds a fresh registry (the startup samples), so the file
+    /// exists before the first client mutation.
+    pub fn set_snapshot_path(&mut self, path: std::path::PathBuf) {
+        self.snapshot_path = Some(path);
+    }
+
+    pub fn snapshot_path(&self) -> Option<&std::path::Path> {
+        self.snapshot_path.as_deref()
+    }
+
+    /// The registry's current state as a snapshot value: entries in
+    /// registry order (ascending registration order; `fn_id`s are
+    /// monotonic so this is also ascending id order, with gaps where
+    /// functions were unregistered).
+    pub fn snapshot(&self) -> RegistrySnapshot {
+        RegistrySnapshot {
+            registry_version: self.registry_version,
+            next_id: self.next_id,
+            functions: self
+                .registry
+                .iter()
+                .map(|m| SnapshotEntry {
+                    fn_id: m.fn_id,
+                    name: m.name.clone(),
+                    description: m.description.clone(),
+                    tags: m.tags.clone(),
+                    source: m.source.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Rewrite the snapshot file atomically, if a path is set.
+    /// No-op (Ok) when persistence is off. Big O: O(snapshot size)
+    /// per mutation — mutations are rare administrative operations;
+    /// EXECUTE/SEARCH never touch the disk.
+    fn persist_snapshot(&self) -> Result<(), HostError> {
+        let Some(path) = self.snapshot_path.clone() else {
+            return Ok(());
+        };
+        write_snapshot_atomic(&path, &self.snapshot())
+    }
+
+    /// Explicitly write the current snapshot to the configured path
+    /// (startup seeding; see `set_snapshot_path`).
+    pub fn save_snapshot(&self) -> Result<(), HostError> {
+        if self.snapshot_path.is_none() {
+            return Err(HostError::Persistence(
+                "save_snapshot called with no snapshot path set".into(),
+            ));
+        }
+        self.persist_snapshot()
+    }
+
+    /// Load and validate a snapshot file. Validation is structural
+    /// only (format version, field types, unique `fn_id`s, every
+    /// `fn_id < next_id`); the programs themselves are re-verified
+    /// by the guest in `restore_snapshot`, never trusted from disk.
+    pub fn load_snapshot(path: &std::path::Path) -> Result<RegistrySnapshot, HostError> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            HostError::Persistence(format!("read snapshot {}: {e}", path.display()))
+        })?;
+        parse_snapshot(&bytes)
+            .map_err(|m| HostError::Persistence(format!("snapshot {}: {m}", path.display())))
+    }
+
+    /// Restore a snapshot into an EMPTY registry, re-verifying
+    /// every program through the guest admission gate. Callers set
+    /// the snapshot path only AFTER a successful restore (so a
+    /// rollback can never overwrite the good file with partial
+    /// state). On any
+    /// failure the partially restored entries are rolled back (the
+    /// guest copies are unregistered, host state reset), so a failed
+    /// restore leaves the host exactly as empty as it started —
+    /// callers must treat the error as fatal for startup rather than
+    /// serve a half-restored registry. On success `fn_id`s,
+    /// `next_id` and `registry_version` match the snapshot exactly.
+    /// Big O: O(total source size) for the guest admission paths.
+    pub fn restore_snapshot(&mut self, snap: &RegistrySnapshot) -> Result<(), HostError> {
+        if !self.registry.is_empty() {
+            return Err(HostError::Persistence(
+                "restore requires an empty registry".into(),
+            ));
+        }
+        let mut restored: Vec<u32> = Vec::with_capacity(snap.functions.len());
+        let outcome = (|| {
+            for entry in &snap.functions {
+                if self.by_id.contains_key(&entry.fn_id) {
+                    return Err(HostError::Persistence(format!(
+                        "snapshot has duplicate fn_id {}",
+                        entry.fn_id
+                    )));
+                }
+                let tag_refs: Vec<&str> = entry.tags.iter().map(String::as_str).collect();
+                self.register_admitted(
+                    entry.fn_id,
+                    &entry.name,
+                    &entry.description,
+                    &tag_refs,
+                    &entry.source,
+                )?;
+                restored.push(entry.fn_id);
+            }
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            // Roll back: drop every partially restored entry from
+            // host + guest and reset the counters. Rollback failures
+            // are secondary — the original error is the one callers
+            // must see, and startup aborts either way.
+            for fn_id in restored {
+                let _ = self.unregister_function(fn_id);
+            }
+            self.next_id = 0;
+            self.registry_version = 0;
+            return Err(e);
+        }
+        self.next_id = snap.next_id;
+        self.registry_version = snap.registry_version;
         Ok(())
     }
 
@@ -468,6 +676,156 @@ impl Host {
             registry_version: self.registry_version,
         })
     }
+}
+
+/// Serialize a snapshot to its on-disk JSON form.
+fn snapshot_to_json(snap: &RegistrySnapshot) -> String {
+    let functions: Vec<serde_json::Value> = snap
+        .functions
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "fn_id": e.fn_id,
+                "name": e.name,
+                "description": e.description,
+                "tags": e.tags,
+                "source": e.source,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "format": SNAPSHOT_FORMAT,
+        "registry_version": snap.registry_version,
+        "next_id": snap.next_id,
+        "functions": functions,
+    })
+    .to_string()
+}
+
+/// Parse + structurally validate snapshot bytes (see
+/// `Host::load_snapshot`). Every check names what is wrong: a
+/// corrupt snapshot is an operator-visible startup error, never a
+/// silent empty registry.
+fn parse_snapshot(bytes: &[u8]) -> Result<RegistrySnapshot, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("file is not valid JSON: {e}"))?;
+    let format = value
+        .get("format")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("missing or non-integer `format`")?;
+    if format != SNAPSHOT_FORMAT {
+        return Err(format!(
+            "unsupported snapshot format {format} (this build writes format {SNAPSHOT_FORMAT})"
+        ));
+    }
+    let registry_version = value
+        .get("registry_version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("missing or non-integer `registry_version`")?;
+    let next_id_raw = value
+        .get("next_id")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("missing or non-integer `next_id`")?;
+    let next_id =
+        u32::try_from(next_id_raw).map_err(|_| "`next_id` is out of range".to_string())?;
+    let items = value
+        .get("functions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing or non-array `functions`")?;
+    let mut functions = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = |field: &str| format!("functions[{i}]: missing or mistyped `{field}`");
+        let fn_id_raw = item
+            .get("fn_id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| at("fn_id"))?;
+        let fn_id = u32::try_from(fn_id_raw).map_err(|_| at("fn_id"))?;
+        if fn_id >= next_id {
+            return Err(format!(
+                "functions[{i}]: fn_id {fn_id} is not below next_id {next_id}"
+            ));
+        }
+        if !seen.insert(fn_id) {
+            return Err(format!("functions[{i}]: duplicate fn_id {fn_id}"));
+        }
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| at("name"))?
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| at("description"))?
+            .to_string();
+        let tags: Vec<String> = match item.get("tags") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(items)) => {
+                let mut tags = Vec::with_capacity(items.len());
+                for t in items {
+                    tags.push(t.as_str().ok_or_else(|| at("tags"))?.to_string());
+                }
+                tags
+            }
+            Some(_) => return Err(at("tags")),
+        };
+        let source = item
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| at("source"))?
+            .to_string();
+        functions.push(SnapshotEntry {
+            fn_id,
+            name,
+            description,
+            tags,
+            source,
+        });
+    }
+    Ok(RegistrySnapshot {
+        registry_version,
+        next_id,
+        functions,
+    })
+}
+
+/// Write a snapshot so a crash mid-write can never tear the file
+/// (issue #6 gate): serialize to a temp file in the SAME directory
+/// (same filesystem, so the rename is atomic), fsync the temp file,
+/// rename over the destination, then fsync the directory so the
+/// rename itself is durable. A `kill -9` at any point leaves the
+/// old snapshot, the new snapshot, or an orphaned temp file (which
+/// the next write reuses and nothing ever reads) — never a torn
+/// destination.
+fn write_snapshot_atomic(path: &std::path::Path, snap: &RegistrySnapshot) -> Result<(), HostError> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let bytes = snapshot_to_json(snap);
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        // Fsync the directory so the rename survives a power loss,
+        // not just a process kill.
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::File::open(dir)?.sync_all()?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(HostError::Persistence(format!(
+            "write snapshot {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn search_text(name: &str, description: &str, tags: &[String], source: &str) -> String {

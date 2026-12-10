@@ -22,6 +22,10 @@ JSON-RPC on its stdin/stdout, and checks:
      and completes register -> search -> execute (exact) ->
      unregister -> execute-fails with `unknown fn_id`. The default
      instance above proves registration stays OFF unless opted in.
+  6. Persistence (issue #6 / ADR-005): an instance started with
+     `--registry-file` registers a function, is killed with SIGKILL
+     (no shutdown hook), and after a restart the same fn_id executes
+     with the exact same result at the same registry_version.
 
 Usage:
     python3 tools/dogfood.py [--server PATH] [--guest PATH]
@@ -293,6 +297,75 @@ def main():
         )
     finally:
         reg.close()
+
+    # --- 6. Persistence: register -> SIGKILL -> restart -> exact.
+    print("dogfood: persistence flow (--registry-file, kill -9 restart)")
+    import os
+    import tempfile
+
+    double_src = (
+        "cap 0x0\n"
+        "arena 0 len=8 lane=f64x8\n"
+        "node $v = ArenaInput f64x8 a=0\n"
+        "node $two = ConstF64 f64x1 const=2.0\n"
+        "node $d = Mul f64x8 a=$v b=$two\n"
+        "node $s = ReduceSum f64x1 a=$d\n"
+        "output $s\n"
+    )
+    inputs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    with tempfile.TemporaryDirectory(prefix="rul-mcp-dogfood-") as td:
+        registry_file = os.path.join(td, "registry.json")
+        args = ["--enable-register", "--registry-file", registry_file]
+        first = Client(server, guest, args)
+        resp = first.call_tool(
+            "functions.register",
+            {
+                "name": "double_sum",
+                "description": "Double each value then sum the doubled values",
+                "tags": ["double", "sum"],
+                "source": double_src,
+            },
+        )
+        payload = tool_payload(resp)
+        check(
+            "persisted register returns fn_id 3 at registry_version 4",
+            payload["fn_id"] == 3 and payload["registry_version"] == 4,
+            f"got {payload}",
+        )
+        # SIGKILL: no shutdown hook runs; the snapshot must already
+        # be complete on disk from the mutation itself.
+        first.proc.kill()
+        first.proc.wait(timeout=10)
+        check(
+            "snapshot file exists after kill -9",
+            os.path.exists(registry_file),
+        )
+        second = Client(server, guest, args)
+        try:
+            resp = second.call_tool(
+                "functions.execute", {"fn_id": 3, "inputs": inputs}
+            )
+            payload = tool_payload(resp)
+            check(
+                "execute after kill -9 restart is exact (72.0, version 4)",
+                resp["result"].get("isError") is False
+                and payload["result"] == 2.0 * sum(inputs)
+                and payload["registry_version"] == 4,
+                f"got {payload}",
+            )
+            resp = second.call_tool(
+                "functions.search", {"query": "double doubled values", "k": 3}
+            )
+            payload = tool_payload(resp)
+            check(
+                "search after restart finds double_sum at fn_id 3",
+                payload["results"]
+                and payload["results"][0]["name"] == "double_sum"
+                and payload["results"][0]["fn_id"] == 3,
+                f"got {payload['results']}",
+            )
+        finally:
+            second.close()
 
     if failures:
         print(f"\nDOGFOOD VERDICT: FAIL ({len(failures)} check(s) failed)")

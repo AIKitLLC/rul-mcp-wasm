@@ -1,6 +1,6 @@
 //! Stdio shell for the rul-mcp-wasm MCP server.
 //!
-//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register]`
+//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>]`
 //! The guest path falls back to $RUL_MCP_GUEST_WASM, then to the
 //! workspace build output `target/wasm32-unknown-unknown/release/
 //! rul_mcp_guest.wasm` relative to the current directory.
@@ -10,6 +10,16 @@
 //! OFF by default — see ADR-004: a publicly reachable deployment
 //! must not let any client mutate the registry unless its operator
 //! explicitly opted in.
+//!
+//! `--registry-file <path>` (fallback $RUL_MCP_REGISTRY_FILE) turns
+//! on registry persistence (issue #6, ADR-005). If the file exists
+//! it is restored — every program re-verified in the guest — INSTEAD
+//! of registering the startup samples, and startup fails if the
+//! snapshot is unreadable or a program no longer verifies: the
+//! server never silently serves an empty registry in place of a
+//! persisted one. If the file does not exist, the samples are
+//! registered and the initial snapshot is written. From then on
+//! every register/unregister rewrites the snapshot atomically.
 //!
 //! The read loop is byte-based and bounded (issue #2): it never
 //! buffers more than `MAX_REQUEST_LINE_BYTES` for one request,
@@ -120,10 +130,41 @@ fn registration_enabled() -> bool {
     std::env::args().skip(1).any(|a| a == "--enable-register")
 }
 
+fn registry_file() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--registry-file" {
+            if let Some(p) = args.next() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    std::env::var("RUL_MCP_REGISTRY_FILE")
+        .ok()
+        .map(PathBuf::from)
+}
+
 fn run() -> Result<(), String> {
     let path = guest_path();
     let mut host = Host::load_guest_file(&path).map_err(|e| e.to_string())?;
-    register_samples(&mut host);
+    match registry_file() {
+        Some(file) if file.exists() => {
+            // Restore INSTEAD of the samples (the snapshot was taken
+            // from a registry that already contains them). Any error
+            // aborts startup — see the module docs / ADR-005.
+            let snap = Host::load_snapshot(&file).map_err(|e| e.to_string())?;
+            host.restore_snapshot(&snap).map_err(|e| e.to_string())?;
+            host.set_snapshot_path(file);
+        }
+        Some(file) => {
+            register_samples(&mut host);
+            host.set_snapshot_path(file);
+            host.save_snapshot().map_err(|e| e.to_string())?;
+        }
+        None => {
+            register_samples(&mut host);
+        }
+    }
     let mut server = Server::new(host);
     server.set_registration_enabled(registration_enabled());
 

@@ -630,6 +630,7 @@ name = "rul-mcp-host"
 version = "0.1.0"
 dependencies = [
  "rul",
+ "serde_json",
  "wasmtime",
 ]
 

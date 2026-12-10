@@ -62,6 +62,15 @@ The server binary pre-registers three sample functions
   never reused, so an unregistered id fails EXECUTE with
   `unknown fn_id` forever.
 
+- **PERSISTENCE** (opt-in, issue #6 / [docs/ADR-005.md](docs/ADR-005.md)) —
+  with `--registry-file <path>` the registry survives restarts:
+  every register/unregister rewrites a JSON snapshot atomically
+  (temp file + fsync + rename), so `kill -9` never tears it, and on
+  startup the snapshot is restored with every program re-verified
+  in the guest under its original `fn_id`. A corrupt snapshot aborts
+  startup instead of silently serving an empty registry. Without
+  the flag the registry is in-memory only.
+
 ## Protocol: dual-era MCP (Slice 2)
 
 The server speaks two eras of MCP over stdio; the era is picked
@@ -147,5 +156,5 @@ cargo run --release -p rul-mcp-wasm --bin bench
   tracking a newer upstream rev is a deliberate re-vendor following
   `vendor/PROVENANCE.md`, not an automatic update.
 - Registration over MCP is opt-in (`--enable-register`, ADR-004);
-  the registry is in-memory only — persistence across restarts is
-  issue #6.
+  registry persistence is likewise opt-in (`--registry-file`,
+  ADR-005) and off by default.
