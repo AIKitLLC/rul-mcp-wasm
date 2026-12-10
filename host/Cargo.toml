@@ -2,11 +2,18 @@
 name = "rul-mcp-host"
 version = "0.1.0"
 edition = "2021"
-description = "Host library for rul-mcp-wasm: loads the rul guest into wasmi, owns the function registry, SEARCH index and EXECUTE dispatch."
+description = "Host library for rul-mcp-wasm: loads the rul guest into wasmtime, owns the function registry, SEARCH index and EXECUTE dispatch."
 publish = false
 
 [dependencies]
-wasmi = "2.0.5"
+# JIT runtime (Slice 3 swap from the wasmi interpreter — ADR-003).
+# Minimal surface: binary modules only (no wat), no async, no WASI,
+# no component model.
+wasmtime = { version = "51", default-features = false, features = [
+    "cranelift",
+    "runtime",
+    "std",
+] }
 
 [dev-dependencies]
 # Native oracle for the exact-equality tests only. The host library

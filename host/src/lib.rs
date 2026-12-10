@@ -2,7 +2,7 @@
 //!
 //! Owns everything that must live OUTSIDE the WASM sandbox:
 //!
-//! - the WASM runtime (wasmi) and the instantiated rul guest,
+//! - the WASM runtime (wasmtime, JIT) and the instantiated rul guest,
 //! - the function registry: `fn_id: u32` -> metadata (name, description,
 //!   tags, `.rls` source, expected frame length),
 //! - **SEARCH**: a deterministic two-signal lexical ranker over name +
@@ -21,13 +21,16 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use wasmi::{
-    Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
-};
+use wasmtime::{Config, Engine, Memory, Module, ResourceLimiter, Store, TypedFunc};
 
 /// Embedding dimension for the lexical-hashing SEARCH index.
 pub const EMBED_DIM: usize = 128;
-/// Fuel granted to one guest register call.
+/// Fuel granted to one guest register call. Fuel is set (not topped
+/// up) before every register/execute call — the same refill policy as
+/// the wasmi build. Fuel UNITS are runtime-defined and not comparable
+/// across runtimes (wasmtime ≈ 1 unit per executed instruction);
+/// 500M was re-validated against the wasmtime build by the test suite
+/// and the 1,000-function bench registration (ADR-003).
 pub const REGISTER_FUEL: u64 = 500_000_000;
 /// Fuel granted to one guest execute call.
 pub const EXECUTE_FUEL: u64 = 500_000_000;
@@ -102,8 +105,51 @@ pub struct ExecuteOutcome {
     pub registry_version: u64,
 }
 
+/// Resource limits enforced on the guest store (wasmtime
+/// `ResourceLimiter`; replaces the wasmi `StoreLimits` of Slice 1 —
+/// same envelope, see ADR-003): linear memory may never grow past
+/// `MAX_GUEST_MEMORY`, and the store holds at most one instance with
+/// one memory. Table bounds are generous-but-finite: the guest's
+/// single indirect-function table is all that ever exists.
+struct GuestLimits;
+
+impl ResourceLimiter for GuestLimits {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(desired <= MAX_GUEST_MEMORY)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(desired <= MAX_TABLE_ELEMENTS)
+    }
+
+    fn instances(&self) -> usize {
+        1
+    }
+
+    fn tables(&self) -> usize {
+        10
+    }
+
+    fn memories(&self) -> usize {
+        1
+    }
+}
+
+/// Hard cap on elements in any single guest table.
+pub const MAX_TABLE_ELEMENTS: usize = 1_000_000;
+
 struct HostState {
-    limits: StoreLimits,
+    limits: GuestLimits,
 }
 
 /// The host: one instantiated guest + the registry + the search index.
@@ -126,41 +172,41 @@ pub struct Host {
 }
 
 impl Host {
-    /// Load a guest `.wasm` module and instantiate it under wasmi with
-    /// fuel metering on and a hard memory cap.
+    /// Load a guest `.wasm` module and instantiate it under wasmtime
+    /// (Cranelift JIT) with fuel metering on and a hard memory cap.
+    /// The guest imports nothing, so instantiation needs no linker.
     pub fn load_guest(wasm: &[u8]) -> Result<Host, HostError> {
-        let mut config = Config::default();
+        let mut config = Config::new();
         config.consume_fuel(true);
-        let engine = Engine::new(&config);
+        let engine = Engine::new(&config).map_err(|e| HostError::Runtime(e.to_string()))?;
         let module = Module::new(&engine, wasm).map_err(|e| HostError::Runtime(e.to_string()))?;
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(MAX_GUEST_MEMORY)
-            .instances(1)
-            .build();
-        let mut store = Store::new(&engine, HostState { limits });
+        let mut store = Store::new(
+            &engine,
+            HostState {
+                limits: GuestLimits,
+            },
+        );
         store.limiter(|state| &mut state.limits);
-        let linker = Linker::<HostState>::new(&engine);
-        let instance = linker
-            .instantiate_and_start(&mut store, &module)
+        let instance = wasmtime::Instance::new(&mut store, &module, &[])
             .map_err(|e| HostError::Runtime(e.to_string()))?;
         let memory = instance
-            .get_memory(&store, "memory")
+            .get_memory(&mut store, "memory")
             .ok_or_else(|| HostError::Runtime("guest exports no memory".into()))?;
-        let lookup = |e: wasmi::Error| HostError::Runtime(format!("guest export lookup: {e}"));
+        let lookup = |e: wasmtime::Error| HostError::Runtime(format!("guest export lookup: {e}"));
         let alloc: TypedFunc<u32, u32> = instance
-            .get_typed_func(&store, "guest_alloc")
+            .get_typed_func(&mut store, "guest_alloc")
             .map_err(lookup)?;
         let register_fn: TypedFunc<(u32, u32), i32> = instance
-            .get_typed_func(&store, "guest_register")
+            .get_typed_func(&mut store, "guest_register")
             .map_err(lookup)?;
         let execute_fn: TypedFunc<(u32, u32), f64> = instance
-            .get_typed_func(&store, "guest_execute")
+            .get_typed_func(&mut store, "guest_execute")
             .map_err(lookup)?;
         let last_error_fn: TypedFunc<(), i32> = instance
-            .get_typed_func(&store, "guest_last_error")
+            .get_typed_func(&mut store, "guest_last_error")
             .map_err(lookup)?;
         let frame_len_fn: TypedFunc<u32, i32> = instance
-            .get_typed_func(&store, "guest_frame_len")
+            .get_typed_func(&mut store, "guest_frame_len")
             .map_err(lookup)?;
         Ok(Host {
             alloc,
