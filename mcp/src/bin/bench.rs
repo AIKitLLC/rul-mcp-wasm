@@ -48,11 +48,11 @@ fn fmt_d(d: Duration) -> String {
     format!("{:.1} µs", d.as_nanos() as f64 / 1_000.0)
 }
 
-/// One era's EXECUTE path through the MCP handler (Slice 2). Legacy
-/// sends `initialize` first, then bare `tools/call` lines; modern
-/// never initializes and carries `_meta` on every request. Same tiny
-/// program (sum of 8 f64), same guest execution underneath.
-fn era_execute_stats(path: &PathBuf, modern: bool) -> (Duration, Duration, Duration) {
+/// Build one era's server + request line (Slice 2 era bench).
+/// Legacy sends `initialize` first, then bare `tools/call` lines;
+/// modern never initializes and carries `_meta` on every request.
+/// Same tiny program (sum of 8 f64), same guest execution underneath.
+fn era_server(path: &PathBuf, modern: bool) -> (Server, String) {
     let mut host = Host::load_guest_file(path).expect("load guest (era bench)");
     host.register_function(
         "sum_values",
@@ -87,9 +87,6 @@ fn era_execute_stats(path: &PathBuf, modern: bool) -> (Duration, Duration, Durat
     })
     .to_string();
     // Untimed probe: the request must succeed in the chosen era.
-    // (Both eras' results carry serverInfo `_meta` in this
-    // implementation; the era difference is request-side — an
-    // `initialize` handshake vs per-request `_meta`.)
     let probe: serde_json::Value =
         serde_json::from_str(&server.handle_line(&request).expect("probe response"))
             .expect("parse probe");
@@ -97,22 +94,52 @@ fn era_execute_stats(path: &PathBuf, modern: bool) -> (Duration, Duration, Durat
         probe["result"]["isError"], false,
         "era probe failed (modern = {modern}): {probe}"
     );
+    (server, request)
+}
+
+fn era_call(server: &mut Server, request: &str) -> Duration {
+    let start = Instant::now();
+    let response = server.handle_line(request).expect("response");
+    let elapsed = start.elapsed();
+    let v: serde_json::Value = serde_json::from_str(&response).expect("parse response");
+    let text = v["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool text");
+    let payload: serde_json::Value = serde_json::from_str(text).expect("parse payload");
+    assert_eq!(payload["result"].as_f64(), Some(8.0));
+    elapsed
+}
+
+/// EXECUTE in both eras, INTERLEAVED: the eras are measured inside
+/// one loop, alternating which era goes first each iteration, so
+/// load drift on the shared VM hits both eras equally. (Measuring
+/// the eras in two sequential blocks was order-sensitive: the
+/// second block — always modern — absorbed whatever load arrived
+/// mid-run, and sequential runs overstated the modern delta.)
+fn era_execute_stats_interleaved(
+    path: &PathBuf,
+) -> (
+    (Duration, Duration, Duration),
+    (Duration, Duration, Duration),
+) {
+    let (mut legacy_server, legacy_req) = era_server(path, false);
+    let (mut modern_server, modern_req) = era_server(path, true);
     for _ in 0..500 {
-        let _ = server.handle_line(&request);
+        let _ = legacy_server.handle_line(&legacy_req);
+        let _ = modern_server.handle_line(&modern_req);
     }
-    let mut samples = Vec::new();
-    for _ in 0..5000 {
-        let start = Instant::now();
-        let response = server.handle_line(&request).expect("response");
-        samples.push(start.elapsed());
-        let v: serde_json::Value = serde_json::from_str(&response).expect("parse response");
-        let text = v["result"]["content"][0]["text"]
-            .as_str()
-            .expect("tool text");
-        let payload: serde_json::Value = serde_json::from_str(text).expect("parse payload");
-        assert_eq!(payload["result"].as_f64(), Some(8.0));
+    let mut legacy_samples = Vec::new();
+    let mut modern_samples = Vec::new();
+    for i in 0..5000 {
+        if i % 2 == 0 {
+            legacy_samples.push(era_call(&mut legacy_server, &legacy_req));
+            modern_samples.push(era_call(&mut modern_server, &modern_req));
+        } else {
+            modern_samples.push(era_call(&mut modern_server, &modern_req));
+            legacy_samples.push(era_call(&mut legacy_server, &legacy_req));
+        }
     }
-    stats(samples)
+    (stats(legacy_samples), stats(modern_samples))
 }
 
 fn main() {
@@ -198,9 +225,10 @@ fn main() {
     }
     let (before_mean, before_median, before_p95) = stats(before_samples);
 
-    // --- (c) Slice 2: legacy era vs modern stateless era, same run ---
-    let (legacy_mean, legacy_median, legacy_p95) = era_execute_stats(&path, false);
-    let (modern_mean, modern_median, modern_p95) = era_execute_stats(&path, true);
+    // --- (c) Slice 2: legacy era vs modern stateless era, same run,
+    // interleaved so VM load drift hits both eras equally ---
+    let ((legacy_mean, legacy_median, legacy_p95), (modern_mean, modern_median, modern_p95)) =
+        era_execute_stats_interleaved(&path);
     let era_delta_pct = (modern_median.as_nanos() as f64 - legacy_median.as_nanos() as f64)
         / legacy_median.as_nanos() as f64
         * 100.0;

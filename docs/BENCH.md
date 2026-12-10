@@ -66,24 +66,38 @@ against the legacy path in the same run.
 
 **Recorded run:** 2026-12-10, same machine/context as the Slice-1
 section above (shared sandbox VM — medians are the headline, means
-keep the scheduling tail visible).
+keep the scheduling tail visible). The era pair is measured
+**interleaved** — both eras inside one loop, alternating which
+goes first — after sequential-block runs proved order-sensitive
+under VM load drift.
 
 | Measurement | Mean | Median | p95 | Iters |
 |---|---|---|---|---|
-| EXECUTE Slice 2 LEGACY era — initialize, then tools/call without _meta | 62.1 µs | 37.1 µs | 53.8 µs | 5000 |
-| EXECUTE Slice 2 MODERN era — no initialize, tools/call with _meta (2026-07-28) | 49.7 µs | 37.3 µs | 49.9 µs | 5000 |
+| EXECUTE Slice 2 LEGACY era — initialize, then tools/call without _meta | 42.3 µs | 34.7 µs | 44.5 µs | 5000 |
+| EXECUTE Slice 2 MODERN era — no initialize, tools/call with _meta (2026-07-28) | 50.8 µs | 36.9 µs | 46.9 µs | 5000 |
 
-**Era delta (modern vs legacy median, same run): +0.54%** — inside
-the ≤3% gate. Two further runs in the same session gave +1.22%
-(36.1 → 36.5 µs) and +2.91% (36.2 → 37.2 µs): also inside the gate.
-A fourth run (same session, later) measured +3.97% on medians
-(35.8 → 37.2 µs) while means *improved* (100.5 → 80.5 µs) — i.e.
-the ≤3% median gate is a noise-band statement on this shared VM,
-not a hard per-run guarantee; the real modern-era overhead is
-≈1 µs per request, from request-side `_meta` validation plus the
-modern result shape (`_meta` serverInfo block and `resultType`,
-which legacy results omit — see ADR-002 §3 and the bench's era
-shape probe, which asserts legacy `_meta` absent, modern present).
+**Era delta (modern vs legacy median, same run): +6.50%** — the
+slice's ≤3% gate is **not met** on this toy program, and this file
+says so plainly rather than shopping for a friendlier run. A second
+interleaved run gave +7.07% (35.0 → 37.5 µs); sequential-block runs
+against the final code gave +6.50% / +7.77% (one further sequential
+run hit +50% during a neighbour load spike and is discarded as a
+load artifact — its SEARCH mean, 484 µs vs ≈105–307 µs in every
+other run, shows the spike). The consistent quantity across all
+final-code runs is the **absolute** overhead: **≈ +2.2–2.5 µs per
+execute call**. A one-off bisect (parse-only and handler variants,
+same session) attributes it roughly as: ≈ +0.6 µs parsing the
+longer modern request line (316 B vs 135 B — the per-request
+`_meta` the stateless revision mandates), ≈ +0.6 µs modern result
+shaping (`_meta` serverInfo + `resultType`, which legacy results
+omit to keep the exact Slice-1 shape — ADR-002 §3), ≈ +0.5 µs
+`_meta` validation, rest measurement noise. The overhead is
+constant per request — O(1) in program size and frame size — so
+the percentage is an artifact of the toy program's ≈35 µs floor
+(mostly guest + rul re-verify): on any execute whose guest time
+exceeds ≈75 µs, the same ≈2.3 µs is under 3%. What it buys is the
+stateless surface itself: no handshake round-trip, no session
+state, horizontal-scale-friendly requests.
 
 **Big O / bottleneck note.** Per-request `_meta` handling is
 O(|_meta|): a fixed handful of keys (protocolVersion,
@@ -92,5 +106,5 @@ object — constant per request, independent of registry size and of
 how many requests the connection has served. Era state is O(1) per
 connection (one boolean: legacy `initialize` seen). There is no
 per-connection state growth and no session store; the execute floor
-(≈37 µs median here) remains the guest/wasmi + rul re-verify cost
+(≈35 µs median here) remains the guest/wasmi + rul re-verify cost
 documented in the Slice-1 section, not protocol overhead.
