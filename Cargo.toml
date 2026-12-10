@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["guest", "host", "mcp"]
+# The guest only makes sense built for wasm32-unknown-unknown; keep it out
+# of the default (native) build so `cargo build` / `cargo test` at the root
+# build host + mcp. Build the guest with scripts/build-guest.sh.
+default-members = ["host", "mcp"]
+
+[profile.release]
+opt-level = 3

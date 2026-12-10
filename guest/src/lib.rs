@@ -1,0 +1,166 @@
+//! rul-mcp guest: the rul engine compiled to `wasm32-unknown-unknown`.
+//!
+//! The guest owns NO transport and NO registry metadata. It does exactly
+//! two things, both inside the WASM sandbox:
+//!
+//! 1. **Register** a rul program (`.rls` source text) under a numeric
+//!    `fn_id`: assemble -> capability gate -> `verify_program` -> cache.
+//!    Verification happens ONCE, here, at register time (verify-once).
+//! 2. **Execute** a cached program by `fn_id` over a flat little-endian
+//!    f64 frame, returning its single scalar output.
+//!
+//! # ABI (all over linear memory, plain C ABI)
+//!
+//! - `guest_alloc(len) -> ptr`: (re)size the shared scratch buffer and
+//!   return its offset. The host writes input bytes there, then calls
+//!   `guest_register` / `guest_execute`, which read from the scratch.
+//! - `guest_register(fn_id, len) -> i32`: scratch holds `len` bytes of
+//!   UTF-8 `.rls` source. Returns 0 on success, else:
+//!   1 = assemble error, 2 = capability rejected (declared mask is not
+//!   `CAP_NONE`, or the program carries FFI imports), 3 = verifier
+//!   rejected the program, 4 = `fn_id` already registered.
+//! - `guest_execute(fn_id, len) -> f64`: scratch holds `len` bytes =
+//!   `len/8` little-endian f64 values, split across the program's arenas
+//!   in arena order (arena element counts are baked into the program).
+//!   Returns the scalar result, or NaN on error with the code available
+//!   via `guest_last_error()`: 1 = unknown fn_id, 2 = frame length
+//!   mismatch, 3 = execution error, 4 = non-scalar output.
+//! - `guest_frame_len(fn_id) -> i32`: total f64 elements the program
+//!   expects, or -1 for an unknown fn_id.
+//! - `guest_program_count() -> u32`, `guest_last_error() -> i32`.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use rul::bytecode::{RulProgram, CAP_NONE};
+use rul::engine::{execute_tier2_fused, RuntimeValue};
+use rul::transpiler::assemble_rls;
+use rul::verifier::verify_program;
+
+static PROGRAMS: Mutex<BTreeMap<u32, RulProgram>> = Mutex::new(BTreeMap::new());
+static SCRATCH: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static LAST_ERROR: Mutex<i32> = Mutex::new(0);
+
+fn set_last_error(code: i32) {
+    *LAST_ERROR.lock().unwrap() = code;
+}
+
+/// (Re)size the shared scratch buffer; returns its offset in memory.
+#[no_mangle]
+pub extern "C" fn guest_alloc(len: u32) -> u32 {
+    let mut scratch = SCRATCH.lock().unwrap();
+    if scratch.len() < len as usize {
+        scratch.resize(len as usize, 0);
+    }
+    scratch.as_mut_ptr() as u32
+}
+
+/// Register the `.rls` source in the scratch buffer under `fn_id`.
+/// Verify-once: assembly, the CAP_NONE gate and `verify_program` all run
+/// here; execute never re-checks them at our layer.
+#[no_mangle]
+pub extern "C" fn guest_register(fn_id: u32, len: u32) -> i32 {
+    let source = {
+        let scratch = SCRATCH.lock().unwrap();
+        let n = (len as usize).min(scratch.len());
+        String::from_utf8_lossy(&scratch[..n]).into_owned()
+    };
+    let program = match assemble_rls(&source) {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    // Capability gate: only pure CAP_NONE programs with no FFI imports
+    // may enter the cache. Anything else is rejected before verify.
+    if program.capability_mask != CAP_NONE || !program.ffi_meta.is_empty() {
+        return 2;
+    }
+    if verify_program(&program).is_err() {
+        return 3;
+    }
+    let mut programs = PROGRAMS.lock().unwrap();
+    if programs.contains_key(&fn_id) {
+        return 4;
+    }
+    programs.insert(fn_id, program);
+    0
+}
+
+/// Execute the cached program `fn_id` over the f64 frame in the scratch.
+#[no_mangle]
+pub extern "C" fn guest_execute(fn_id: u32, len: u32) -> f64 {
+    set_last_error(0);
+    let frame: Vec<f64> = {
+        let scratch = SCRATCH.lock().unwrap();
+        let n = (len as usize).min(scratch.len());
+        if n % 8 != 0 {
+            set_last_error(2);
+            return f64::NAN;
+        }
+        scratch[..n]
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let programs = PROGRAMS.lock().unwrap();
+    let Some(program) = programs.get(&fn_id) else {
+        set_last_error(1);
+        return f64::NAN;
+    };
+    let expected: usize = program
+        .arenas
+        .iter()
+        .map(|a| a.element_count as usize)
+        .sum();
+    if frame.len() != expected {
+        set_last_error(2);
+        return f64::NAN;
+    }
+    let mut inputs: Vec<&[f64]> = Vec::with_capacity(program.arenas.len());
+    let mut offset = 0usize;
+    for arena in &program.arenas {
+        let n = arena.element_count as usize;
+        inputs.push(&frame[offset..offset + n]);
+        offset += n;
+    }
+    // NOTE: rul's execute entry points re-verify internally on every
+    // call; that is upstream behaviour we cannot skip through the public
+    // API (same finding as rulite's F8 plan-cache work). Our verify-once
+    // guarantee covers this layer: registration is the only admission
+    // path, and it verifies before caching.
+    match execute_tier2_fused(program, &inputs) {
+        Ok(report) => match report.output {
+            RuntimeValue::Scalar(v) => v,
+            _ => {
+                set_last_error(4);
+                f64::NAN
+            }
+        },
+        Err(_) => {
+            set_last_error(3);
+            f64::NAN
+        }
+    }
+}
+
+/// Total f64 elements the program registered as `fn_id` expects, -1 if
+/// the fn_id is unknown.
+#[no_mangle]
+pub extern "C" fn guest_frame_len(fn_id: u32) -> i32 {
+    let programs = PROGRAMS.lock().unwrap();
+    match programs.get(&fn_id) {
+        Some(p) => p.arenas.iter().map(|a| a.element_count as i32).sum(),
+        None => -1,
+    }
+}
+
+/// Number of programs currently cached in the guest.
+#[no_mangle]
+pub extern "C" fn guest_program_count() -> u32 {
+    PROGRAMS.lock().unwrap().len() as u32
+}
+
+/// Error code set by the last `guest_execute` call (0 = no error).
+#[no_mangle]
+pub extern "C" fn guest_last_error() -> i32 {
+    *LAST_ERROR.lock().unwrap()
+}

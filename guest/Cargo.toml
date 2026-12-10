@@ -1,0 +1,16 @@
+[package]
+name = "rul-mcp-guest"
+version = "0.1.0"
+edition = "2021"
+description = "WASM guest for rul-mcp-wasm: the rul engine compiled to wasm32, exporting register/execute over linear memory."
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# AIKitLLC/rul fork checkout (branch ci/wasm-verify, HEAD b5a7353) which
+# includes PR #74 (commit 9e8b92a) making the rul library compile for
+# wasm32-unknown-unknown. Pristine upstream rul does NOT compile for
+# wasm32 (Tier-0 OS surface in engine.rs). See docs/ADR-001.md.
+rul = { path = "../../rul-upstream/rul-fork" }

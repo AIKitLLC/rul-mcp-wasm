@@ -1,0 +1,10 @@
+[package]
+name = "rul-mcp-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "MCP stdio server for rul-mcp-wasm: exposes exactly two meta-tools, functions.search and functions.execute."
+publish = false
+
+[dependencies]
+rul-mcp-host = { path = "../host" }
+serde_json = "1.0"

@@ -1,0 +1,154 @@
+//! Slice-1 bench: real measured numbers only, printed as Markdown.
+//!
+//! (a) SEARCH latency over a 1,000-function registry.
+//! (b) EXECUTE dispatch for one tiny program, two paths over the SAME
+//!     guest execution:
+//!     - BEFORE (JSON/by-name): a full JSON-RPC `tools/call` line,
+//!       dispatched by tool-name string with JSON args, through this
+//!       server's own MCP handler (the TurboMCP-style dispatch shape).
+//!     - AFTER (fn_id/frame): an in-process host call addressed by
+//!       numeric fn_id with a binary f64 frame.
+//! The difference between the two rows is dispatch/serialization
+//! overhead only; the guest execution underneath is identical. This
+//! bench does NOT measure TurboMCP itself and does NOT compare against
+//! native rul execution.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use rul_mcp_host::Host;
+use rul_mcp_wasm::{Server, SUM_SRC};
+
+fn guest_path() -> PathBuf {
+    if let Ok(p) = std::env::var("RUL_MCP_GUEST_WASM") {
+        return PathBuf::from(p);
+    }
+    PathBuf::from("target/wasm32-unknown-unknown/release/rul_mcp_guest.wasm")
+}
+
+/// (mean, median, p95). The sandbox VM is shared and heavily loaded;
+/// the distributions are heavy-tailed (occasional multi-ms scheduling
+/// spikes), so the median is the robust headline and the mean is kept
+/// visible to show the tail's cost honestly.
+fn stats(mut samples: Vec<Duration>) -> (Duration, Duration, Duration) {
+    samples.sort();
+    let n = samples.len();
+    let mean = samples.iter().sum::<Duration>() / n as u32;
+    let median = samples[n / 2];
+    let p95 = samples[((n as f64 * 0.95) as usize).min(n - 1)];
+    (mean, median, p95)
+}
+
+fn fmt_d(d: Duration) -> String {
+    format!("{:.1} µs", d.as_nanos() as f64 / 1_000.0)
+}
+
+fn main() {
+    let path = guest_path();
+    let mut host = Host::load_guest_file(&path).expect("load guest");
+
+    // --- Registry of 1,000 synthetic functions (setup, not timed) ---
+    let setup_start = Instant::now();
+    for i in 0..1000 {
+        host.register_function(
+            &format!("synthetic_{i}"),
+            &format!("synthetic benchmark function {i} computes the unq{i} aggregation over numeric columns and totals"),
+            &["synthetic", "bench"],
+            SUM_SRC,
+        )
+        .expect("register synthetic");
+    }
+    let setup = setup_start.elapsed();
+    assert_eq!(host.function_count(), 1000);
+
+    // --- (a) SEARCH over the 1,000-function registry ---
+    let mut search_samples = Vec::new();
+    for i in 0..300 {
+        let query = format!("unq{}", i % 1000);
+        let start = Instant::now();
+        let hits = host.search(&query, 5);
+        search_samples.push(start.elapsed());
+        assert_eq!(
+            hits[0].name,
+            format!("synthetic_{}", i % 1000),
+            "bench query must hit its function top-1"
+        );
+    }
+    let (search_mean, search_median, search_p95) = stats(search_samples);
+
+    // --- (b) EXECUTE dispatch ---
+    let frame = [1.0f64; 8];
+    // AFTER: in-process, by fn_id, binary frame.
+    for _ in 0..500 {
+        host.execute(0, &frame).expect("warmup");
+    }
+    let mut after_samples = Vec::new();
+    for _ in 0..5000 {
+        let start = Instant::now();
+        let out = host.execute(0, &frame).expect("execute after");
+        after_samples.push(start.elapsed());
+        assert_eq!(out.result, 8.0);
+    }
+    let (after_mean, after_median, after_p95) = stats(after_samples);
+
+    // BEFORE: full JSON-RPC line through the MCP handler, same program
+    // (fn_id 0 of a fresh registry holding the same sum function).
+    let mut host2 = Host::load_guest_file(&path).expect("load guest 2");
+    host2
+        .register_function(
+            "sum_values",
+            "Sum all values in a single column",
+            &["sum"],
+            SUM_SRC,
+        )
+        .expect("register sum");
+    let mut server = Server::new(host2);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "functions.execute", "arguments": {"fn_id": 0, "inputs": [1,1,1,1,1,1,1,1]}}
+    })
+    .to_string();
+    for _ in 0..500 {
+        let response = server.handle_line(&request).expect("warmup response");
+        drop(response);
+    }
+    let mut before_samples = Vec::new();
+    for _ in 0..5000 {
+        let start = Instant::now();
+        let response = server.handle_line(&request).expect("response");
+        before_samples.push(start.elapsed());
+        let v: serde_json::Value = serde_json::from_str(&response).expect("parse response");
+        let text = v["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text");
+        let payload: serde_json::Value = serde_json::from_str(text).expect("parse payload");
+        assert_eq!(payload["result"].as_f64(), Some(8.0));
+    }
+    let (before_mean, before_median, before_p95) = stats(before_samples);
+
+    println!("| Measurement | Mean | Median | p95 | Iters |");
+    println!("|---|---|---|---|---|");
+    println!(
+        "| SEARCH over 1,000-function registry (k=5) | {} | {} | {} | 300 |",
+        fmt_d(search_mean),
+        fmt_d(search_median),
+        fmt_d(search_p95)
+    );
+    println!(
+        "| EXECUTE BEFORE — JSON-RPC tools/call by tool name, JSON args | {} | {} | {} | 5000 |",
+        fmt_d(before_mean),
+        fmt_d(before_median),
+        fmt_d(before_p95)
+    );
+    println!(
+        "| EXECUTE AFTER — in-process by fn_id, binary f64 frame | {} | {} | {} | 5000 |",
+        fmt_d(after_mean),
+        fmt_d(after_median),
+        fmt_d(after_p95)
+    );
+    println!();
+    println!(
+        "Registry setup (register 1,000 functions, incl. guest assemble+verify each): {:.2} s",
+        setup.as_secs_f64()
+    );
+}
