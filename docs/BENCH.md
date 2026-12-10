@@ -108,3 +108,72 @@ connection (one boolean: legacy `initialize` seen). There is no
 per-connection state growth and no session store; the execute floor
 (≈35 µs median here) remains the guest/wasmi + rul re-verify cost
 documented in the Slice-1 section, not protocol overhead.
+
+---
+
+# BENCH — Slice 3 addendum: wasmi → wasmtime, same-session BEFORE/AFTER
+
+Slice 3 swapped the runtime (wasmi 2.0.5 interpreter → **wasmtime
+51.0.1, Cranelift JIT**) and vendored/pinned the rul dependency.
+Both columns below were measured **in the same session, with the
+same bench binary**, BEFORE = the wasmi build at the start of the
+session, AFTER = the wasmtime build at the end; the only code
+changes between them are the vendoring (identical rul sources) and
+the runtime swap. The guest module is the same source built from the
+vendored tree (476,853 B; the wasmi-era artifact was 476,885 B).
+A new bench row, *Guest load*, was added for this slice to price the
+JIT compile.
+
+**Context:** 2026-12-10 · Linux 7.0.0-56-generic x86_64 · AMD EPYC
+9D25 · shared sandbox VM (~1.5 vCPU effective, noisy neighbours) ·
+rustc 1.100.1 · guest `--release` wasm32-unknown-unknown · medians
+are the headline, means keep the scheduling tail visible.
+
+| Measurement | BEFORE wasmi (mean / median / p95) | AFTER wasmtime (mean / median / p95) | Iters |
+|---|---|---|---|
+| Guest load — compile + instantiate (fresh Host) | 30,498.1 / **9,252.8** / 81,868.9 µs | 2,397,651.4 / **2,248,688.7** / 3,974,704.3 µs | 10 |
+| SEARCH over 1,000-function registry (k=5) | 374.1 / **121.9** / 252.3 µs | 317.8 / **122.3** / 265.3 µs | 300 |
+| EXECUTE BEFORE — JSON-RPC tools/call by tool name, JSON args | 119.3 / **36.1** / 59.3 µs | 18.8 / **8.7** / 9.0 µs | 5000 |
+| EXECUTE AFTER — in-process by fn_id, binary f64 frame | 117.3 / **36.8** / 62.9 µs | 3.3 / **2.9** / 3.0 µs | 5000 |
+| EXECUTE LEGACY era — initialize, then tools/call | 127.9 / **35.3** / 54.6 µs | 21.5 / **7.6** / 13.2 µs | 5000 |
+| EXECUTE MODERN era — no initialize, tools/call with _meta | 105.3 / **37.6** / 56.3 µs | 33.8 / **9.8** / 18.0 µs | 5000 |
+
+Registry setup (register 1,000 functions, incl. guest assemble +
+verify of each): **0.67 s BEFORE → 0.06 s AFTER**.
+
+## How to read this (honest scope)
+
+- **EXECUTE got ~12.7× faster at the median** (36.8 → 2.9 µs
+  in-process). The Slice-1 floor was mostly *interpreter + rul's
+  internal per-execute re-verify*; under JIT both are compiled code,
+  so the floor collapsed. Dispatch savings (JSON lane vs fn_id lane)
+  still show (8.7 vs 2.9 µs) but are no longer the main term.
+- **SEARCH is unchanged** (121.9 → 122.3 µs median): it never enters
+  the guest — it is host-side index work, exactly as expected.
+- **Guest load got ~240× slower at the median** (9.3 ms → 2.25 s).
+  That is the one-time Cranelift compile of the 477 KB guest module
+  on a ~1.5-vCPU shared VM; wasmi pays nothing here because it never
+  compiles. This is the real cost of the swap and it is paid once per
+  `Host` (per process, per module). Cold-start-sensitive deployments
+  should precompile (`Engine::precompile_module` / module cache) —
+  not done in this slice, recorded here as the known tradeoff.
+  Break-even vs the interpreter is a few hundred executes.
+- **Era delta changed shape, not size:** modern-vs-legacy is
+  +30.21% in the AFTER run (+6.32% BEFORE). The Slice-2 absolute
+  overhead is the same ≈ +2.2 µs per call (316 B request line,
+  result shaping, `_meta` validation — O(1) per request); the
+  percentage grew only because the execute floor it is compared
+  against fell from ≈35 µs to ≈7.6 µs. On the modern era the
+  protocol overhead is now a visible fraction of a tiny execute —
+  for any execute whose guest time exceeds ≈75 µs it is back under
+  3%, same arithmetic as ADR-002 §5.
+- No claim is made that WASM execution beats native rul — the
+  native oracle was not benched here; these are runtime-vs-runtime
+  numbers for the same guest.
+
+**Big O note.** The swap changes constant factors only: SEARCH is
+still O(registry) exact scan with an O(1)-ish per-entry score,
+EXECUTE is still O(frame) to write the frame plus the program's own
+complexity, and the new term is guest load: a one-time
+O(module size) JIT compile (~2.25 s median here for 477 KB),
+amortized over every call the process ever serves.
