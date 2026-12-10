@@ -10,6 +10,37 @@
 //! `fn_id` with a flat f64 frame, instead of swallowing a `tools/list`
 //! of every function and calling by name with JSON payloads per call.
 //!
+//! # Protocol eras (ADR-002)
+//!
+//! Dual-era server, stdio only:
+//!
+//! - **Modern (2026-07-28, stateless):** no handshake. Every request
+//!   carries `io.modelcontextprotocol/protocolVersion` and
+//!   `io.modelcontextprotocol/clientCapabilities` in `params._meta`
+//!   (clients SHOULD also send `clientInfo`). `server/discover`
+//!   advertises supported versions, capabilities and identity. Every
+//!   result carries `io.modelcontextprotocol/serverInfo` in `_meta`
+//!   and `resultType: "complete"`. An unsupported version returns
+//!   `UnsupportedProtocolVersionError` (-32022) with
+//!   `data: {supported, requested}`.
+//! - **Legacy (2025-06-18):** the old `initialize` handshake still
+//!   answers, for Claude/Cursor-era clients. `notifications/initialized`
+//!   stays a no-op. Legacy `ping` works only after a successful
+//!   `initialize`; modern `ping` is rejected with -32601 (`ping` was
+//!   removed in 2026-07-28).
+//!
+//! Requests that carry neither `_meta` nor a prior `initialize` are
+//! treated as modern (stateless is the default): they are answered
+//! with the modern result shape.
+//!
+//! Result shaping is era-aware: modern results carry
+//! `io.modelcontextprotocol/serverInfo` in `_meta` and
+//! `resultType: "complete"`; legacy results (after `initialize`) keep
+//! the exact Slice-1 shape — no `_meta`, no `resultType` — so old
+//! clients see byte-equivalent responses. `tools/list` carries the
+//! cache hints (`ttlMs`, `cacheScope`) in both eras: the list is
+//! constant either way and legacy clients ignore unknown fields.
+//!
 //! `handle_line` is transport-free so tests and the bench can drive the
 //! exact JSON-RPC path in-process; `main.rs` is a thin stdio shell.
 
@@ -19,13 +50,54 @@ use serde_json::{json, Value};
 pub const TOOL_SEARCH: &str = "functions.search";
 pub const TOOL_EXECUTE: &str = "functions.execute";
 
+/// Current protocol version (stateless core).
+pub const PROTOCOL_VERSION_MODERN: &str = "2026-07-28";
+/// Legacy protocol version, still spoken via the `initialize` handshake.
+pub const PROTOCOL_VERSION_LEGACY: &str = "2025-06-18";
+/// Every version this server speaks, modern first.
+pub const SUPPORTED_VERSIONS: [&str; 2] = [PROTOCOL_VERSION_MODERN, PROTOCOL_VERSION_LEGACY];
+
+pub const SERVER_NAME: &str = "rul-mcp-wasm";
+pub const SERVER_VERSION: &str = "0.1.0";
+
+/// `tools/list` is constant (exactly two meta-tools), so clients may
+/// cache it for one hour. `cacheScope: "public"` — the list is the same
+/// for every client.
+pub const TOOLS_LIST_TTL_MS: u64 = 3_600_000;
+pub const TOOLS_LIST_CACHE_SCOPE: &str = "public";
+
+/// `_meta` keys defined by the 2026-07-28 specification.
+pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+pub const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+pub const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+
+/// JSON-RPC code for a rejected protocol version:
+/// `UnsupportedProtocolVersionError` (-32022) in revision 2026-07-28.
+/// The official changelog page could not be fetched from this sandbox
+/// (browser service error), but the code is corroborated by two
+/// independent write-ups of the final spec and by this repo's e2e
+/// acceptance test, which pins -32022 with
+/// `data: {supported, requested}`. (An earlier draft of this slice
+/// used -32602, the 2025-11-25 lifecycle precedent; that was wrong
+/// for the modern error — see ADR-002 §5.)
+pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
 pub struct Server {
     host: Host,
+    /// True once a legacy client completed `initialize`. This is the
+    /// only per-connection protocol state the server keeps, and it only
+    /// gates legacy `ping` — it is not a session: no session id exists,
+    /// and modern requests never consult it.
+    legacy_initialized: bool,
 }
 
 impl Server {
     pub fn new(host: Host) -> Server {
-        Server { host }
+        Server {
+            host,
+            legacy_initialized: false,
+        }
     }
 
     pub fn host(&mut self) -> &mut Host {
@@ -50,24 +122,107 @@ impl Server {
         if method.starts_with("notifications/") || method == "initialized" {
             return None;
         }
+
+        // `initialize` is the legacy handshake itself: it never carries
+        // modern `_meta`, so it skips the per-request version check.
+        let (is_modern, meta_err) = if method == "initialize" {
+            (false, None)
+        } else {
+            check_request_meta(&req, &id)
+        };
+        if let Some(err) = meta_err {
+            return Some(err);
+        }
+        // Era for shaping this response: a modern `_meta` always wins;
+        // otherwise the connection is legacy only after `initialize`,
+        // and modern (stateless default) before that.
+        let era = if is_modern || !self.legacy_initialized {
+            Era::Modern
+        } else {
+            Era::Legacy
+        };
+
         let response = match method {
-            "initialize" => result_line(
+            "initialize" => self.handle_initialize(&id, req.get("params")),
+            "server/discover" => result_line(
                 &id,
-                json!({
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "rul-mcp-wasm", "version": "0.1.0"}
-                }),
+                shape_result(
+                    json!({
+                        "resultType": "complete",
+                        "supportedVersions": SUPPORTED_VERSIONS,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": server_info(),
+                        "ttlMs": TOOLS_LIST_TTL_MS,
+                        "cacheScope": TOOLS_LIST_CACHE_SCOPE,
+                    }),
+                    era,
+                ),
             ),
-            "ping" => result_line(&id, json!({})),
-            "tools/list" => result_line(&id, json!({"tools": tools_list()})),
-            "tools/call" => self.handle_tools_call(&id, req.get("params")),
+            "ping" => {
+                if is_modern {
+                    error_line(
+                        &id,
+                        -32601,
+                        "method not found: ping (removed in protocol version 2026-07-28)",
+                    )
+                } else if self.legacy_initialized {
+                    result_line(&id, json!({}))
+                } else {
+                    error_line(
+                        &id,
+                        -32601,
+                        "method not found: ping (legacy clients must complete initialize first; modern clients: ping was removed in 2026-07-28)",
+                    )
+                }
+            }
+            "tools/list" => result_line(
+                &id,
+                shape_result(
+                    json!({
+                        "resultType": "complete",
+                        "tools": tools_list(),
+                        "ttlMs": TOOLS_LIST_TTL_MS,
+                        "cacheScope": TOOLS_LIST_CACHE_SCOPE,
+                    }),
+                    era,
+                ),
+            ),
+            "tools/call" => self.handle_tools_call(&id, req.get("params"), era),
             _ => error_line(&id, -32601, &format!("method not found: {method}")),
         };
         Some(response)
     }
 
-    fn handle_tools_call(&mut self, id: &Value, params: Option<&Value>) -> String {
+    /// Legacy handshake: answer with the requested version when we speak
+    /// it, else -32602 with the supported/requested versions (2025-era
+    /// shape). Marks the connection legacy-initialized on success.
+    fn handle_initialize(&mut self, id: &Value, params: Option<&Value>) -> String {
+        let requested = params
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .unwrap_or(PROTOCOL_VERSION_LEGACY);
+        if !SUPPORTED_VERSIONS.contains(&requested) {
+            return error_line_data(
+                id,
+                -32602,
+                "Unsupported protocol version",
+                json!({"supported": SUPPORTED_VERSIONS, "requested": requested}),
+            );
+        }
+        self.legacy_initialized = true;
+        // Legacy handshake keeps the exact Slice-1 shape: no `_meta`,
+        // no `resultType`. Identity travels top-level in `serverInfo`.
+        result_line(
+            id,
+            json!({
+                "protocolVersion": requested,
+                "capabilities": {"tools": {}},
+                "serverInfo": server_info(),
+            }),
+        )
+    }
+
+    fn handle_tools_call(&mut self, id: &Value, params: Option<&Value>, era: Era) -> String {
         let Some(params) = params else {
             return error_line(id, -32602, "missing params");
         };
@@ -98,7 +253,7 @@ impl Server {
                         })
                     })
                     .collect();
-                tool_result(id, &json!({"results": results}).to_string(), false)
+                tool_result(id, &json!({"results": results}).to_string(), false, era)
             }
             TOOL_EXECUTE => {
                 let Some(fn_id) = args.get("fn_id").and_then(Value::as_u64) else {
@@ -129,12 +284,118 @@ impl Server {
                         })
                         .to_string(),
                         false,
+                        era,
                     ),
-                    Err(e) => tool_result(id, &format!("execute failed: {e}"), true),
+                    Err(e) => tool_result(id, &format!("execute failed: {e}"), true, era),
                 }
             }
             other => error_line(id, -32602, &format!("unknown tool: {other}")),
         }
+    }
+}
+
+/// Validate the modern `_meta` on a request.
+///
+/// Returns `(is_modern, error_response)`:
+/// - No `_meta`, or `_meta` without the modern keys: not modern, no
+///   error (unversioned / legacy-era request).
+/// - `_meta` carrying `protocolVersion` and/or `clientCapabilities`:
+///   modern. Both keys are required by the spec; a missing/mistyped
+///   `protocolVersion` is -32602, an unknown version is
+///   `UnsupportedProtocolVersionError` (-32022) with the rejected and
+///   supported versions named in the message and
+///   `data: {supported, requested}`. `clientInfo` is optional
+///   (SHOULD-send) and never validated.
+fn check_request_meta(req: &Value, id: &Value) -> (bool, Option<String>) {
+    let Some(meta) = req.get("params").and_then(|p| p.get("_meta")) else {
+        return (false, None);
+    };
+    let pv = meta.get(META_PROTOCOL_VERSION);
+    let cc = meta.get(META_CLIENT_CAPABILITIES);
+    if pv.is_none() && cc.is_none() {
+        return (false, None);
+    }
+    let Some(version) = pv.and_then(Value::as_str) else {
+        return (
+            true,
+            Some(error_line(
+                id,
+                -32602,
+                "missing required _meta field: io.modelcontextprotocol/protocolVersion",
+            )),
+        );
+    };
+    if !SUPPORTED_VERSIONS.contains(&version) {
+        return (
+            true,
+            Some(error_line_data(
+                id,
+                ERR_UNSUPPORTED_PROTOCOL_VERSION,
+                &format!(
+                    "UnsupportedProtocolVersionError: protocol version {version} is not supported (supported: {})",
+                    SUPPORTED_VERSIONS.join(", ")
+                ),
+                json!({"supported": SUPPORTED_VERSIONS, "requested": version}),
+            )),
+        );
+    }
+    match cc {
+        None => (
+            true,
+            Some(error_line(
+                id,
+                -32602,
+                "missing required _meta field: io.modelcontextprotocol/clientCapabilities",
+            )),
+        ),
+        Some(v) if !v.is_object() => (
+            true,
+            Some(error_line(
+                id,
+                -32602,
+                "invalid _meta field: io.modelcontextprotocol/clientCapabilities must be an object",
+            )),
+        ),
+        _ => (true, None),
+    }
+}
+
+fn server_info() -> Value {
+    json!({"name": SERVER_NAME, "version": SERVER_VERSION})
+}
+
+/// Which protocol era shapes a response.
+///
+/// `Modern` is the 2026-07-28 stateless era (also the default for
+/// requests that carry neither `_meta` nor a prior `initialize`);
+/// `Legacy` is the 2025-06-18 era entered via `initialize`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Era {
+    Modern,
+    Legacy,
+}
+
+/// Shape a result for its era. Results are built in the modern shape
+/// (server identity in `_meta`, `resultType: "complete"`); legacy
+/// results strip both, keeping the exact Slice-1 shape so old clients
+/// see byte-equivalent responses. `ttlMs`/`cacheScope` survive in both
+/// eras — the list is constant either way and legacy clients ignore
+/// unknown fields.
+fn shape_result(mut result: Value, era: Era) -> Value {
+    if era == Era::Modern {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "_meta".to_string(),
+                json!({META_SERVER_INFO: server_info()}),
+            );
+        }
+        result
+    } else {
+        if let Some(obj) = result.as_object_mut() {
+            obj.remove("_meta");
+            obj.remove("resultType");
+        }
+        result
     }
 }
 
@@ -175,13 +436,22 @@ fn error_line(id: &Value, code: i64, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
 }
 
-fn tool_result(id: &Value, text: &str, is_error: bool) -> String {
+fn error_line_data(id: &Value, code: i64, message: &str, data: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}})
+        .to_string()
+}
+
+fn tool_result(id: &Value, text: &str, is_error: bool, era: Era) -> String {
     result_line(
         id,
-        json!({
-            "content": [{"type": "text", "text": text}],
-            "isError": is_error
-        }),
+        shape_result(
+            json!({
+                "resultType": "complete",
+                "content": [{"type": "text", "text": text}],
+                "isError": is_error
+            }),
+            era,
+        ),
     )
 }
 
@@ -244,3 +514,337 @@ node $c2 = Max f64x8 a=$c1 b=$lo
 node $s = ReduceSum f64x1 a=$c2
 output $s
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A live server: real guest + the three sample functions, driven
+    /// in-process through `handle_line`. Requires the guest module
+    /// (scripts/build-guest.sh), same as the e2e test.
+    fn live_server() -> Server {
+        let guest = if let Ok(p) = std::env::var("RUL_MCP_GUEST_WASM") {
+            PathBuf::from(p)
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/wasm32-unknown-unknown/release/rul_mcp_guest.wasm")
+        };
+        let mut host = Host::load_guest_file(&guest).expect("guest module loads");
+        register_samples(&mut host);
+        Server::new(host)
+    }
+
+    fn call(server: &mut Server, req: Value) -> Value {
+        let line = server
+            .handle_line(&req.to_string())
+            .expect("a request gets a response");
+        serde_json::from_str(&line).expect("response is JSON")
+    }
+
+    fn modern_meta(version: &str) -> Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "0"},
+        })
+    }
+
+    fn server_info_in(resp: &Value) -> &Value {
+        &resp["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]
+    }
+
+    #[test]
+    fn discover_returns_both_versions_capabilities_and_identity() {
+        let mut server = live_server();
+        // Bare discover (no _meta): a client probing for modern support.
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}),
+        );
+        assert_eq!(resp["error"], Value::Null);
+        let result = &resp["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["supportedVersions"],
+            json!(["2026-07-28", "2025-06-18"])
+        );
+        assert_eq!(result["capabilities"], json!({"tools": {}}));
+        // Identity is advertised top-level AND in _meta (the discover
+        // shape pinned by the e2e test).
+        assert_eq!(result["serverInfo"]["name"], "rul-mcp-wasm");
+        assert_eq!(server_info_in(&resp)["name"], "rul-mcp-wasm");
+        assert_eq!(server_info_in(&resp)["version"], "0.1.0");
+        assert_eq!(result["ttlMs"], 3_600_000);
+        assert_eq!(result["cacheScope"], "public");
+    }
+
+    #[test]
+    fn discover_with_modern_meta_also_works() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover",
+                   "params": {"_meta": modern_meta("2026-07-28")}}),
+        );
+        assert_eq!(resp["error"], Value::Null);
+        assert_eq!(
+            resp["result"]["supportedVersions"],
+            json!(["2026-07-28", "2025-06-18"])
+        );
+    }
+
+    #[test]
+    fn modern_tools_call_without_initialize_succeeds() {
+        let mut server = live_server();
+        // No initialize first: stateless — the request stands alone.
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {
+                       "_meta": modern_meta("2026-07-28"),
+                       "name": "functions.search",
+                       "arguments": {"query": "weighted dot product", "k": 3}}}),
+        );
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(resp["result"]["resultType"], "complete");
+        assert_eq!(server_info_in(&resp)["name"], "rul-mcp-wasm");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["results"][0]["name"], "weighted_sum");
+    }
+
+    #[test]
+    fn modern_tools_call_with_legacy_version_in_meta_succeeds() {
+        // Dual-era: a 2025-06-18 version declared per-request in _meta
+        // is a version we speak, so it is served statelessly too.
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                   "params": {"_meta": modern_meta("2025-06-18")}}),
+        );
+        assert_eq!(resp["error"], Value::Null);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unsupported_protocol_version_returns_32022() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {
+                       "_meta": modern_meta("1999-01-01"),
+                       "name": "functions.search",
+                       "arguments": {"query": "sum"}}}),
+        );
+        // -32022 UnsupportedProtocolVersionError (2026-07-28), message
+        // names the rejected version and the supported ones.
+        assert_eq!(resp["error"]["code"], -32022);
+        let message = resp["error"]["message"].as_str().unwrap();
+        assert!(message.contains("UnsupportedProtocolVersionError"));
+        assert!(message.contains("1999-01-01"));
+        assert!(message.contains("2026-07-28"));
+        assert_eq!(
+            resp["error"]["data"]["supported"],
+            json!(["2026-07-28", "2025-06-18"])
+        );
+        assert_eq!(resp["error"]["data"]["requested"], "1999-01-01");
+    }
+
+    #[test]
+    fn discover_with_unsupported_version_returns_32022() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover",
+                   "params": {"_meta": modern_meta("2030-01-01")}}),
+        );
+        assert_eq!(resp["error"]["code"], -32022);
+    }
+
+    #[test]
+    fn modern_meta_missing_protocol_version_is_invalid_params() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                   "params": {"_meta": {"io.modelcontextprotocol/clientCapabilities": {}}}}),
+        );
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn modern_meta_missing_client_capabilities_is_invalid_params() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                   "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}}),
+        );
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn legacy_initialize_flow_still_works_end_to_end() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                              "clientInfo": {"name": "legacy", "version": "0"}}}),
+        );
+        assert_eq!(resp["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(resp["result"]["serverInfo"]["name"], "rul-mcp-wasm");
+
+        // notifications/initialized is a no-op (no response line).
+        assert!(server
+            .handle_line(r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#)
+            .is_none());
+
+        // Legacy ping works after initialize.
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        );
+        assert_eq!(resp["error"], Value::Null);
+        assert!(resp.get("result").is_some());
+
+        // tools/list, then search, then execute — all legacy, no _meta.
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        );
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(resp["result"]["ttlMs"], 3_600_000);
+        assert_eq!(resp["result"]["cacheScope"], "public");
+
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                   "params": {"name": "functions.search",
+                              "arguments": {"query": "weighted dot product", "k": 3}}}),
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        let fn_id = payload["results"][0]["fn_id"].as_u64().unwrap();
+
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                   "params": {"name": "functions.execute",
+                              "arguments": {"fn_id": fn_id,
+                                            "inputs": [1,2,3,4,5,6,7,8, 0.5,1.0,1.5,2.0,0.5,1.0,1.5,2.0]}}}),
+        );
+        assert_eq!(resp["result"]["isError"], false);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["result"].as_f64(), Some(50.0));
+        assert_eq!(payload["registry_version"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn legacy_results_keep_slice1_shape_no_meta_no_result_type() {
+        // The bench's era shape probe relies on this: after
+        // initialize, results carry neither _meta nor resultType.
+        let mut server = live_server();
+        let _ = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                              "clientInfo": {"name": "legacy", "version": "0"}}}),
+        );
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        );
+        assert!(resp["result"].get("_meta").is_none());
+        assert!(resp["result"].get("resultType").is_none());
+        // Cache hints still travel: the list is constant in both eras.
+        assert_eq!(resp["result"]["ttlMs"], 3_600_000);
+        assert_eq!(resp["result"]["cacheScope"], "public");
+        // ...but a modern _meta on the same connection flips that one
+        // response back to the modern shape.
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list",
+                   "params": {"_meta": modern_meta("2026-07-28")}}),
+        );
+        assert_eq!(server_info_in(&resp)["name"], "rul-mcp-wasm");
+        assert_eq!(resp["result"]["resultType"], "complete");
+    }
+
+    #[test]
+    fn legacy_initialize_with_unsupported_version_is_rejected() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "1999-01-01", "capabilities": {},
+                              "clientInfo": {"name": "legacy", "version": "0"}}}),
+        );
+        assert_eq!(resp["error"]["code"], -32602);
+        assert_eq!(
+            resp["error"]["data"]["supported"],
+            json!(["2026-07-28", "2025-06-18"])
+        );
+    }
+
+    #[test]
+    fn modern_ping_is_rejected() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping",
+                   "params": {"_meta": modern_meta("2026-07-28")}}),
+        );
+        assert_eq!(resp["error"]["code"], -32601);
+        assert!(resp["error"]["message"].as_str().unwrap().contains("ping"));
+    }
+
+    #[test]
+    fn ping_before_initialize_is_rejected() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        );
+        assert_eq!(resp["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn tools_list_carries_cache_hints_and_server_info() {
+        let mut server = live_server();
+        let resp = call(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                   "params": {"_meta": modern_meta("2026-07-28")}}),
+        );
+        assert_eq!(resp["result"]["ttlMs"], 3_600_000);
+        assert_eq!(resp["result"]["cacheScope"], "public");
+        assert_eq!(resp["result"]["resultType"], "complete");
+        assert_eq!(server_info_in(&resp)["name"], "rul-mcp-wasm");
+        let names: Vec<&str> = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["functions.search", "functions.execute"]);
+    }
+
+    #[test]
+    fn removed_methods_return_method_not_found() {
+        let mut server = live_server();
+        for method in ["logging/setLevel", "roots/list"] {
+            let resp = call(
+                &mut server,
+                json!({"jsonrpc": "2.0", "id": 1, "method": method,
+                       "params": {"_meta": modern_meta("2026-07-28")}}),
+            );
+            assert_eq!(resp["error"]["code"], -32601, "method {method}");
+        }
+    }
+}

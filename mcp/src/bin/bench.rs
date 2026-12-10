@@ -1,6 +1,11 @@
 //! Slice-1 bench: real measured numbers only, printed as Markdown.
 //!
 //! (a) SEARCH latency over a 1,000-function registry.
+//! (c) Slice 2 addendum: EXECUTE through the MCP handler in the
+//!     LEGACY era (initialize, then bare tools/call) vs the MODERN
+//!     stateless era (no initialize, per-request `_meta` carrying
+//!     protocolVersion 2026-07-28), measured in the same run.
+//!
 //! (b) EXECUTE dispatch for one tiny program, two paths over the SAME
 //!     guest execution:
 //!     - BEFORE (JSON/by-name): a full JSON-RPC `tools/call` line,
@@ -41,6 +46,73 @@ fn stats(mut samples: Vec<Duration>) -> (Duration, Duration, Duration) {
 
 fn fmt_d(d: Duration) -> String {
     format!("{:.1} µs", d.as_nanos() as f64 / 1_000.0)
+}
+
+/// One era's EXECUTE path through the MCP handler (Slice 2). Legacy
+/// sends `initialize` first, then bare `tools/call` lines; modern
+/// never initializes and carries `_meta` on every request. Same tiny
+/// program (sum of 8 f64), same guest execution underneath.
+fn era_execute_stats(path: &PathBuf, modern: bool) -> (Duration, Duration, Duration) {
+    let mut host = Host::load_guest_file(path).expect("load guest (era bench)");
+    host.register_function(
+        "sum_values",
+        "Sum all values in a single column",
+        &["sum"],
+        SUM_SRC,
+    )
+    .expect("register sum (era bench)");
+    let mut server = Server::new(host);
+    if !modern {
+        let init = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "bench", "version": "0"}}
+        })
+        .to_string();
+        server.handle_line(&init).expect("initialize response");
+    }
+    let mut params = serde_json::json!({
+        "name": "functions.execute",
+        "arguments": {"fn_id": 0, "inputs": [1,1,1,1,1,1,1,1]}
+    });
+    if modern {
+        params["_meta"] = serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "bench", "version": "0"}
+        });
+    }
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params
+    })
+    .to_string();
+    // Untimed probe: the request must succeed in the chosen era.
+    // (Both eras' results carry serverInfo `_meta` in this
+    // implementation; the era difference is request-side — an
+    // `initialize` handshake vs per-request `_meta`.)
+    let probe: serde_json::Value =
+        serde_json::from_str(&server.handle_line(&request).expect("probe response"))
+            .expect("parse probe");
+    assert_eq!(
+        probe["result"]["isError"], false,
+        "era probe failed (modern = {modern}): {probe}"
+    );
+    for _ in 0..500 {
+        let _ = server.handle_line(&request);
+    }
+    let mut samples = Vec::new();
+    for _ in 0..5000 {
+        let start = Instant::now();
+        let response = server.handle_line(&request).expect("response");
+        samples.push(start.elapsed());
+        let v: serde_json::Value = serde_json::from_str(&response).expect("parse response");
+        let text = v["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text");
+        let payload: serde_json::Value = serde_json::from_str(text).expect("parse payload");
+        assert_eq!(payload["result"].as_f64(), Some(8.0));
+    }
+    stats(samples)
 }
 
 fn main() {
@@ -126,6 +198,13 @@ fn main() {
     }
     let (before_mean, before_median, before_p95) = stats(before_samples);
 
+    // --- (c) Slice 2: legacy era vs modern stateless era, same run ---
+    let (legacy_mean, legacy_median, legacy_p95) = era_execute_stats(&path, false);
+    let (modern_mean, modern_median, modern_p95) = era_execute_stats(&path, true);
+    let era_delta_pct = (modern_median.as_nanos() as f64 - legacy_median.as_nanos() as f64)
+        / legacy_median.as_nanos() as f64
+        * 100.0;
+
     println!("| Measurement | Mean | Median | p95 | Iters |");
     println!("|---|---|---|---|---|");
     println!(
@@ -146,6 +225,20 @@ fn main() {
         fmt_d(after_median),
         fmt_d(after_p95)
     );
+    println!(
+        "| EXECUTE Slice 2 LEGACY era — initialize, then tools/call without _meta | {} | {} | {} | 5000 |",
+        fmt_d(legacy_mean),
+        fmt_d(legacy_median),
+        fmt_d(legacy_p95)
+    );
+    println!(
+        "| EXECUTE Slice 2 MODERN era — no initialize, tools/call with _meta (2026-07-28) | {} | {} | {} | 5000 |",
+        fmt_d(modern_mean),
+        fmt_d(modern_median),
+        fmt_d(modern_p95)
+    );
+    println!();
+    println!("Slice 2 era delta (modern vs legacy execute median, same run): {era_delta_pct:+.2}%");
     println!();
     println!(
         "Registry setup (register 1,000 functions, incl. guest assemble+verify each): {:.2} s",
