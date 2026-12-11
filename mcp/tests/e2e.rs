@@ -75,11 +75,18 @@ fn mcp_stdio_end_to_end() {
     assert_eq!(resp["id"], 2);
     assert!(resp.get("result").is_some());
 
-    // tools/list: exactly the two meta-tools, NOT one per function.
+    // tools/list: exactly the three meta-tools, NOT one per function.
     let resp = client.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
     let tools = resp["result"]["tools"].as_array().expect("tools array");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["functions.search", "functions.execute"]);
+    assert_eq!(
+        names,
+        [
+            "functions.search",
+            "functions.execute",
+            "functions.execute_batch"
+        ]
+    );
 
     // search: the weighted dot product function must be top-1.
     let resp = client.send(&json!({
@@ -174,7 +181,7 @@ fn mcp_stdio_modern_era_end_to_end() {
 
     // tools/list with per-request _meta, still no initialize: result
     // carries serverInfo in _meta plus the cache hints, and the tool
-    // list is still exactly the two meta-tools.
+    // list is still exactly the three meta-tools.
     let resp = client.send(&json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/list",
         "params": {"_meta": modern_meta()}
@@ -187,7 +194,14 @@ fn mcp_stdio_modern_era_end_to_end() {
     assert_eq!(resp["result"]["cacheScope"], "public");
     let tools = resp["result"]["tools"].as_array().expect("tools array");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["functions.search", "functions.execute"]);
+    assert_eq!(
+        names,
+        [
+            "functions.search",
+            "functions.execute",
+            "functions.execute_batch"
+        ]
+    );
 
     // search with _meta, no initialize ever sent.
     let resp = client.send(&json!({

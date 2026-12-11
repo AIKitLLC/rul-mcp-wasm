@@ -8,7 +8,7 @@
 //! bookkeeping edges the issue scope names:
 //!
 //! - registration is OFF by default (safe for a publicly reachable
-//!   deployment, ADR-004): `tools/list` shows only the two original
+//!   deployment, ADR-004): `tools/list` shows only the original
 //!   meta-tools and a register call is rejected; `--enable-register`
 //!   turns the two extra meta-tools on.
 //! - `registry_version` bumps on EVERY successful mutation (register
@@ -141,7 +141,7 @@ fn execute(client: &mut StdioClient, id: u64, fn_id: u64, inputs: Value) -> Valu
 fn register_search_execute_unregister_gate_flow() {
     let mut client = spawn(&["--enable-register"]);
 
-    // tools/list grows to exactly the four meta-tools when enabled.
+    // tools/list grows to exactly the five meta-tools when enabled.
     let resp = client.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let names: Vec<&str> = resp["result"]["tools"]
         .as_array()
@@ -154,6 +154,7 @@ fn register_search_execute_unregister_gate_flow() {
         [
             "functions.search",
             "functions.execute",
+            "functions.execute_batch",
             "functions.register",
             "functions.unregister"
         ]
@@ -233,7 +234,7 @@ fn register_search_execute_unregister_gate_flow() {
 fn registration_is_disabled_by_default() {
     let mut client = spawn(&[]);
 
-    // The default surface is unchanged: exactly the two meta-tools.
+    // The default surface: exactly the three always-on meta-tools.
     let resp = client.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let names: Vec<&str> = resp["result"]["tools"]
         .as_array()
@@ -241,7 +242,14 @@ fn registration_is_disabled_by_default() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["functions.search", "functions.execute"]);
+    assert_eq!(
+        names,
+        [
+            "functions.search",
+            "functions.execute",
+            "functions.execute_batch"
+        ]
+    );
 
     // Register and unregister are not callable tools by default:
     // same -32602 "unknown tool" answer any unlisted tool gets.

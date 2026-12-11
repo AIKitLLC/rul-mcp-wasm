@@ -39,11 +39,19 @@ Runtime swap to wasmtime + the vendored, pinned rul dependency
   lexical-hashing embedding cosine tiebreak) over names, descriptions,
   tags and program source. Agents never swallow a `tools/list` of
   every function: `tools/list` returns only the meta-tools (SEARCH
-  and EXECUTE always; REGISTER/UNREGISTER when opted in).
+  and EXECUTE/EXECUTE_BATCH always; REGISTER/UNREGISTER when opted in).
 - **EXECUTE** — `functions.execute(fn_id, inputs: [f64])` runs the
   function inside the WASM guest over a flat f64 frame (arena columns
   concatenated; arena lengths are fixed per program) and returns its
   single scalar result plus the registry version.
+- **EXECUTE_BATCH** (issue #9) — `functions.execute_batch(calls:
+  [{fn_id, inputs}])` runs many EXECUTEs in one round-trip and
+  returns `{results, registry_version}`: one entry per call, in
+  request order, each `{fn_id, result}` or `{fn_id, error}` — one
+  bad item never fails the whole batch. All items run against the
+  registry snapshot at batch start, and `registry_version` (that
+  snapshot) is reported once. A batch is capped at 64 calls
+  (`MAX_BATCH_CALLS`); running one costs O(total frame elements).
 
 Registration goes through one admission path, host or client: the
 guest assembles the `.rls` source, rejects anything that is not
@@ -139,7 +147,7 @@ cargo run --release -p rul-mcp-wasm --bin bench
 |---|---|
 | `guest/` | rul compiled to wasm32; C ABI over linear memory (`guest_register` / `guest_execute` / …), program cache by `fn_id` |
 | `host/` | wasmtime runtime wrapper, function registry, lexical SEARCH index, EXECUTE dispatch, fuel + memory limits |
-| `mcp/` | stdio JSON-RPC MCP server (`functions.search`, `functions.execute`, opt-in `functions.register`/`functions.unregister`) + bench binary |
+| `mcp/` | stdio JSON-RPC MCP server (`functions.search`, `functions.execute`, `functions.execute_batch`, opt-in `functions.register`/`functions.unregister`) + bench binary |
 | `vendor/rul/` | the rul library, vendored + pinned (see `vendor/PROVENANCE.md`) |
 | `docs/ADR-001.md` | architecture decisions and tradeoffs |
 | `docs/ADR-002.md` | dual-era protocol decisions (stateless 2026-07-28 + legacy) |

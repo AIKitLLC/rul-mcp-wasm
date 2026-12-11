@@ -5,6 +5,16 @@
 //!
 //! - `functions.search`  — `{query, k?}` -> `[{fn_id, name, description, score}]`
 //! - `functions.execute` — `{fn_id, inputs: [f64]}` -> `{fn_id, result, registry_version}`
+//! - `functions.execute_batch` (issue #9) — `{calls: [{fn_id, inputs}]}`
+//!   -> `{results: [...], registry_version}`: many EXECUTEs in one
+//!   round-trip. Items run sequentially, in request order, against
+//!   the registry snapshot at batch start — `registry_version` is
+//!   captured once before the first item and reported once for the
+//!   whole batch (EXECUTE never mutates the registry, so it cannot
+//!   move mid-batch). Each item yields `{fn_id, result}` or
+//!   `{fn_id, error}`: one bad item never fails the whole batch.
+//!   Only a malformed batch itself (missing/non-array `calls`, or
+//!   more than `MAX_BATCH_CALLS` items) is a whole-request -32602.
 //! - `functions.register` / `functions.unregister` (issue #5,
 //!   ADR-004) — runtime registration, **only when the operator
 //!   enables it** (`--enable-register` on the binary). Registration
@@ -76,6 +86,7 @@ use serde_json::{json, Value};
 
 pub const TOOL_SEARCH: &str = "functions.search";
 pub const TOOL_EXECUTE: &str = "functions.execute";
+pub const TOOL_EXECUTE_BATCH: &str = "functions.execute_batch";
 pub const TOOL_REGISTER: &str = "functions.register";
 pub const TOOL_UNREGISTER: &str = "functions.unregister";
 
@@ -90,7 +101,7 @@ pub const SERVER_NAME: &str = "rul-mcp-wasm";
 pub const SERVER_VERSION: &str = "0.1.0";
 
 /// `tools/list` is constant for a given server configuration (the
-/// two always-on meta-tools, plus the registration pair when the
+/// three always-on meta-tools, plus the registration pair when the
 /// operator enabled it), so clients may cache it for one hour.
 /// `cacheScope: "public"` — the list is the same for every client of
 /// the same server.
@@ -124,6 +135,15 @@ pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 /// in-process callers) and again by the bounded reader in `main.rs`,
 /// which never buffers more than this plus one chunk.
 pub const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard cap on the number of calls in one `functions.execute_batch`
+/// request (issue #9). A batch runs its items sequentially against
+/// one registry snapshot; the cap bounds the worst-case work — and
+/// the response size — of a single request. Running a batch costs
+/// O(total frame elements) across its items: each item costs exactly
+/// what a single EXECUTE costs, and the cap only bounds the item
+/// count (frame sizes are already bounded per function).
+pub const MAX_BATCH_CALLS: usize = 64;
 
 /// The response for a request line longer than
 /// `MAX_REQUEST_LINE_BYTES`. Shared by `handle_line` and the stdio
@@ -414,6 +434,44 @@ impl Server {
                     Err(e) => tool_result(id, &format!("execute failed: {e}"), true, era),
                 }
             }
+            TOOL_EXECUTE_BATCH => {
+                let Some(calls) = args.get("calls").and_then(Value::as_array) else {
+                    return error_line(
+                        id,
+                        -32602,
+                        "functions.execute_batch requires array argument `calls`",
+                    );
+                };
+                if calls.len() > MAX_BATCH_CALLS {
+                    return error_line(
+                        id,
+                        -32602,
+                        &format!(
+                            "functions.execute_batch accepts at most {MAX_BATCH_CALLS} calls per batch, got {}",
+                            calls.len()
+                        ),
+                    );
+                }
+                // Snapshot semantics (issue #9): capture the registry
+                // version ONCE, before the first item runs. EXECUTE
+                // never mutates the registry, so every item in this
+                // batch runs against this exact snapshot.
+                let registry_version = self.host.registry_version();
+                let results: Vec<Value> = calls
+                    .iter()
+                    .map(|item| self.execute_batch_item(item))
+                    .collect();
+                tool_result(
+                    id,
+                    &json!({
+                        "results": results,
+                        "registry_version": registry_version,
+                    })
+                    .to_string(),
+                    false,
+                    era,
+                )
+            }
             TOOL_REGISTER if self.registration_enabled => {
                 let Some(name) = args.get("name").and_then(Value::as_str) else {
                     return error_line(
@@ -514,6 +572,60 @@ impl Server {
                 }
             }
             other => error_line(id, -32602, &format!("unknown tool: {other}")),
+        }
+    }
+
+    /// Run one item of a `functions.execute_batch` call (issue #9).
+    ///
+    /// Mirrors the single-EXECUTE validation and error wording, but
+    /// every failure is a per-item `{"fn_id", "error"}` entry — never
+    /// a protocol error — so one bad item cannot fail the batch. The
+    /// `fn_id` is echoed when the item carried one (even an invalid
+    /// one, so the caller can correlate); it is `null` when the item
+    /// had no usable `fn_id` field at all.
+    fn execute_batch_item(&mut self, item: &Value) -> Value {
+        let fail =
+            |fn_id: Value, message: String| -> Value { json!({"fn_id": fn_id, "error": message}) };
+        let Some(obj) = item.as_object() else {
+            return fail(
+                Value::Null,
+                "batch item must be an object {fn_id, inputs}".to_string(),
+            );
+        };
+        let fn_id_echo = obj.get("fn_id").cloned().unwrap_or(Value::Null);
+        let Some(fn_id_raw) = obj.get("fn_id").and_then(Value::as_u64) else {
+            return fail(
+                fn_id_echo,
+                "batch item requires integer `fn_id`".to_string(),
+            );
+        };
+        // Same range check as EXECUTE (#2): never wrap a wider
+        // integer into a live u32 handle.
+        let Ok(fn_id) = u32::try_from(fn_id_raw) else {
+            return fail(fn_id_echo, "`fn_id` is out of range".to_string());
+        };
+        let Some(inputs) = obj.get("inputs").and_then(Value::as_array) else {
+            return fail(
+                json!(fn_id),
+                "batch item requires array `inputs`".to_string(),
+            );
+        };
+        let frame: Vec<f64> = inputs.iter().filter_map(Value::as_f64).collect();
+        if frame.len() != inputs.len() {
+            return fail(
+                json!(fn_id),
+                "`inputs` must contain only numbers".to_string(),
+            );
+        }
+        match self.host.execute(fn_id, &frame) {
+            // Same rule as single EXECUTE (#2): a non-finite result
+            // is an error, never a silent `"result": null`.
+            Ok(outcome) if !outcome.result.is_finite() => fail(
+                json!(fn_id),
+                "execute failed: program produced a non-finite result (inf or NaN)".to_string(),
+            ),
+            Ok(outcome) => json!({"fn_id": outcome.fn_id, "result": outcome.result}),
+            Err(e) => fail(json!(fn_id), format!("execute failed: {e}")),
         }
     }
 }
@@ -647,6 +759,28 @@ fn tools_list(registration_enabled: bool) -> Value {
                     "inputs": {"type": "array", "items": {"type": "number"}, "description": "Flat f64 frame."}
                 },
                 "required": ["fn_id", "inputs"]
+            }
+        }),
+        json!({
+            "name": TOOL_EXECUTE_BATCH,
+            "description": "Execute many registered rul functions in one round-trip. Takes {calls: [{fn_id, inputs}]} (at most 64 calls) and returns {results, registry_version}: one entry per call, in request order, each either {fn_id, result} or {fn_id, error} — one bad item never fails the whole batch. All items run against the registry snapshot at batch start; registry_version is that snapshot, reported once.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "calls": {
+                        "type": "array",
+                        "description": "The calls to execute, in order. At most 64 per batch.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "fn_id": {"type": "integer", "description": "Function id returned by functions.search."},
+                                "inputs": {"type": "array", "items": {"type": "number"}, "description": "Flat f64 frame."}
+                            },
+                            "required": ["fn_id", "inputs"]
+                        }
+                    }
+                },
+                "required": ["calls"]
             }
         }),
     ];
@@ -882,7 +1016,7 @@ mod tests {
                    "params": {"_meta": modern_meta("2025-06-18")}}),
         );
         assert_eq!(resp["error"], Value::Null);
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -974,7 +1108,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
         );
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 3);
         assert_eq!(resp["result"]["ttlMs"], 3_600_000);
         assert_eq!(resp["result"]["cacheScope"], "public");
 
@@ -1089,7 +1223,14 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["functions.search", "functions.execute"]);
+        assert_eq!(
+            names,
+            [
+                "functions.search",
+                "functions.execute",
+                "functions.execute_batch"
+            ]
+        );
     }
 
     #[test]

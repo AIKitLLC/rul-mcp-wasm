@@ -9,7 +9,7 @@ JSON-RPC on its stdin/stdout, and checks:
 
   1. `server/discover` (modern era, per-request `_meta`, no handshake)
      advertises both protocol versions and this server's identity.
-  2. `tools/list` is exactly the two meta-tools — never one tool per
+  2. `tools/list` is exactly the three meta-tools — never one tool per
      registered function.
   3. `functions.search` finds each built-in sample by a natural query
      with the right function at top-1.
@@ -18,7 +18,7 @@ JSON-RPC on its stdin/stdout, and checks:
      the same computations performed natively here in the client
      (Python floats are IEEE-754 doubles, same arithmetic).
   5. Runtime registration (issue #5 / ADR-004): a second server
-     instance started with `--enable-register` lists four meta-tools
+     instance started with `--enable-register` lists five meta-tools
      and completes register -> search -> execute (exact) ->
      unregister -> execute-fails with `unknown fn_id`. The default
      instance above proves registration stays OFF unless opted in.
@@ -32,6 +32,10 @@ JSON-RPC on its stdin/stdout, and checks:
      frame format independently, asserts exact-equality against
      native computation, and checks a malformed frame is rejected
      without killing the channel.
+  8. Batch execute (issue #9): `functions.execute_batch` with a
+     mixed batch (valid + unknown fn_id + bad frame + valid) returns
+     per-item outcomes in request order, valid items exact against
+     the native computations, and `registry_version` reported once.
 
 Usage:
     python3 tools/dogfood.py [--server PATH] [--guest PATH]
@@ -137,12 +141,12 @@ def main():
             f"got {result.get('serverInfo')}",
         )
 
-        # --- 2. tools/list: exactly the two meta-tools.
+        # --- 2. tools/list: exactly the three meta-tools.
         resp = client.send("tools/list", {"_meta": MODERN_META})
         names = [t["name"] for t in resp["result"]["tools"]]
         check(
-            "tools/list is exactly the two meta-tools",
-            names == ["functions.search", "functions.execute"],
+            "tools/list is exactly the three meta-tools",
+            names == ["functions.search", "functions.execute", "functions.execute_batch"],
             f"got {names}",
         )
 
@@ -216,6 +220,43 @@ def main():
             payload["result"] == 8.0,
             f"got {payload['result']}",
         )
+
+        # --- 8. execute_batch (issue #9): a mixed batch returns
+        # per-item outcomes in order; valid items bit-match the
+        # native computations; registry_version reported once.
+        resp = client.call_tool(
+            "functions.execute_batch",
+            {
+                "calls": [
+                    {"fn_id": 0, "inputs": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]},
+                    {"fn_id": 9999, "inputs": [1.0]},
+                    {"fn_id": 0, "inputs": [1.0, 2.0]},
+                    {"fn_id": 2, "inputs": [-5.0, 15.0, 3.0, 0.0, 10.0, 7.5, -1.0, 20.0]},
+                ]
+            },
+        )
+        check(
+            "execute_batch is not a tool error",
+            resp["result"].get("isError") is False,
+            f"got {resp}",
+        )
+        payload = tool_payload(resp)
+        results = payload["results"]
+        check(
+            "execute_batch registry_version reported once (3)",
+            payload["registry_version"] == 3,
+            f"got {payload['registry_version']}",
+        )
+        check(
+            "execute_batch per-item outcomes in order (exact, error, error, exact)",
+            len(results) == 4
+            and results[0].get("result") == 36.0
+            and "unknown fn_id" in results[1].get("error", "")
+            and "error" in results[2]
+            and results[3].get("result")
+            == sum(min(max(x, 0.0), 10.0) for x in [-5.0, 15.0, 3.0, 0.0, 10.0, 7.5, -1.0, 20.0]),
+            f"got {results}",
+        )
     finally:
         client.close()
 
@@ -226,11 +267,12 @@ def main():
         resp = reg.send("tools/list", {"_meta": MODERN_META})
         names = [t["name"] for t in resp["result"]["tools"]]
         check(
-            "enabled tools/list is the four meta-tools",
+            "enabled tools/list is the five meta-tools",
             names
             == [
                 "functions.search",
                 "functions.execute",
+                "functions.execute_batch",
                 "functions.register",
                 "functions.unregister",
             ],

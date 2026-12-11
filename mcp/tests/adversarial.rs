@@ -255,7 +255,7 @@ fn adversarial_stdio_corpus_server_survives_every_case() {
         let resp = client.read_json(STEP_TIMEOUT);
         assert_eq!(
             resp["result"]["tools"].as_array().map(Vec::len),
-            Some(2),
+            Some(3),
             "_meta {meta} must still be answered"
         );
     }
