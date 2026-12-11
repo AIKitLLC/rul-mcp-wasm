@@ -1,6 +1,13 @@
 //! Stdio shell for the rul-mcp-wasm MCP server.
 //!
-//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>] [--binary-listen <addr>] [--http-listen <addr>]`
+//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>] [--binary-listen <addr>] [--http-listen <addr>] [--pool <n>]`
+//!
+//! `--pool <n>` sets the guest instance pool size (issue #16,
+//! ADR-011): n guests instantiated from the one compiled module,
+//! EXECUTEs dispatched round-robin across them so concurrent
+//! connections (HTTP / binary lane) run in parallel. Default 4.
+//! Guest-side memory cost is O(n x program cache); the registry
+//! and SEARCH index are shared, not replicated.
 //!
 //! `--http-listen 127.0.0.1:<port>` runs the process as the
 //! Streamable HTTP transport (issue #10, ADR-008) instead of the
@@ -236,9 +243,17 @@ fn http_listen_addr() -> Option<String> {
 /// Load the guest and seed the registry (samples, or the
 /// `--registry-file` snapshot) — shared by the stdio mode and the
 /// binary-lane mode so both channels serve the same registry shape.
+/// Guest pool size (issue #16): `--pool <n>`, default 4.
+fn pool_size() -> usize {
+    arg_value("--pool")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(4)
+}
+
 fn build_host() -> Result<Host, String> {
     let path = guest_path();
-    let mut host = Host::load_guest_file(&path).map_err(|e| e.to_string())?;
+    let mut host =
+        Host::load_guest_file_with_pool(&path, pool_size()).map_err(|e| e.to_string())?;
     match registry_file() {
         Some(file) if file.exists() => {
             // Restore INSTEAD of the samples (the snapshot was taken

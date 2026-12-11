@@ -92,6 +92,8 @@ pub mod auth;
 pub mod binary;
 pub mod http;
 
+use std::sync::Arc;
+
 use rul_mcp_host::Host;
 use serde_json::{json, Value};
 
@@ -182,7 +184,12 @@ pub fn invalid_utf8_response() -> String {
 }
 
 pub struct Server {
-    host: Host,
+    /// The shared host (issue #16): the guest pool + registry live
+    /// behind `Arc`, so several connection-handling threads can each
+    /// own a `Server` over the SAME host — per-connection protocol
+    /// state (`legacy_initialized`, below) stays per-`Server`, the
+    /// expensive state is shared.
+    host: Arc<Host>,
     /// True once a legacy client completed `initialize`. This is the
     /// only per-connection protocol state the server keeps, and it only
     /// gates legacy `ping` — it is not a session: no session id exists,
@@ -198,10 +205,28 @@ pub struct Server {
 impl Server {
     pub fn new(host: Host) -> Server {
         Server {
-            host,
+            host: Arc::new(host),
             legacy_initialized: false,
             registration_enabled: false,
         }
+    }
+
+    /// A fresh per-connection server over the SAME shared host
+    /// (issue #16): protocol state starts clean (no legacy
+    /// handshake carried over), the registration gate is copied,
+    /// and the host — pool, registry, SEARCH index — is shared, so
+    /// concurrent connections execute against one registry.
+    pub fn fresh_connection(&self) -> Server {
+        Server {
+            host: Arc::clone(&self.host),
+            legacy_initialized: false,
+            registration_enabled: self.registration_enabled,
+        }
+    }
+
+    /// The shared host handle (issue #16).
+    pub fn shared_host(&self) -> Arc<Host> {
+        Arc::clone(&self.host)
     }
 
     /// Enable or disable the runtime-registration tools (issue #5).
@@ -214,8 +239,8 @@ impl Server {
         self.registration_enabled
     }
 
-    pub fn host(&mut self) -> &mut Host {
-        &mut self.host
+    pub fn host(&self) -> &Host {
+        &self.host
     }
 
     /// Handle one JSON-RPC line. Returns the response line, or None for

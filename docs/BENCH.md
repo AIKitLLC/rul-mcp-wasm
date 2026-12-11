@@ -442,3 +442,51 @@ category is exactly that probe, at labelled scale.
 **Big O note.** SEARCH stays O(R) per query over R registry
 entries (exact-token count + cosine per entry, sort of matches);
 the harness adds no runtime cost — it is bench/test-only code.
+
+---
+
+# BENCH — Issue #16 addendum: concurrent EXECUTE throughput vs pool size
+
+Bench section (g): `cargo run --release -p rul-mcp-wasm --bin bench`
+builds pooled hosts at sizes 1/2/4 and runs a FIXED load against
+each in the same session: 4 worker threads × 2,000 executes of the
+tiny sum program (len=8), every result asserted exact (36.0) inside
+the workers. Only the pool size varies.
+
+**Measured (2026-12-11, this VM class, same session):**
+
+| Pool size | Wall time | Throughput (exec/s) | Per-exec |
+|---|---|---|---|
+| 1 | 0.03 s | 239,437 | 4.2 µs |
+| 2 | 0.02 s | 476,938 | 2.1 µs |
+| 4 | 0.01 s | 1,037,545 | 1.0 µs |
+
+Reading: with pool = 1 the 4 threads serialize on the single guest
+(that row is the pre-#16 shape, plus lock overhead); scaling to 2
+and 4 is near-linear on this VM for this CPU-light program, because
+each execute is independent guest work on its own instance.
+Heavier programs (large arenas) are guest-CPU-bound the same way,
+so the pool scaling should carry; lock overhead is in the noise at
+these per-exec costs.
+
+**Gate.** Throughput is REPORT-ONLY (shared-runner noise makes a
+factor gate dishonest). The #16 gate is exactness under stress:
+`host/tests/concurrency.rs` (in `cargo test`, therefore in
+`tools/verify.sh` and CI) — mixed search/execute/register from
+7 threads with bit-exact results, no half-registered function
+observable (every SEARCH hit executes), unique ids and exactly one
+version bump per concurrent registration, unregister replicated to
+every instance.
+
+**Memory cost (Scope requirement).** The guest program cache is
+replicated per instance: guest-side memory is O(N × program cache)
+for pool size N, each instance also carrying its own store/fuel/
+memory envelope (cap 256 MiB each, grown on demand). The registry
+metadata + SEARCH index are shared once: O(registry).
+
+**Big O note.** EXECUTE dispatch is O(1) amortized pool pick
+(round-robin try-lock scan, O(pool) worst case under contention) +
+the unchanged O(frame) guest work. Register/unregister are
+O(pool × admission) / O(pool + registry) under the registry write
+lock — mutations are rare; the write lock is what makes the
+no-half-registered guarantee hold (ADR-011).

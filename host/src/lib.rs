@@ -38,6 +38,19 @@
 //! the server's startup) instead of silently serving a partial or
 //! empty registry.
 //!
+//! # Guest instance pool (issue #16, ADR-011)
+//!
+//! A `Host` owns a POOL of guest instances (same compiled module,
+//! each with its own store/fuel/memory) behind per-instance mutexes,
+//! and the registry + SEARCH index are shared behind an `RwLock`.
+//! Every public operation takes `&self` (`Host: Send + Sync`), so
+//! one `Arc<Host>` serves concurrent EXECUTE/SEARCH from many
+//! threads. Register/unregister replicate to every instance under
+//! the registry WRITE lock before publishing, so no call ever
+//! observes a half-registered function. The plain loaders build a
+//! pool of 1 (the pre-#16 shape); `load_guest_file_with_pool` /
+//! `load_guest_with_pool` build N.
+//!
 //! # Precompile cache (issue #7, ADR-006)
 //!
 //! Cranelift-compiling the guest costs ~1–2.25 s per process on the
@@ -57,6 +70,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use wasmtime::{Config, Engine, Memory, Module, ResourceLimiter, Store, TypedFunc};
 
@@ -293,8 +308,10 @@ struct HostState {
     limits: GuestLimits,
 }
 
-/// The host: one instantiated guest + the registry + the search index.
-pub struct Host {
+/// One instantiated guest: its own store, memory and fuel envelope.
+/// Wasmtime instances are not shareable across threads, so a `Guest`
+/// is only ever touched under its pool `Mutex` (issue #16, ADR-011).
+struct Guest {
     store: Store<HostState>,
     memory: Memory,
     alloc: TypedFunc<u32, u32>,
@@ -303,6 +320,101 @@ pub struct Host {
     execute_fn: TypedFunc<(u32, u32), f64>,
     last_error_fn: TypedFunc<(), i32>,
     frame_len_fn: TypedFunc<u32, i32>,
+}
+
+impl Guest {
+    /// Write bytes into the guest scratch buffer, returning its offset.
+    fn write_scratch(&mut self, bytes: &[u8]) -> Result<u32, HostError> {
+        let ptr = self
+            .alloc
+            .call(&mut self.store, bytes.len() as u32)
+            .map_err(runtime_error)?;
+        if ptr == ALLOC_REFUSED {
+            // The guest refused the growth without trapping (by
+            // design): the requested buffer would push guest memory
+            // past MAX_GUEST_MEMORY and the limiter said no.
+            return Err(HostError::Runtime(format!(
+                "guest refused a {}-byte scratch allocation: \
+                 memory cap of {} bytes would be exceeded",
+                bytes.len(),
+                MAX_GUEST_MEMORY
+            )));
+        }
+        self.memory
+            .write(&mut self.store, ptr as usize, bytes)
+            .map_err(|e| HostError::Runtime(format!("guest memory write: {e}")))?;
+        Ok(ptr)
+    }
+
+    /// Run the guest's verify-once admission for `source` under
+    /// `fn_id`; on success return the program's frame length.
+    fn register(&mut self, fn_id: u32, source: &str) -> Result<usize, HostError> {
+        // Fuel must be topped up BEFORE any guest call (a fresh store
+        // has zero fuel, and even guest_alloc does real work).
+        self.store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
+        self.write_scratch(source.as_bytes())?;
+        let code = self
+            .register_fn
+            .call(&mut self.store, (fn_id, source.len() as u32))
+            .map_err(runtime_error)?;
+        if code != 0 {
+            let reason = match code {
+                1 => "assemble error (invalid .rls source)",
+                2 => "capability rejected (program is not CAP_NONE / carries FFI)",
+                3 => "verifier rejected the program",
+                4 => "fn_id already registered in guest",
+                _ => "unknown guest rejection",
+            };
+            return Err(HostError::RegisterRejected { code, reason });
+        }
+        let frame_len = self
+            .frame_len_fn
+            .call(&mut self.store, fn_id)
+            .map_err(runtime_error)?;
+        if frame_len < 0 {
+            return Err(HostError::Runtime(
+                "guest lost the program it just registered".into(),
+            ));
+        }
+        Ok(frame_len as usize)
+    }
+
+    fn unregister(&mut self, fn_id: u32) -> Result<(), HostError> {
+        self.store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
+        let code = self
+            .unregister_fn
+            .call(&mut self.store, fn_id)
+            .map_err(runtime_error)?;
+        if code != 0 {
+            return Err(HostError::Runtime(format!(
+                "guest lost fn_id {fn_id} the host registry still holds"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Execute `fn_id` over the already-encoded little-endian frame.
+    fn execute(&mut self, fn_id: u32, bytes: &[u8]) -> Result<f64, HostError> {
+        self.store.set_fuel(EXECUTE_FUEL).map_err(runtime_error)?;
+        self.write_scratch(bytes)?;
+        let result = self
+            .execute_fn
+            .call(&mut self.store, (fn_id, bytes.len() as u32))
+            .map_err(runtime_error)?;
+        let code = self
+            .last_error_fn
+            .call(&mut self.store, ())
+            .map_err(runtime_error)?;
+        if code != 0 {
+            return Err(HostError::ExecuteFailed { code });
+        }
+        Ok(result)
+    }
+}
+
+/// Registry + SEARCH index state, shared read-only by concurrent
+/// EXECUTE/SEARCH and mutated only under the write lock (issue #16).
+struct RegistryState {
     registry: Vec<FunctionMeta>,
     embeddings: Vec<[f32; EMBED_DIM]>,
     /// Sorted, deduped FNV-1a hashes of each function's search-text
@@ -311,11 +423,39 @@ pub struct Host {
     by_id: HashMap<u32, usize>,
     next_id: u32,
     registry_version: u64,
+}
+
+/// The host: a pool of guest instances + the registry + the search
+/// index (issue #16, ADR-011).
+///
+/// The pool holds N instances of the SAME compiled module, each with
+/// its own store/fuel/memory envelope, each behind its own `Mutex`.
+/// The registry metadata + SEARCH index live in one `RwLock` shared
+/// by all callers; the guest program cache is replicated per
+/// instance, so guest-side memory cost is O(N × program cache) while
+/// the host-side index is O(registry) once.
+///
+/// Concurrency contract: every public operation takes `&self`, so a
+/// `Host` is `Send + Sync` and one `Arc<Host>` serves many threads.
+/// EXECUTE/SEARCH hold the registry READ lock for their whole guest
+/// call; register/unregister hold the WRITE lock while they
+/// replicate the change to EVERY pool instance and only then publish
+/// the registry update — a call therefore never observes a
+/// half-registered function (an `fn_id` SEARCH can return is present
+/// in every guest that could serve its EXECUTE).
+pub struct Host {
+    pool: Vec<Mutex<Guest>>,
+    /// Round-robin starting point for pool pick: O(1) per call.
+    next_pick: AtomicUsize,
+    state: RwLock<RegistryState>,
     /// Snapshot file for registry persistence (issue #6). `None`
     /// (the default) keeps the registry purely in-memory, exactly
     /// the pre-#6 behavior; `Some` makes every successful mutation
     /// rewrite the snapshot atomically.
-    snapshot_path: Option<std::path::PathBuf>,
+    snapshot_path: Mutex<Option<std::path::PathBuf>>,
+    /// Serializes snapshot capture+write so concurrent mutations can
+    /// never persist an older snapshot over a newer one (issue #16).
+    persist_lock: Mutex<()>,
 }
 
 impl Host {
@@ -325,9 +465,26 @@ impl Host {
     /// This in-memory path always compiles and never touches the
     /// precompile cache (issue #7).
     pub fn load_guest(wasm: &[u8]) -> Result<Host, HostError> {
+        Self::load_guest_with_pool(wasm, 1)
+    }
+
+    /// `load_guest` with an explicit guest-pool size (issue #16).
+    /// Pool size must be >= 1: a pool of zero could never serve an
+    /// EXECUTE, so it is rejected at load instead of failing later.
+    pub fn load_guest_with_pool(wasm: &[u8], pool_size: usize) -> Result<Host, HostError> {
+        if pool_size == 0 {
+            return Err(HostError::Runtime(
+                "guest pool size must be at least 1".into(),
+            ));
+        }
         let engine = Self::new_engine()?;
         let module = Module::new(&engine, wasm).map_err(runtime_error)?;
-        Self::instantiate(&engine, &module)
+        Self::instantiate_pool(&engine, &module, pool_size)
+    }
+
+    /// Number of guest instances in this host's pool (issue #16).
+    pub fn pool_size(&self) -> usize {
+        self.pool.len()
     }
 
     /// The one engine configuration every load path shares. The
@@ -340,8 +497,10 @@ impl Host {
         Engine::new(&config).map_err(runtime_error)
     }
 
-    /// Instantiate a compiled module and wire up the guest exports.
-    fn instantiate(engine: &Engine, module: &Module) -> Result<Host, HostError> {
+    /// Instantiate ONE guest from a compiled module and wire up its
+    /// exports. Every pool instance is built exactly this way, so
+    /// instances differ only in their store/memory state.
+    fn instantiate_one(engine: &Engine, module: &Module) -> Result<Guest, HostError> {
         let mut store = Store::new(
             engine,
             HostState {
@@ -372,7 +531,7 @@ impl Host {
         let frame_len_fn: TypedFunc<u32, i32> = instance
             .get_typed_func(&mut store, "guest_frame_len")
             .map_err(lookup)?;
-        Ok(Host {
+        Ok(Guest {
             alloc,
             register_fn,
             unregister_fn,
@@ -381,14 +540,49 @@ impl Host {
             frame_len_fn,
             store,
             memory,
-            registry: Vec::new(),
-            embeddings: Vec::new(),
-            token_hashes: Vec::new(),
-            by_id: HashMap::new(),
-            next_id: 0,
-            registry_version: 0,
-            snapshot_path: None,
         })
+    }
+
+    /// Build a `Host` whose pool holds `pool_size` guests instantiated
+    /// from the same compiled module (issue #16).
+    fn instantiate_pool(
+        engine: &Engine,
+        module: &Module,
+        pool_size: usize,
+    ) -> Result<Host, HostError> {
+        let mut pool = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            pool.push(Mutex::new(Self::instantiate_one(engine, module)?));
+        }
+        Ok(Host {
+            pool,
+            next_pick: AtomicUsize::new(0),
+            state: RwLock::new(RegistryState {
+                registry: Vec::new(),
+                embeddings: Vec::new(),
+                token_hashes: Vec::new(),
+                by_id: HashMap::new(),
+                next_id: 0,
+                registry_version: 0,
+            }),
+            snapshot_path: Mutex::new(None),
+            persist_lock: Mutex::new(()),
+        })
+    }
+
+    /// Pick a pool guest for one EXECUTE: round-robin `try_lock`
+    /// scan (O(pool) worst case, O(1) when any instance is free);
+    /// if every instance is busy, block on the round-robin pick
+    /// rather than spinning.
+    fn pick_guest(&self) -> std::sync::MutexGuard<'_, Guest> {
+        let n = self.pool.len();
+        let start = self.next_pick.fetch_add(1, Ordering::Relaxed) % n;
+        for i in 0..n {
+            if let Ok(guard) = self.pool[(start + i) % n].try_lock() {
+                return guard;
+            }
+        }
+        self.pool[start].lock().expect("pool guest mutex poisoned")
     }
 
     /// Convenience loader reading the guest module from a file path.
@@ -397,6 +591,20 @@ impl Host {
     /// disables the cache), otherwise a per-user temp directory.
     pub fn load_guest_file(path: &std::path::Path) -> Result<Host, HostError> {
         Self::load_guest_file_with_cache(path, precompile_cache_dir().as_deref())
+    }
+
+    /// `load_guest_file` with an explicit guest-pool size (issue
+    /// #16): the file/precompile-cache path, instantiating
+    /// `pool_size` guests from the one compiled module.
+    pub fn load_guest_file_with_pool(
+        path: &std::path::Path,
+        pool_size: usize,
+    ) -> Result<Host, HostError> {
+        Self::load_guest_file_with_cache_and_pool(
+            path,
+            precompile_cache_dir().as_deref(),
+            pool_size,
+        )
     }
 
     /// `load_guest_file` with an explicit cache directory (`None` =
@@ -409,6 +617,19 @@ impl Host {
         path: &std::path::Path,
         cache_dir: Option<&std::path::Path>,
     ) -> Result<Host, HostError> {
+        Self::load_guest_file_with_cache_and_pool(path, cache_dir, 1)
+    }
+
+    fn load_guest_file_with_cache_and_pool(
+        path: &std::path::Path,
+        cache_dir: Option<&std::path::Path>,
+        pool_size: usize,
+    ) -> Result<Host, HostError> {
+        if pool_size == 0 {
+            return Err(HostError::Runtime(
+                "guest pool size must be at least 1".into(),
+            ));
+        }
         let bytes = std::fs::read(path)
             .map_err(|e| HostError::Runtime(format!("read guest {}: {e}", path.display())))?;
         let engine = Self::new_engine()?;
@@ -426,7 +647,7 @@ impl Host {
                 // controlled — the same trust domain as the guest
                 // file itself (ADR-006).
                 if let Ok(module) = unsafe { Module::deserialize(&engine, &compiled) } {
-                    return Self::instantiate(&engine, &module);
+                    return Self::instantiate_pool(&engine, &module, pool_size);
                 }
             }
         }
@@ -436,59 +657,54 @@ impl Host {
                 let _ = write_cache_artifact(artifact, &compiled);
             }
         }
-        Self::instantiate(&engine, &module)
+        Self::instantiate_pool(&engine, &module, pool_size)
     }
 
     pub fn registry_version(&self) -> u64 {
-        self.registry_version
+        self.state
+            .read()
+            .expect("registry lock poisoned")
+            .registry_version
     }
 
     pub fn function_count(&self) -> usize {
-        self.registry.len()
+        self.state
+            .read()
+            .expect("registry lock poisoned")
+            .registry
+            .len()
     }
 
-    pub fn meta(&self, fn_id: u32) -> Option<&FunctionMeta> {
-        self.by_id.get(&fn_id).map(|&i| &self.registry[i])
+    /// Clone of a function's metadata (issue #16: the registry lives
+    /// behind a lock, so callers get an owned copy, never a reference
+    /// into shared state).
+    pub fn meta(&self, fn_id: u32) -> Option<FunctionMeta> {
+        let state = self.state.read().expect("registry lock poisoned");
+        state.by_id.get(&fn_id).map(|&i| state.registry[i].clone())
     }
 
-    /// Write bytes into the guest scratch buffer, returning its offset.
-    fn write_scratch(&mut self, bytes: &[u8]) -> Result<u32, HostError> {
-        let ptr = self
-            .alloc
-            .call(&mut self.store, bytes.len() as u32)
-            .map_err(runtime_error)?;
-        if ptr == ALLOC_REFUSED {
-            // The guest refused the growth without trapping (by
-            // design): the requested buffer would push guest memory
-            // past MAX_GUEST_MEMORY and the limiter said no.
-            return Err(HostError::Runtime(format!(
-                "guest refused a {}-byte scratch allocation: \
-                 memory cap of {} bytes would be exceeded",
-                bytes.len(),
-                MAX_GUEST_MEMORY
-            )));
-        }
-        self.memory
-            .write(&mut self.store, ptr as usize, bytes)
-            .map_err(|e| HostError::Runtime(format!("guest memory write: {e}")))?;
-        Ok(ptr)
-    }
-
-    /// Register a function: the guest assembles + capability-gates +
-    /// verifies the `.rls` source (verify-once). Only on guest success
-    /// does the host assign the `fn_id`, index the metadata for SEARCH
-    /// and bump the registry version.
+    /// Register a function: EVERY pool guest assembles +
+    /// capability-gates + verifies the `.rls` source (verify-once,
+    /// replicated — issue #16). Only when every guest has admitted
+    /// the program does the host assign the `fn_id`, index the
+    /// metadata for SEARCH and bump the registry version, all under
+    /// the registry WRITE lock — so no concurrent call can observe a
+    /// half-registered function. If any guest rejects, the guests
+    /// that already admitted it are rolled back and the registry is
+    /// left untouched.
     pub fn register_function(
-        &mut self,
+        &self,
         name: &str,
         description: &str,
         tags: &[&str],
         source: &str,
     ) -> Result<u32, HostError> {
-        let fn_id = self.next_id;
-        self.register_admitted(fn_id, name, description, tags, source)?;
-        self.next_id += 1;
-        self.registry_version += 1;
+        let mut state = self.state.write().expect("registry lock poisoned");
+        let fn_id = state.next_id;
+        self.register_admitted(&mut state, fn_id, name, description, tags, source)?;
+        state.next_id += 1;
+        state.registry_version += 1;
+        drop(state);
         self.persist_snapshot()?;
         Ok(fn_id)
     }
@@ -496,44 +712,45 @@ impl Host {
     /// The admission half of registration, shared by
     /// `register_function` (fresh id from `next_id`) and snapshot
     /// restore (issue #6: the id comes from the snapshot and must be
-    /// preserved exactly). Runs the guest's verify-once path and, on
-    /// success, indexes the metadata for SEARCH. Does NOT touch
-    /// `next_id` / `registry_version` and does NOT persist — the
-    /// caller owns the bookkeeping.
+    /// preserved exactly). Replicates the guest's verify-once path to
+    /// every pool instance, then indexes the metadata for SEARCH in
+    /// `state`. Does NOT touch `next_id` / `registry_version` and
+    /// does NOT persist — the caller owns the bookkeeping. On any
+    /// guest failure, instances already admitted are rolled back.
     fn register_admitted(
-        &mut self,
+        &self,
+        state: &mut RegistryState,
         fn_id: u32,
         name: &str,
         description: &str,
         tags: &[&str],
         source: &str,
     ) -> Result<(), HostError> {
-        // Fuel must be topped up BEFORE any guest call (a fresh store
-        // has zero fuel, and even guest_alloc does real work).
-        self.store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
-        self.write_scratch(source.as_bytes())?;
-        let code = self
-            .register_fn
-            .call(&mut self.store, (fn_id, source.len() as u32))
-            .map_err(runtime_error)?;
-        if code != 0 {
-            let reason = match code {
-                1 => "assemble error (invalid .rls source)",
-                2 => "capability rejected (program is not CAP_NONE / carries FFI)",
-                3 => "verifier rejected the program",
-                4 => "fn_id already registered in guest",
-                _ => "unknown guest rejection",
-            };
-            return Err(HostError::RegisterRejected { code, reason });
-        }
-        let frame_len = self
-            .frame_len_fn
-            .call(&mut self.store, fn_id)
-            .map_err(runtime_error)?;
-        if frame_len < 0 {
-            return Err(HostError::Runtime(
-                "guest lost the program it just registered".into(),
-            ));
+        let mut admitted = 0usize;
+        let mut frame_len = 0usize;
+        let outcome = (|| {
+            for slot in &self.pool {
+                let mut guest = slot.lock().expect("pool guest mutex poisoned");
+                let fl = guest.register(fn_id, source)?;
+                if admitted == 0 {
+                    frame_len = fl;
+                } else if fl != frame_len {
+                    return Err(HostError::Runtime(
+                        "pool guests disagree on a program's frame length".into(),
+                    ));
+                }
+                admitted += 1;
+            }
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            // Roll back the instances that admitted the program so a
+            // failed registration leaves every guest as it started.
+            for slot in self.pool.iter().take(admitted) {
+                let mut guest = slot.lock().expect("pool guest mutex poisoned");
+                let _ = guest.unregister(fn_id);
+            }
+            return Err(e);
         }
         let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
         let text = search_text(name, description, &tags, source);
@@ -541,56 +758,64 @@ impl Host {
         let mut hashes: Vec<u64> = tokens(&text).map(fnv1a).collect();
         hashes.sort_unstable();
         hashes.dedup();
-        self.registry.push(FunctionMeta {
+        state.registry.push(FunctionMeta {
             fn_id,
             name: name.to_string(),
             description: description.to_string(),
             tags,
             arenas: parse_arenas(source),
             source: source.to_string(),
-            frame_len: frame_len as usize,
+            frame_len,
         });
-        self.embeddings.push(embedding);
-        self.token_hashes.push(hashes);
-        self.by_id.insert(fn_id, self.registry.len() - 1);
+        state.embeddings.push(embedding);
+        state.token_hashes.push(hashes);
+        state.by_id.insert(fn_id, state.registry.len() - 1);
         Ok(())
     }
 
-    /// Unregister a function (issue #5): drop the program from the
-    /// guest cache and from the host registry + SEARCH index, and
-    /// bump the registry version. The `fn_id` is retired forever —
-    /// `next_id` never goes backwards, so a later registration can
-    /// never reuse it within this registry epoch and a stale handle
-    /// fails with `UnknownFunction` instead of landing on a different
-    /// program. Big O: O(N) in registry size (vector removal plus the
-    /// `by_id` rebuild); unregistration is a rare administrative
-    /// operation, so no attempt is made to make it sublinear.
-    pub fn unregister_function(&mut self, fn_id: u32) -> Result<(), HostError> {
-        let index = *self
+    /// Drop `fn_id` from EVERY pool guest (issue #16 replication of
+    /// `unregister_function` / restore rollback). Guests first: if a
+    /// guest refuses, host state stays untouched.
+    fn unregister_from_guests(&self, fn_id: u32) -> Result<(), HostError> {
+        for slot in &self.pool {
+            let mut guest = slot.lock().expect("pool guest mutex poisoned");
+            guest.unregister(fn_id)?;
+        }
+        Ok(())
+    }
+
+    /// Unregister a function (issue #5): drop the program from
+    /// every pool guest and from the host registry + SEARCH index,
+    /// and bump the registry version, all under the registry WRITE
+    /// lock (issue #16) so no concurrent call sees the function in
+    /// the index but missing from a guest, or vice versa. The
+    /// `fn_id` is retired forever — `next_id` never goes backwards,
+    /// so a later registration can never reuse it within this
+    /// registry epoch and a stale handle fails with
+    /// `UnknownFunction` instead of landing on a different program.
+    /// Big O: O(N) in registry size (vector removal plus the `by_id`
+    /// rebuild) + O(pool) guest calls; unregistration is a rare
+    /// administrative operation, so no attempt is made to make it
+    /// sublinear.
+    pub fn unregister_function(&self, fn_id: u32) -> Result<(), HostError> {
+        let mut state = self.state.write().expect("registry lock poisoned");
+        let index = *state
             .by_id
             .get(&fn_id)
             .ok_or(HostError::UnknownFunction(fn_id))?;
-        // Guest first: if the guest refuses, host state stays untouched.
-        self.store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
-        let code = self
-            .unregister_fn
-            .call(&mut self.store, fn_id)
-            .map_err(runtime_error)?;
-        if code != 0 {
-            return Err(HostError::Runtime(format!(
-                "guest lost fn_id {fn_id} the host registry still holds"
-            )));
-        }
-        self.registry.remove(index);
-        self.embeddings.remove(index);
-        self.token_hashes.remove(index);
-        self.by_id = self
+        // Guests first: if a guest refuses, host state stays untouched.
+        self.unregister_from_guests(fn_id)?;
+        state.registry.remove(index);
+        state.embeddings.remove(index);
+        state.token_hashes.remove(index);
+        state.by_id = state
             .registry
             .iter()
             .enumerate()
             .map(|(i, m)| (m.fn_id, i))
             .collect();
-        self.registry_version += 1;
+        state.registry_version += 1;
+        drop(state);
         self.persist_snapshot()?;
         Ok(())
     }
@@ -603,12 +828,18 @@ impl Host {
     /// the server binary calls `save_snapshot` once at startup when
     /// it seeds a fresh registry (the startup samples), so the file
     /// exists before the first client mutation.
-    pub fn set_snapshot_path(&mut self, path: std::path::PathBuf) {
-        self.snapshot_path = Some(path);
+    pub fn set_snapshot_path(&self, path: std::path::PathBuf) {
+        *self
+            .snapshot_path
+            .lock()
+            .expect("snapshot path lock poisoned") = Some(path);
     }
 
-    pub fn snapshot_path(&self) -> Option<&std::path::Path> {
-        self.snapshot_path.as_deref()
+    pub fn snapshot_path(&self) -> Option<std::path::PathBuf> {
+        self.snapshot_path
+            .lock()
+            .expect("snapshot path lock poisoned")
+            .clone()
     }
 
     /// The registry's current state as a snapshot value: entries in
@@ -616,10 +847,11 @@ impl Host {
     /// monotonic so this is also ascending id order, with gaps where
     /// functions were unregistered).
     pub fn snapshot(&self) -> RegistrySnapshot {
+        let state = self.state.read().expect("registry lock poisoned");
         RegistrySnapshot {
-            registry_version: self.registry_version,
-            next_id: self.next_id,
-            functions: self
+            registry_version: state.registry_version,
+            next_id: state.next_id,
+            functions: state
                 .registry
                 .iter()
                 .map(|m| SnapshotEntry {
@@ -638,16 +870,22 @@ impl Host {
     /// per mutation — mutations are rare administrative operations;
     /// EXECUTE/SEARCH never touch the disk.
     fn persist_snapshot(&self) -> Result<(), HostError> {
-        let Some(path) = self.snapshot_path.clone() else {
+        let Some(path) = self.snapshot_path() else {
             return Ok(());
         };
+        // Capture + write under the persist lock (issue #16): the
+        // snapshot is read from CURRENT state inside the lock, so a
+        // concurrent mutation can only ever persist state at least
+        // as new as any earlier persist — never overwrite newer with
+        // older.
+        let _guard = self.persist_lock.lock().expect("persist lock poisoned");
         write_snapshot_atomic(&path, &self.snapshot())
     }
 
     /// Explicitly write the current snapshot to the configured path
     /// (startup seeding; see `set_snapshot_path`).
     pub fn save_snapshot(&self) -> Result<(), HostError> {
-        if self.snapshot_path.is_none() {
+        if self.snapshot_path().is_none() {
             return Err(HostError::Persistence(
                 "save_snapshot called with no snapshot path set".into(),
             ));
@@ -679,8 +917,9 @@ impl Host {
     /// serve a half-restored registry. On success `fn_id`s,
     /// `next_id` and `registry_version` match the snapshot exactly.
     /// Big O: O(total source size) for the guest admission paths.
-    pub fn restore_snapshot(&mut self, snap: &RegistrySnapshot) -> Result<(), HostError> {
-        if !self.registry.is_empty() {
+    pub fn restore_snapshot(&self, snap: &RegistrySnapshot) -> Result<(), HostError> {
+        let mut state = self.state.write().expect("registry lock poisoned");
+        if !state.registry.is_empty() {
             return Err(HostError::Persistence(
                 "restore requires an empty registry".into(),
             ));
@@ -688,7 +927,7 @@ impl Host {
         let mut restored: Vec<u32> = Vec::with_capacity(snap.functions.len());
         let outcome = (|| {
             for entry in &snap.functions {
-                if self.by_id.contains_key(&entry.fn_id) {
+                if state.by_id.contains_key(&entry.fn_id) {
                     return Err(HostError::Persistence(format!(
                         "snapshot has duplicate fn_id {}",
                         entry.fn_id
@@ -696,6 +935,7 @@ impl Host {
                 }
                 let tag_refs: Vec<&str> = entry.tags.iter().map(String::as_str).collect();
                 self.register_admitted(
+                    &mut state,
                     entry.fn_id,
                     &entry.name,
                     &entry.description,
@@ -708,18 +948,23 @@ impl Host {
         })();
         if let Err(e) = outcome {
             // Roll back: drop every partially restored entry from
-            // host + guest and reset the counters. Rollback failures
-            // are secondary — the original error is the one callers
-            // must see, and startup aborts either way.
+            // every guest + the index and reset the counters.
+            // Rollback failures are secondary — the original error
+            // is the one callers must see, and startup aborts either
+            // way.
             for fn_id in restored {
-                let _ = self.unregister_function(fn_id);
+                let _ = self.unregister_from_guests(fn_id);
             }
-            self.next_id = 0;
-            self.registry_version = 0;
+            state.registry.clear();
+            state.embeddings.clear();
+            state.token_hashes.clear();
+            state.by_id.clear();
+            state.next_id = 0;
+            state.registry_version = 0;
             return Err(e);
         }
-        self.next_id = snap.next_id;
-        self.registry_version = snap.registry_version;
+        state.next_id = snap.next_id;
+        state.registry_version = snap.registry_version;
         Ok(())
     }
 
@@ -734,15 +979,16 @@ impl Host {
     /// break by ascending fn_id. Functions matching no query token and
     /// scoring 0 are not hits. The reported `score` is the cosine.
     pub fn search(&self, query: &str, k: usize) -> Vec<SearchHit> {
+        let state = self.state.read().expect("registry lock poisoned");
         let q = embed(query);
         let mut q_hashes: Vec<u64> = tokens(query).map(fnv1a).collect();
         q_hashes.sort_unstable();
         q_hashes.dedup();
-        let mut scored: Vec<(usize, f32, u32)> = self
+        let mut scored: Vec<(usize, f32, u32)> = state
             .registry
             .iter()
-            .zip(self.embeddings.iter())
-            .zip(self.token_hashes.iter())
+            .zip(state.embeddings.iter())
+            .zip(state.token_hashes.iter())
             .map(|((meta, emb), hashes)| {
                 let matched = q_hashes
                     .iter()
@@ -757,7 +1003,7 @@ impl Host {
         scored
             .into_iter()
             .map(|(_, score, fn_id)| {
-                let meta = self.meta(fn_id).expect("registry/index in sync");
+                let meta = &state.registry[state.by_id[&fn_id]];
                 SearchHit {
                     fn_id,
                     name: meta.name.clone(),
@@ -772,8 +1018,17 @@ impl Host {
     /// EXECUTE: run the function `fn_id` inside the WASM guest over the
     /// flat f64 frame. The frame is split across the program's arenas
     /// in arena order (lengths are baked into the program).
-    pub fn execute(&mut self, fn_id: u32, frame: &[f64]) -> Result<ExecuteOutcome, HostError> {
-        let meta = self.meta(fn_id).ok_or(HostError::UnknownFunction(fn_id))?;
+    pub fn execute(&self, fn_id: u32, frame: &[f64]) -> Result<ExecuteOutcome, HostError> {
+        // Hold the registry READ lock for the whole guest call
+        // (issue #16): a concurrent register/unregister (WRITE lock)
+        // cannot interleave, so this call runs against exactly the
+        // registry snapshot whose version it reports.
+        let state = self.state.read().expect("registry lock poisoned");
+        let meta = state
+            .by_id
+            .get(&fn_id)
+            .map(|&i| &state.registry[i])
+            .ok_or(HostError::UnknownFunction(fn_id))?;
         if frame.len() != meta.frame_len {
             return Err(HostError::FrameLength {
                 fn_id,
@@ -781,27 +1036,17 @@ impl Host {
                 got: frame.len(),
             });
         }
+        let registry_version = state.registry_version;
         let mut bytes = Vec::with_capacity(frame.len() * 8);
         for v in frame {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.store.set_fuel(EXECUTE_FUEL).map_err(runtime_error)?;
-        self.write_scratch(&bytes)?;
-        let result = self
-            .execute_fn
-            .call(&mut self.store, (fn_id, bytes.len() as u32))
-            .map_err(runtime_error)?;
-        let code = self
-            .last_error_fn
-            .call(&mut self.store, ())
-            .map_err(runtime_error)?;
-        if code != 0 {
-            return Err(HostError::ExecuteFailed { code });
-        }
+        let mut guest = self.pick_guest();
+        let result = guest.execute(fn_id, &bytes)?;
         Ok(ExecuteOutcome {
             fn_id,
             result,
-            registry_version: self.registry_version,
+            registry_version,
         })
     }
 }

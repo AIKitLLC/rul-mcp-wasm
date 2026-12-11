@@ -71,7 +71,7 @@ fn snapshot_roundtrip_preserves_ids_version_and_exact_results() {
     let dir = temp_dir("roundtrip");
     let file = dir.join("registry.json");
 
-    let mut host = load_host();
+    let host = load_host();
     host.set_snapshot_path(file.clone());
     let sum_id = host
         .register_function("sum_values", "Sum eight values", &["sum"], SUM_SRC)
@@ -97,7 +97,7 @@ fn snapshot_roundtrip_preserves_ids_version_and_exact_results() {
     assert_eq!(snap, host.snapshot(), "snapshot() matches the file");
 
     // Restore into a fresh host: identical handles, exact results.
-    let mut host2 = load_host();
+    let host2 = load_host();
     host2.restore_snapshot(&snap).expect("restore succeeds");
     assert_eq!(host2.function_count(), 2);
     assert_eq!(host2.registry_version(), 4);
@@ -134,7 +134,7 @@ fn every_mutation_rewrites_the_snapshot_file() {
     let dir = temp_dir("mutation");
     let file = dir.join("registry.json");
 
-    let mut host = load_host();
+    let host = load_host();
     host.set_snapshot_path(file.clone());
     host.register_function("sum_values", "Sum eight values", &["sum"], SUM_SRC)
         .unwrap();
@@ -164,7 +164,7 @@ fn torn_temp_file_never_tears_the_snapshot() {
     let dir = temp_dir("torn");
     let file = dir.join("registry.json");
 
-    let mut host = load_host();
+    let host = load_host();
     host.set_snapshot_path(file.clone());
     host.register_function("sum_values", "Sum eight values", &["sum"], SUM_SRC)
         .unwrap();
@@ -193,7 +193,7 @@ fn torn_temp_file_never_tears_the_snapshot() {
 
 #[test]
 fn restore_re_verifies_and_rolls_back_on_tampered_programs() {
-    let mut host = load_host();
+    let host = load_host();
     host.register_function("sum_values", "Sum eight values", &["sum"], SUM_SRC)
         .unwrap();
     let good = host.snapshot();
@@ -205,7 +205,7 @@ fn restore_re_verifies_and_rolls_back_on_tampered_programs() {
     tampered.functions[0].source = tampered.functions[0]
         .source
         .replacen("cap 0x0", "cap 0x1", 1);
-    let mut host2 = load_host();
+    let host2 = load_host();
     let err = host2
         .restore_snapshot(&tampered)
         .expect_err("capability-tampered program must fail restore");
@@ -229,13 +229,13 @@ fn restore_re_verifies_and_rolls_back_on_tampered_programs() {
     });
     two.next_id = 2;
     two.registry_version = 2;
-    let mut host3 = load_host();
+    let host3 = load_host();
     assert!(host3.restore_snapshot(&two).is_err());
     assert_eq!(host3.function_count(), 0);
     assert!(host3.execute(0, &frame8()).is_err());
 
     // Restore into a non-empty registry is refused outright.
-    let mut host4 = load_host();
+    let host4 = load_host();
     host4
         .register_function("sum_values", "Sum eight values", &["sum"], SUM_SRC)
         .unwrap();

@@ -206,7 +206,7 @@ fn register_rejects_every_nonzero_cap_mask() {
 
 #[test]
 fn register_rejects_ffi_meta_even_with_cap_none() {
-    let mut host = load_host();
+    let host = load_host();
     for hex in ["00", "deadbeef", "00010203040506070809"] {
         let source = format!("{SUM_SRC}ffi_meta hex \"{hex}\"\n");
         match host.register_function("ffi", "carries ffi meta", &[], &source) {

@@ -107,7 +107,7 @@ fn guest_matches_native_oracle_exactly() {
             vec![-5.0, 3.0, 12.0, 7.5, 0.0, 10.0, 25.0, -1.0],
         ),
     ];
-    let mut host = load_host();
+    let host = load_host();
     for (name, source, frame) in &cases {
         let fn_id = host
             .register_function(name, "oracle test function", &["test"], source)
@@ -118,7 +118,7 @@ fn guest_matches_native_oracle_exactly() {
         assert_eq!(outcome.registry_version, host.registry_version());
     }
     // Known closed-form answers, independent of either engine:
-    let mut host = load_host();
+    let host = load_host();
     let sum_id = host.register_function("s", "d", &[], SUM_SRC).unwrap();
     assert_eq!(
         host.execute(sum_id, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
@@ -137,7 +137,7 @@ fn guest_matches_native_oracle_exactly() {
 
 #[test]
 fn register_rejects_invalid_source() {
-    let mut host = load_host();
+    let host = load_host();
     let err = host
         .register_function("bad", "not a program", &[], "this is not rls at all\n")
         .expect_err("invalid source must be rejected");
@@ -154,7 +154,7 @@ fn register_rejects_invalid_source() {
 
 #[test]
 fn register_rejects_non_cap_none() {
-    let mut host = load_host();
+    let host = load_host();
     let err = host
         .register_function("cap", "declares CAP_NET", &[], CAP_SRC)
         .expect_err("non-CAP_NONE program must be rejected");
@@ -167,7 +167,7 @@ fn register_rejects_non_cap_none() {
 
 #[test]
 fn execute_unknown_fn_and_bad_frame() {
-    let mut host = load_host();
+    let host = load_host();
     let fn_id = host.register_function("s", "d", &[], SUM_SRC).unwrap();
     match host.execute(9999, &[0.0; 8]) {
         Err(HostError::UnknownFunction(9999)) => {}
@@ -185,7 +185,7 @@ fn execute_unknown_fn_and_bad_frame() {
 
 #[test]
 fn search_top1_for_distinctive_term() {
-    let mut host = load_host();
+    let host = load_host();
     let n = 256;
     let mut target_id = None;
     for i in 0..n {
@@ -222,7 +222,7 @@ fn unregister_removes_function_and_retires_its_id() {
     // Issue #5, host layer: unregister drops the function from the
     // registry, the SEARCH index and the guest cache; the version
     // bumps; the id is never reused.
-    let mut host = load_host();
+    let host = load_host();
     let a = host.register_function("a", "first", &[], SUM_SRC).unwrap();
     let b = host.register_function("b", "second", &[], SUM_SRC).unwrap();
     assert_eq!(host.registry_version(), 2);

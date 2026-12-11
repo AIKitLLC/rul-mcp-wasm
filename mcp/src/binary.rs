@@ -177,7 +177,7 @@ fn error_frame_version(version: u8, code: u32, message: &str) -> Vec<u8> {
 /// failure is an error frame, so the caller can always answer and
 /// keep the channel open (the oversized-length case is intercepted
 /// by the stream layer before this is called — see `serve`).
-pub fn handle_frame(host: &mut Host, frame: &[u8]) -> Vec<u8> {
+pub fn handle_frame(host: &Host, frame: &[u8]) -> Vec<u8> {
     if frame.len() < HEADER_BYTES {
         return error_frame(ERR_MALFORMED, "frame is shorter than the 10-byte header");
     }
@@ -311,7 +311,7 @@ type ParsedV2 = (u8, Vec<u32>, Vec<(String, Vec<f64>)>);
 /// stays open. Big O: O(total input elements) to assemble the flat
 /// frame + O(programs × per-program execute cost) to run a column;
 /// arena-name resolution is O(arenas) hash lookups.
-fn handle_frame_v2(host: &mut Host, payload: &[u8]) -> Vec<u8> {
+fn handle_frame_v2(host: &Host, payload: &[u8]) -> Vec<u8> {
     let err = |code: u32, message: &str| error_frame_version(FORMAT_VERSION_V2, code, message);
     let mut r = V2Reader {
         bytes: payload,
@@ -449,14 +449,19 @@ fn handle_frame_v2(host: &mut Host, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Serve the binary lane on `listener` until the listener fails:
-/// accept connections one at a time and serve each connection's
-/// frames in order. Per-connection failures (EOF, reset, an
-/// oversized length announcement) end only that connection.
-pub fn serve(mut host: Host, listener: TcpListener) -> std::io::Result<()> {
+/// one thread per connection (issue #16) over the shared pooled
+/// host, each connection's frames served in order. Per-connection
+/// failures (EOF, reset, an oversized length announcement) end
+/// only that connection.
+pub fn serve(host: Host, listener: TcpListener) -> std::io::Result<()> {
+    let host = std::sync::Arc::new(host);
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let _ = serve_connection(&mut host, stream);
+                let host = std::sync::Arc::clone(&host);
+                std::thread::spawn(move || {
+                    let _ = serve_connection(&host, stream);
+                });
             }
             Err(_) => continue,
         }
@@ -464,7 +469,7 @@ pub fn serve(mut host: Host, listener: TcpListener) -> std::io::Result<()> {
     Ok(())
 }
 
-fn serve_connection(host: &mut Host, mut stream: TcpStream) -> std::io::Result<()> {
+fn serve_connection(host: &Host, mut stream: TcpStream) -> std::io::Result<()> {
     loop {
         let mut header = [0u8; HEADER_BYTES];
         match stream.read_exact(&mut header) {

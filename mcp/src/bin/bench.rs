@@ -67,7 +67,7 @@ fn fmt_d(d: Duration) -> String {
 /// modern never initializes and carries `_meta` on every request.
 /// Same tiny program (sum of 8 f64), same guest execution underneath.
 fn era_server(path: &Path, modern: bool) -> (Server, String) {
-    let mut host = Host::load_guest_file(path).expect("load guest (era bench)");
+    let host = Host::load_guest_file(path).expect("load guest (era bench)");
     host.register_function(
         "sum_values",
         "Sum all values in a single column",
@@ -167,7 +167,7 @@ const RECALL_ACTIONS: [&str; 5] = ["aggregate", "filter", "sort", "join", "windo
 const RECALL_GROUPS: usize = 200;
 
 fn recall_registry(path: &Path) -> Host {
-    let mut host = Host::load_guest_file(path).expect("load guest (recall harness)");
+    let host = Host::load_guest_file(path).expect("load guest (recall harness)");
     for g in 0..RECALL_GROUPS {
         for (m, action) in RECALL_ACTIONS.iter().enumerate() {
             let i = g * RECALL_ACTIONS.len() + m;
@@ -333,7 +333,7 @@ fn main() {
     let (warm_mean, warm_median, warm_p95) = stats(warm_samples);
     let _ = std::fs::remove_dir_all(&warm_dir);
 
-    let mut host = Host::load_guest_file(&path).expect("load guest");
+    let host = Host::load_guest_file(&path).expect("load guest");
 
     // --- Registry of 1,000 synthetic functions (setup, not timed) ---
     let setup_start = Instant::now();
@@ -381,7 +381,7 @@ fn main() {
 
     // BEFORE: full JSON-RPC line through the MCP handler, same program
     // (fn_id 0 of a fresh registry holding the same sum function).
-    let mut host2 = Host::load_guest_file(&path).expect("load guest 2");
+    let host2 = Host::load_guest_file(&path).expect("load guest 2");
     host2
         .register_function(
             "sum_values",
@@ -447,7 +447,7 @@ fn main() {
     };
     let json_req_b = request.clone();
     for _ in 0..500 {
-        let resp = handle_frame(&mut bin_host, &bin_frame);
+        let resp = handle_frame(&bin_host, &bin_frame);
         assert_eq!(resp[5], 2, "binary warmup must be a result frame");
         let _ = json_server_b.handle_line(&json_req_b);
     }
@@ -516,7 +516,7 @@ fn main() {
         );
         let frame = vec![1.0f64; n];
         // fn_id lane.
-        let mut h = Host::load_guest_file(&path).expect("load guest (size bench)");
+        let h = Host::load_guest_file(&path).expect("load guest (size bench)");
         let fid = h
             .register_function(&format!("sum_{n}"), "realistic-size sum", &["sum"], &src)
             .expect("register sized sum");
@@ -536,7 +536,7 @@ fn main() {
             iters,
         ));
         // JSON lane: fresh server holding only this size's program.
-        let mut h2 = Host::load_guest_file(&path).expect("load guest (size bench json)");
+        let h2 = Host::load_guest_file(&path).expect("load guest (size bench json)");
         let fid2 = h2
             .register_function(&format!("sum_{n}"), "realistic-size sum", &["sum"], &src)
             .expect("register sized sum (json)");
@@ -685,4 +685,57 @@ fn main() {
         tr1 / tq as f64,
         tr5 / tq as f64
     );
+
+    // --- (g) Issue #16: EXECUTE throughput vs guest pool size.
+    // Fixed load: 4 worker threads x 2,000 executes of the tiny sum
+    // program (same program, same frame, exact result asserted in
+    // every worker). Only the pool size varies, so the delta is the
+    // pool's: with pool=1 the 4 threads serialize on one guest; with
+    // pool>=4 they run truly in parallel (up to this VM's cores).
+    // Report-only here — the gate is the exactness stress test in
+    // host/tests/concurrency.rs; shared-runner throughput is far too
+    // noisy to factor-gate honestly.
+    println!();
+    println!(
+        "Concurrent EXECUTE throughput (issue #16) — 4 threads x 2,000 executes, tiny sum program:"
+    );
+    println!();
+    println!("| Pool size | Wall time | Throughput (exec/s) | Per-exec |");
+    println!("|---|---|---|---|");
+    for pool in [1usize, 2, 4] {
+        let h = Host::load_guest_file_with_pool(&path, pool).expect("load guest (pool bench)");
+        let fn_id = h
+            .register_function("sum_values", "Sum eight values", &["sum"], SUM_SRC)
+            .expect("register sum (pool bench)");
+        let host = std::sync::Arc::new(h);
+        let frame: Vec<f64> = (1..=8).map(|i| i as f64).collect();
+        // Warmup: every pool instance serves at least one execute.
+        for _ in 0..pool * 2 {
+            assert_eq!(host.execute(fn_id, &frame).unwrap().result, 36.0);
+        }
+        let start = Instant::now();
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let host = std::sync::Arc::clone(&host);
+            let frame = frame.clone();
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    let out = host.execute(fn_id, &frame).expect("pool bench execute");
+                    assert_eq!(out.result, 36.0);
+                }
+            }));
+        }
+        for w in workers {
+            w.join().expect("pool bench worker");
+        }
+        let wall = start.elapsed();
+        let total = 8000f64;
+        println!(
+            "| {} | {:.2} s | {:.0} | {:.1} µs |",
+            pool,
+            wall.as_secs_f64(),
+            total / wall.as_secs_f64(),
+            wall.as_secs_f64() * 1e6 / total
+        );
+    }
 }

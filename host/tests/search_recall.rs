@@ -87,7 +87,7 @@ fn labelled_queries() -> Vec<LabelledQuery> {
 
 #[test]
 fn search_recall_at_1_and_5_match_baseline() {
-    let mut host = Host::load_guest_file(&guest_wasm_path()).expect("load guest");
+    let host = Host::load_guest_file(&guest_wasm_path()).expect("load guest");
     for g in 0..GROUPS {
         for (m, action) in ACTIONS.iter().enumerate() {
             let i = g * ACTIONS.len() + m;

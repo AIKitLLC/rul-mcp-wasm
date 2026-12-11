@@ -48,7 +48,7 @@ fn live_host() -> Host {
 /// Samples + a second 2-arena program (`arena_diff_sum`, fn_id 3)
 /// sharing weighted_sum's exact arena layout, for column tests.
 fn live_host_with_diff() -> Host {
-    let mut host = live_host();
+    let host = live_host();
     host.register_function(
         "arena_diff_sum",
         "Sum of the elementwise difference of two columns, eight rows each",

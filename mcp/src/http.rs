@@ -45,9 +45,10 @@
 //!
 //! # Concurrency / Big O
 //!
-//! Connections are served sequentially, one request per connection
-//! (`Connection: close`): concurrent EXECUTE is issue #16's pool,
-//! not this transport's scope. Per request the transport work is
+//! Connections are served one thread per connection, one request
+//! per connection (`Connection: close`), over the shared pooled
+//! host (issue #16): EXECUTEs from concurrent connections run on
+//! different guest instances. Per request the transport work is
 //! O(body bytes) to read + O(header count) fixed lookups; the body
 //! cap is the JSON lane's `MAX_REQUEST_LINE_BYTES`, enforced before
 //! buffering (an announced-larger body is 413 and the connection
@@ -428,22 +429,31 @@ pub fn handle_http_auth(
 }
 
 /// Serve the HTTP transport on `listener` until the listener fails:
-/// accept connections one at a time, one request per connection.
-/// Per-connection failures end only that connection.
+/// one thread per connection (issue #16), one request per
+/// connection. Per-connection failures end only that connection.
 pub fn serve(mut server: Server, listener: TcpListener) -> std::io::Result<()> {
     serve_with_auth(&mut server, listener, None)
 }
 
 /// Serve with the issue-#11 auth gate when `auth` is `Some`.
+/// Each connection is served on its own thread by a FRESH
+/// per-connection `Server` over the shared pooled host (issue #16):
+/// the transport is stateless, so no protocol state crosses
+/// connections, while EXECUTEs run concurrently on the guest pool.
 pub fn serve_with_auth(
     server: &mut Server,
     listener: TcpListener,
     auth: Option<AuthConfig>,
 ) -> std::io::Result<()> {
+    let auth = auth.map(std::sync::Arc::new);
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let _ = serve_connection(server, stream, auth.as_ref());
+                let mut conn_server = server.fresh_connection();
+                let auth = auth.clone();
+                std::thread::spawn(move || {
+                    let _ = serve_connection(&mut conn_server, stream, auth.as_deref());
+                });
             }
             Err(_) => continue,
         }

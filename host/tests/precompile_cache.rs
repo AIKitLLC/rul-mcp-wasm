@@ -71,7 +71,7 @@ fn load_and_check_sum() -> f64 {
         "guest module missing at {} — run scripts/build-guest.sh first",
         path.display()
     );
-    let mut host = Host::load_guest_file(&path).expect("load guest");
+    let host = Host::load_guest_file(&path).expect("load guest");
     let fn_id = host
         .register_function("s", "d", &[], SUM_SRC)
         .expect("register sum");
