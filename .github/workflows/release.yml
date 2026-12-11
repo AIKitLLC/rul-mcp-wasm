@@ -1,0 +1,56 @@
+# Release workflow (issue #18). Tagging v* builds the release artifacts
+# with tools/package_release.sh (the same tool anyone can run locally),
+# verifies the SHA-256 checksums, and — on a tag push only — creates the
+# GitHub Release and uploads the artifacts. workflow_dispatch is a dry
+# run: artifacts are built and uploaded as workflow artifacts, but no
+# Release is created or modified.
+#
+# Creating the v0.1.0 tag itself is the owner's publish decision; this
+# workflow only reacts to it.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: package + release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: release check (manifest + changelog + version consistency)
+        run: python3 tools/release_check.py
+      - name: package artifacts
+        run: tools/package_release.sh
+      - name: verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: dogfood the packaged artifacts (product gates itself)
+        run: |
+          mkdir -p /tmp/pkg && tar -xzf dist/rul-mcp-wasm-v*.tar.gz -C /tmp/pkg
+          PKG_DIR="$(echo /tmp/pkg/rul-mcp-wasm-v*)"
+          python3 tools/dogfood.py --server "$PKG_DIR/rul-mcp-wasm" --guest "$PKG_DIR/rul_mcp_guest.wasm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rul-mcp-wasm-release
+          path: dist/
+          if-no-files-found: error
+      - name: create GitHub Release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/rul-mcp-wasm-v*.tar.gz dist/rul-mcp-wasm.mcpb dist/SHA256SUMS \
+            --title "rul-mcp-wasm $GITHUB_REF_NAME" \
+            --notes "See CHANGELOG.md. Verify downloads with SHA256SUMS (sha256sum -c)."

@@ -1,0 +1,81 @@
+# Changelog
+
+All notable changes to rul-mcp-wasm. Format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
+follow [SemVer](https://semver.org/). The version in this file must
+match `SERVER_VERSION` in `mcp/src/lib.rs` and `server.json` —
+`tools/release_check.py` is the gate that enforces it.
+
+## [0.1.0] — pending publication
+
+First public release. Publication (git tag `v0.1.0` + GitHub Release
+with prebuilt artifacts and SHA-256 checksums, built by
+`.github/workflows/release.yml` via `tools/package_release.sh`) is
+prepared in-repo and awaits the owner's GO to tag and publish.
+
+### Added
+
+- **Core server (Slices 1–3).** MCP server exposing rul through two
+  meta-tools — `functions.search` (SEARCH) and `functions.execute`
+  (EXECUTE) — where rul programs run inside a WebAssembly guest under
+  wasmtime, not natively. Vendored rul pinned at
+  `b5a7353cf93a54f58b8c9de93813b78d03fe97ce` (crate 1.2.0, fork branch
+  `ci/wasm-verify`; see `vendor/PROVENANCE.md`). Architecture:
+  ADR-001 (standalone repo), ADR-003 (wasmtime runtime swap).
+- **Dual-era protocol (Slice 2, ADR-002).** Modern stateless revision
+  2026-07-28 (`server/discover`, per-request `_meta`, `serverInfo` in
+  result `_meta`, `ttlMs`/`cacheScope` hints) and legacy revision
+  2025-06-18 (`initialize` flow), selected from the first request.
+- **CI (issue #1).** GitHub Actions: fmt, clippy `-D warnings`, tests,
+  and the wasm32 guest build.
+- **Adversarial robustness (issue #2).** Line cap, UTF-8 survival,
+  `-32600` on malformed requests, `fn_id` range checks, non-finite
+  result handling at the MCP layer.
+- **Fuel & memory limits (issue #3).** Runaway programs trap cleanly
+  on a named trap surface; the server survives and keeps serving.
+- **Sandbox invariant (issue #4).** Guest module imports stay empty;
+  CAP_NONE fuzz on the register path against a native oracle.
+- **Runtime registration (issue #5, ADR-004).** Opt-in
+  `functions.register` / `functions.unregister` (`--enable-register`),
+  monotonic never-reused `fn_id`s.
+- **Registry persistence (issue #6, ADR-005).** `--registry-file`
+  snapshot on every mutation (temp + fsync + rename, `kill -9` safe),
+  re-verified restore on startup.
+- **Precompile cache (issue #7, ADR-006).** wasmtime precompile cache
+  keyed by guest hash + runtime version + target; corrupt/stale
+  entries fall back to a full compile.
+- **Binary turbo lane (issue #8, ADR-007).** Length-prefixed frames
+  over TCP loopback for EXECUTE — no JSON in the hot path.
+- **Batch execute (issue #9).** `functions.execute_batch`: many calls,
+  one round-trip, per-item outcomes, snapshot `registry_version`,
+  capped at 64 calls.
+- **Streamable HTTP transport (issue #10, ADR-008).** POST-only
+  stateless `/mcp`, shared handler with the stdio lane.
+- **HTTP auth (issue #11, ADR-009).** OAuth 2.1 resource server:
+  HS256 JWT validation, RFC 9728 protected-resource metadata,
+  RFC 8707 audience, RFC 9207 issuer, scope-gated tools.
+- **Frame v2 (issue #12, ADR-010).** Multiple named arenas in, typed
+  scalar|column results out on the binary lane; SEARCH arena/result
+  schema.
+- **Head-to-head bench (issue #13).** Measured comparison against the
+  real TurboMCP-WASM (turbomcp 3.7.3) at 1k/100k arena sizes;
+  see `docs/BENCH.md`.
+- **SEARCH quality harness (issue #15).** 805 labelled queries over a
+  1,000-function registry; baseline recall@1/@5 = 1.0000, locked as a
+  gate test before any ranking change.
+- **Concurrent EXECUTE (issue #16, ADR-011).** Guest instance pool —
+  N guests, shared registry `RwLock`, replicated admission,
+  thread-safe Host API, threaded HTTP/binary transports.
+- **Gate-as-tooling.** `tools/verify.sh` (one-command gate),
+  `tools/dogfood.py` (the real server driven over stdio as an MCP
+  client, exact-equality vs native), `tools/bench_gate.py` (medians
+  vs `docs/bench-baseline.json`), `tools/release_check.py` and
+  `tools/package_release.sh` (issues #17/#18).
+
+### Known limitations
+
+- Execute re-verifies the program inside rul on every call; the
+  upstream verify-once API is tracked in issue #14 and lands when
+  upstream rul ships it.
+- Prebuilt artifacts are linux/x86_64 only (the CI matrix makes other
+  targets cheap to add later).

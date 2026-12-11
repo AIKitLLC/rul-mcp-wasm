@@ -61,6 +61,8 @@ jobs:
         with:
           name: rul-mcp-guest
           path: target/wasm32-unknown-unknown/release
+      - name: release check (issues #17/#18)
+        run: python3 tools/release_check.py
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy

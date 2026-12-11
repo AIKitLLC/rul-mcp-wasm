@@ -76,6 +76,7 @@ rm -f "$TEST_LOG"
 echo "test totals: $TEST_TOTALS"
 
 if command -v python3 >/dev/null 2>&1; then
+    step "release check (issues #17/#18)" python3 tools/release_check.py
     step "build server (release, for dogfood)" cargo build --release -p rul-mcp-wasm
     step "dogfood (real server over stdio)" python3 tools/dogfood.py
 else
