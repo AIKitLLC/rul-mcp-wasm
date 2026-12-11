@@ -141,7 +141,7 @@ fn execute(client: &mut StdioClient, id: u64, fn_id: u64, inputs: Value) -> Valu
 fn register_search_execute_unregister_gate_flow() {
     let mut client = spawn(&["--enable-register"]);
 
-    // tools/list grows to exactly the five meta-tools when enabled.
+    // tools/list grows to exactly the six meta-tools when enabled.
     let resp = client.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let names: Vec<&str> = resp["result"]["tools"]
         .as_array()
@@ -155,6 +155,7 @@ fn register_search_execute_unregister_gate_flow() {
             "functions.search",
             "functions.execute",
             "functions.execute_batch",
+            "functions.stats",
             "functions.register",
             "functions.unregister"
         ]
@@ -234,7 +235,7 @@ fn register_search_execute_unregister_gate_flow() {
 fn registration_is_disabled_by_default() {
     let mut client = spawn(&[]);
 
-    // The default surface: exactly the three always-on meta-tools.
+    // The default surface: exactly the four always-on meta-tools.
     let resp = client.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let names: Vec<&str> = resp["result"]["tools"]
         .as_array()
@@ -247,7 +248,8 @@ fn registration_is_disabled_by_default() {
         [
             "functions.search",
             "functions.execute",
-            "functions.execute_batch"
+            "functions.execute_batch",
+            "functions.stats"
         ]
     );
 

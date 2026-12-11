@@ -175,7 +175,7 @@ def main():
         names = [t["name"] for t in resp["result"]["tools"]]
         check(
             "tools/list is only the meta-tools",
-            names == ["functions.search", "functions.execute", "functions.execute_batch"],
+            names == ["functions.search", "functions.execute", "functions.execute_batch", "functions.stats"],
             f"got {names}",
         )
         fn_id = search_fn(client, "mean average window", "mean_values")

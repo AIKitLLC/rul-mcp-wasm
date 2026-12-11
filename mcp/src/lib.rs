@@ -15,6 +15,13 @@
 //!   `{fn_id, error}`: one bad item never fails the whole batch.
 //!   Only a malformed batch itself (missing/non-array `calls`, or
 //!   more than `MAX_BATCH_CALLS` items) is a whole-request -32602.
+//! - `functions.stats` (issue #20) — `{}` -> per-(tool, era)
+//!   `{count, error_count, trap_count, latency_buckets}` counters
+//!   kept by the host side since process start. Always-on, like
+//!   search/execute — NOT gated by `--enable-register`. The snapshot
+//!   a stats call returns never includes that call itself (it is
+//!   taken before the call is recorded). Full contract:
+//!   docs/PROTOCOL.md.
 //! - `functions.register` / `functions.unregister` (issue #5,
 //!   ADR-004) — runtime registration, **only when the operator
 //!   enables it** (`--enable-register` on the binary). Registration
@@ -92,9 +99,11 @@ pub mod auth;
 pub mod binary;
 pub mod http;
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use rul_mcp_host::Host;
+use rul_mcp_host::{Host, HostError};
 use serde_json::{json, Value};
 
 pub const TOOL_SEARCH: &str = "functions.search";
@@ -102,6 +111,85 @@ pub const TOOL_EXECUTE: &str = "functions.execute";
 pub const TOOL_EXECUTE_BATCH: &str = "functions.execute_batch";
 pub const TOOL_REGISTER: &str = "functions.register";
 pub const TOOL_UNREGISTER: &str = "functions.unregister";
+pub const TOOL_STATS: &str = "functions.stats";
+
+/// Upper bounds (microseconds) of the first four latency histogram
+/// buckets kept per (tool, era) by `functions.stats` (issue #20);
+/// the fifth bucket counts everything slower. Buckets are wide and
+/// log-spaced on purpose: they exist to spot orders-of-magnitude
+/// regressions (a trap burning the whole fuel budget lands in the
+/// last bucket), not to do performance accounting. Part of the
+/// wire contract — the stats payload repeats these bounds.
+pub const LATENCY_BUCKET_BOUNDS_US: [u64; 4] = [100, 1_000, 10_000, 100_000];
+
+/// Per-(tool, era) counters behind `functions.stats` (issue #20).
+/// Recording a call is O(1) in the hot path: one mutex lock, one
+/// map lookup over at most 6 tools x 2 eras = 12 entries, a few
+/// integer increments and one histogram increment. The latency is
+/// measured with one `Instant` read pair around the dispatch.
+#[derive(Default)]
+struct ToolCounters {
+    count: u64,
+    error_count: u64,
+    trap_count: u64,
+    /// Five buckets split by [`LATENCY_BUCKET_BOUNDS_US`]; always
+    /// sums to `count`.
+    latency_buckets: [u64; 5],
+}
+
+/// All stats state of one server process, shared by every
+/// connection (`Server::fresh_connection` clones the `Arc`, exactly
+/// like the shared host of issue #16).
+#[derive(Default)]
+struct StatsState {
+    entries: BTreeMap<(String, &'static str), ToolCounters>,
+}
+
+fn latency_bucket(elapsed: Duration) -> usize {
+    let us = elapsed.as_micros() as u64;
+    LATENCY_BUCKET_BOUNDS_US
+        .iter()
+        .position(|&bound| us <= bound)
+        .unwrap_or(LATENCY_BUCKET_BOUNDS_US.len())
+}
+
+/// Did this host error come from a real guest trap? The host maps a
+/// wasmtime trap to `HostError::Runtime` with a message starting
+/// `wasm trap:` (see `runtime_error` in the host crate); other
+/// runtime errors (fuel bookkeeping, memory refusal at the host
+/// layer) are errors but not traps.
+fn is_trap(e: &HostError) -> bool {
+    matches!(e, HostError::Runtime(m) if m.starts_with("wasm trap:"))
+}
+
+/// MCP logging severity rank (2026-07-28 `logLevel`): the eight
+/// syslog-style levels, ascending. `None` for anything else.
+fn log_level_rank(level: &str) -> Option<u8> {
+    match level {
+        "debug" => Some(0),
+        "info" => Some(1),
+        "notice" => Some(2),
+        "warning" => Some(3),
+        "error" => Some(4),
+        "critical" => Some(5),
+        "alert" => Some(6),
+        "emergency" => Some(7),
+        _ => None,
+    }
+}
+
+/// Should an event of severity `event_level` be emitted for a
+/// request that asked for `_meta.logLevel = requested`? The server
+/// keeps NO log-level state (2026-07-28 removed it): the level is
+/// per-request. Absent or invalid `logLevel` falls back to the
+/// `error` threshold, so errors and traps still surface while
+/// anything chattier stays silent.
+fn should_log(event_level: &str, requested: Option<&str>) -> bool {
+    let threshold = requested
+        .and_then(log_level_rank)
+        .unwrap_or_else(|| log_level_rank("error").expect("error is a level"));
+    log_level_rank(event_level).is_some_and(|rank| rank >= threshold)
+}
 
 /// Current protocol version (stateless core).
 pub const PROTOCOL_VERSION_MODERN: &str = "2026-07-28";
@@ -200,6 +288,10 @@ pub struct Server {
     /// (ADR-004): a publicly reachable deployment must not let any
     /// client mutate the registry unless its operator opted in.
     registration_enabled: bool,
+    /// `functions.stats` counters (issue #20), shared across
+    /// connections exactly like the host: behind an `Arc` cloned by
+    /// `fresh_connection`, so one process has one set of counters.
+    stats: Arc<Mutex<StatsState>>,
 }
 
 impl Server {
@@ -208,6 +300,7 @@ impl Server {
             host: Arc::new(host),
             legacy_initialized: false,
             registration_enabled: false,
+            stats: Arc::new(Mutex::new(StatsState::default())),
         }
     }
 
@@ -221,6 +314,7 @@ impl Server {
             host: Arc::clone(&self.host),
             legacy_initialized: false,
             registration_enabled: self.registration_enabled,
+            stats: Arc::clone(&self.stats),
         }
     }
 
@@ -241,6 +335,48 @@ impl Server {
 
     pub fn host(&self) -> &Host {
         &self.host
+    }
+
+    /// Record one dispatched tool call in the stats state
+    /// (issue #20). O(1) per request: one mutex lock, one lookup in
+    /// a map bounded by 6 tools x 2 eras, counter + histogram
+    /// increments. `errors`/`traps` are outcome counts: 0/1 for a
+    /// single call, per-item sums for `functions.execute_batch`.
+    fn record_stats(&self, tool: &str, era: Era, elapsed: Duration, errors: u64, traps: u64) {
+        let mut state = self.stats.lock().expect("stats lock poisoned");
+        let entry = state
+            .entries
+            .entry((tool.to_string(), era.as_str()))
+            .or_default();
+        entry.count += 1;
+        entry.error_count += errors;
+        entry.trap_count += traps;
+        entry.latency_buckets[latency_bucket(elapsed)] += 1;
+    }
+
+    /// The `functions.stats` payload: every (tool, era) that has
+    /// seen at least one call since process start, in sorted order.
+    /// O(entries) with entries <= 12.
+    fn stats_snapshot(&self) -> Value {
+        let state = self.stats.lock().expect("stats lock poisoned");
+        let tools: Vec<Value> = state
+            .entries
+            .iter()
+            .map(|((name, era), c)| {
+                json!({
+                    "name": name,
+                    "era": era,
+                    "count": c.count,
+                    "error_count": c.error_count,
+                    "trap_count": c.trap_count,
+                    "latency_buckets": c.latency_buckets,
+                })
+            })
+            .collect();
+        json!({
+            "latency_bucket_bounds_us": LATENCY_BUCKET_BOUNDS_US,
+            "tools": tools,
+        })
     }
 
     /// Handle one JSON-RPC line. Returns the response line, or None for
@@ -298,6 +434,14 @@ impl Server {
         } else {
             Era::Legacy
         };
+        // Per-request log level (issue #20): `_meta.logLevel` of THIS
+        // request only — 2026-07-28 removed server-side log-level
+        // state, so nothing is remembered between requests.
+        let log_level = req
+            .get("params")
+            .and_then(|p| p.get("_meta"))
+            .and_then(|m| m.get("logLevel"))
+            .and_then(Value::as_str);
 
         let response = match method {
             "initialize" => self.handle_initialize(&id, req.get("params")),
@@ -344,7 +488,7 @@ impl Server {
                     era,
                 ),
             ),
-            "tools/call" => self.handle_tools_call(&id, req.get("params"), era),
+            "tools/call" => self.handle_tools_call(&id, req.get("params"), era, log_level),
             _ => error_line(&id, -32601, &format!("method not found: {method}")),
         };
         Some(response)
@@ -379,9 +523,50 @@ impl Server {
         )
     }
 
-    fn handle_tools_call(&mut self, id: &Value, params: Option<&Value>, era: Era) -> String {
+    /// `tools/call` entry point: dispatch, then record the call in
+    /// the stats state and emit the failure log event (issue #20).
+    /// Recording happens AFTER dispatch, which is exactly what makes
+    /// a `functions.stats` snapshot exclude the stats call that
+    /// produced it. Calls that never reach a known tool (missing
+    /// params, unknown tool name) are not recorded — they have no
+    /// (tool, era) entry to land in.
+    fn handle_tools_call(
+        &mut self,
+        id: &Value,
+        params: Option<&Value>,
+        era: Era,
+        log_level: Option<&str>,
+    ) -> String {
+        let started = Instant::now();
+        let (response, tool, errors, traps) = self.dispatch_tools_call(id, params, era);
+        if let Some(tool) = tool {
+            self.record_stats(tool, era, started.elapsed(), errors, traps);
+            // The server's only log output: tool-call failure events
+            // on stderr, severity `error`, gated by THIS request's
+            // `_meta.logLevel` (default threshold `error`).
+            if errors > 0 && should_log("error", log_level) {
+                eprintln!(
+                    "rul-mcp-wasm: tool call failed: tool={tool} era={} errors={errors} traps={traps}",
+                    era.as_str()
+                );
+            }
+        }
+        response
+    }
+
+    /// Dispatch one `tools/call` to its tool. Returns the response
+    /// line plus the stats outcome (issue #20): the tool's constant
+    /// name (`None` when no known tool was reached) and the
+    /// error/trap counts to record — 0/1 for a single call, per-item
+    /// sums for `functions.execute_batch`.
+    fn dispatch_tools_call(
+        &mut self,
+        id: &Value,
+        params: Option<&Value>,
+        era: Era,
+    ) -> (String, Option<&'static str>, u64, u64) {
         let Some(params) = params else {
-            return error_line(id, -32602, "missing params");
+            return (error_line(id, -32602, "missing params"), None, 0, 0);
         };
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params
@@ -391,10 +576,15 @@ impl Server {
         match name {
             TOOL_SEARCH => {
                 let Some(query) = args.get("query").and_then(Value::as_str) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.search requires string argument `query`",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.search requires string argument `query`",
+                        ),
+                        Some(TOOL_SEARCH),
+                        1,
+                        0,
                     );
                 };
                 let k = args.get("k").and_then(Value::as_u64).unwrap_or(5) as usize;
@@ -419,14 +609,24 @@ impl Server {
                         })
                     })
                     .collect();
-                tool_result(id, &json!({"results": results}).to_string(), false, era)
+                (
+                    tool_result(id, &json!({"results": results}).to_string(), false, era),
+                    Some(TOOL_SEARCH),
+                    0,
+                    0,
+                )
             }
             TOOL_EXECUTE => {
                 let Some(fn_id_raw) = args.get("fn_id").and_then(Value::as_u64) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.execute requires integer argument `fn_id`",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.execute requires integer argument `fn_id`",
+                        ),
+                        Some(TOOL_EXECUTE),
+                        1,
+                        0,
                     );
                 };
                 // FIX(#2): fn_id is a u32 handle. A plain `as u32`
@@ -434,22 +634,37 @@ impl Server {
                 // 4294967296 (2^32) executed function 0 and returned
                 // its result as if nothing was wrong. Reject instead.
                 let Ok(fn_id) = u32::try_from(fn_id_raw) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.execute argument `fn_id` is out of range",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.execute argument `fn_id` is out of range",
+                        ),
+                        Some(TOOL_EXECUTE),
+                        1,
+                        0,
                     );
                 };
                 let Some(inputs) = args.get("inputs").and_then(Value::as_array) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.execute requires array argument `inputs`",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.execute requires array argument `inputs`",
+                        ),
+                        Some(TOOL_EXECUTE),
+                        1,
+                        0,
                     );
                 };
                 let frame: Vec<f64> = inputs.iter().filter_map(Value::as_f64).collect();
                 if frame.len() != inputs.len() {
-                    return error_line(id, -32602, "`inputs` must contain only numbers");
+                    return (
+                        error_line(id, -32602, "`inputs` must contain only numbers"),
+                        Some(TOOL_EXECUTE),
+                        1,
+                        0,
+                    );
                 }
                 match self.host.execute(fn_id, &frame) {
                     // FIX(#2): a non-finite result (inf from overflow,
@@ -459,42 +674,74 @@ impl Server {
                     // but silently wrong data. Report it as a tool
                     // error instead; the wire format stays valid and
                     // the failure is visible to the caller.
-                    Ok(outcome) if !outcome.result.is_finite() => tool_result(
-                        id,
-                        "execute failed: program produced a non-finite result (inf or NaN)",
-                        true,
-                        era,
+                    Ok(outcome) if !outcome.result.is_finite() => (
+                        tool_result(
+                            id,
+                            "execute failed: program produced a non-finite result (inf or NaN)",
+                            true,
+                            era,
+                        ),
+                        Some(TOOL_EXECUTE),
+                        1,
+                        0,
                     ),
-                    Ok(outcome) => tool_result(
-                        id,
-                        &json!({
-                            "fn_id": outcome.fn_id,
-                            "result": outcome.result,
-                            "registry_version": outcome.registry_version,
-                        })
-                        .to_string(),
-                        false,
-                        era,
+                    Ok(outcome) => (
+                        tool_result(
+                            id,
+                            &json!({
+                                "fn_id": outcome.fn_id,
+                                "result": outcome.result,
+                                "registry_version": outcome.registry_version,
+                            })
+                            .to_string(),
+                            false,
+                            era,
+                        ),
+                        Some(TOOL_EXECUTE),
+                        0,
+                        0,
                     ),
-                    Err(e) => tool_result(id, &format!("execute failed: {e}"), true, era),
+                    Err(e) => {
+                        // Stats (issue #20): a trap is the subset of
+                        // execute errors where the guest itself
+                        // trapped (fuel, unreachable, ...) — not
+                        // host-side rejections like unknown fn_id.
+                        let traps = u64::from(is_trap(&e));
+                        (
+                            tool_result(id, &format!("execute failed: {e}"), true, era),
+                            Some(TOOL_EXECUTE),
+                            1,
+                            traps,
+                        )
+                    }
                 }
             }
             TOOL_EXECUTE_BATCH => {
                 let Some(calls) = args.get("calls").and_then(Value::as_array) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.execute_batch requires array argument `calls`",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.execute_batch requires array argument `calls`",
+                        ),
+                        Some(TOOL_EXECUTE_BATCH),
+                        1,
+                        0,
                     );
                 };
                 if calls.len() > MAX_BATCH_CALLS {
-                    return error_line(
-                        id,
-                        -32602,
-                        &format!(
-                            "functions.execute_batch accepts at most {MAX_BATCH_CALLS} calls per batch, got {}",
-                            calls.len()
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            &format!(
+                                "functions.execute_batch accepts at most {MAX_BATCH_CALLS} calls per batch, got {}",
+                                calls.len()
+                            ),
                         ),
+                        Some(TOOL_EXECUTE_BATCH),
+                        1,
+                        0,
                     );
                 }
                 // Snapshot semantics (issue #9): capture the registry
@@ -502,34 +749,60 @@ impl Server {
                 // never mutates the registry, so every item in this
                 // batch runs against this exact snapshot.
                 let registry_version = self.host.registry_version();
+                // Stats semantics (issue #20): the batch is ONE
+                // request (count += 1 in the wrapper), but its
+                // error/trap counts are PER-ITEM sums — per-item
+                // outcomes are the batch's real error surface.
+                let mut error_count = 0u64;
+                let mut trap_count = 0u64;
                 let results: Vec<Value> = calls
                     .iter()
-                    .map(|item| self.execute_batch_item(item))
-                    .collect();
-                tool_result(
-                    id,
-                    &json!({
-                        "results": results,
-                        "registry_version": registry_version,
+                    .map(|item| {
+                        let (item_result, e, t) = self.execute_batch_item(item);
+                        error_count += e;
+                        trap_count += t;
+                        item_result
                     })
-                    .to_string(),
-                    false,
-                    era,
+                    .collect();
+                (
+                    tool_result(
+                        id,
+                        &json!({
+                            "results": results,
+                            "registry_version": registry_version,
+                        })
+                        .to_string(),
+                        false,
+                        era,
+                    ),
+                    Some(TOOL_EXECUTE_BATCH),
+                    error_count,
+                    trap_count,
                 )
             }
             TOOL_REGISTER if self.registration_enabled => {
                 let Some(name) = args.get("name").and_then(Value::as_str) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.register requires string argument `name`",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.register requires string argument `name`",
+                        ),
+                        Some(TOOL_REGISTER),
+                        1,
+                        0,
                     );
                 };
                 if name.is_empty() {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.register argument `name` must not be empty",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.register argument `name` must not be empty",
+                        ),
+                        Some(TOOL_REGISTER),
+                        1,
+                        0,
                     );
                 }
                 let description = args
@@ -542,10 +815,15 @@ impl Server {
                         let mut tags = Vec::with_capacity(items.len());
                         for item in items {
                             let Some(tag) = item.as_str() else {
-                                return error_line(
-                                    id,
-                                    -32602,
-                                    "functions.register argument `tags` must contain only strings",
+                                return (
+                                    error_line(
+                                        id,
+                                        -32602,
+                                        "functions.register argument `tags` must contain only strings",
+                                    ),
+                                    Some(TOOL_REGISTER),
+                                    1,
+                                    0,
                                 );
                             };
                             tags.push(tag.to_string());
@@ -553,18 +831,28 @@ impl Server {
                         tags
                     }
                     Some(_) => {
-                        return error_line(
-                            id,
-                            -32602,
-                            "functions.register requires array-of-strings argument `tags`",
+                        return (
+                            error_line(
+                                id,
+                                -32602,
+                                "functions.register requires array-of-strings argument `tags`",
+                            ),
+                            Some(TOOL_REGISTER),
+                            1,
+                            0,
                         );
                     }
                 };
                 let Some(source) = args.get("source").and_then(Value::as_str) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.register requires string argument `source`",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.register requires string argument `source`",
+                        ),
+                        Some(TOOL_REGISTER),
+                        1,
+                        0,
                     );
                 };
                 let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
@@ -572,51 +860,100 @@ impl Server {
                     .host
                     .register_function(name, description, &tag_refs, source)
                 {
-                    Ok(fn_id) => tool_result(
-                        id,
-                        &json!({
-                            "fn_id": fn_id,
-                            "registry_version": self.host.registry_version(),
-                        })
-                        .to_string(),
-                        false,
-                        era,
+                    Ok(fn_id) => (
+                        tool_result(
+                            id,
+                            &json!({
+                                "fn_id": fn_id,
+                                "registry_version": self.host.registry_version(),
+                            })
+                            .to_string(),
+                            false,
+                            era,
+                        ),
+                        Some(TOOL_REGISTER),
+                        0,
+                        0,
                     ),
-                    Err(e) => tool_result(id, &format!("register failed: {e}"), true, era),
+                    Err(e) => (
+                        tool_result(id, &format!("register failed: {e}"), true, era),
+                        Some(TOOL_REGISTER),
+                        1,
+                        0,
+                    ),
                 }
             }
             TOOL_UNREGISTER if self.registration_enabled => {
                 let Some(fn_id_raw) = args.get("fn_id").and_then(Value::as_u64) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.unregister requires integer argument `fn_id`",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.unregister requires integer argument `fn_id`",
+                        ),
+                        Some(TOOL_UNREGISTER),
+                        1,
+                        0,
                     );
                 };
                 // Same range check as EXECUTE (#2): never wrap a
                 // wider integer into a live u32 handle.
                 let Ok(fn_id) = u32::try_from(fn_id_raw) else {
-                    return error_line(
-                        id,
-                        -32602,
-                        "functions.unregister argument `fn_id` is out of range",
+                    return (
+                        error_line(
+                            id,
+                            -32602,
+                            "functions.unregister argument `fn_id` is out of range",
+                        ),
+                        Some(TOOL_UNREGISTER),
+                        1,
+                        0,
                     );
                 };
                 match self.host.unregister_function(fn_id) {
-                    Ok(()) => tool_result(
-                        id,
-                        &json!({
-                            "fn_id": fn_id,
-                            "registry_version": self.host.registry_version(),
-                        })
-                        .to_string(),
-                        false,
-                        era,
+                    Ok(()) => (
+                        tool_result(
+                            id,
+                            &json!({
+                                "fn_id": fn_id,
+                                "registry_version": self.host.registry_version(),
+                            })
+                            .to_string(),
+                            false,
+                            era,
+                        ),
+                        Some(TOOL_UNREGISTER),
+                        0,
+                        0,
                     ),
-                    Err(e) => tool_result(id, &format!("unregister failed: {e}"), true, era),
+                    Err(e) => (
+                        tool_result(id, &format!("unregister failed: {e}"), true, era),
+                        Some(TOOL_UNREGISTER),
+                        1,
+                        0,
+                    ),
                 }
             }
-            other => error_line(id, -32602, &format!("unknown tool: {other}")),
+            TOOL_STATS => {
+                // The snapshot is taken here, during dispatch —
+                // BEFORE `handle_tools_call` records this call — so
+                // a stats response never counts the call that
+                // produced it. Arguments are ignored: the snapshot
+                // is the whole state, there is nothing to filter by.
+                let snapshot = self.stats_snapshot();
+                (
+                    tool_result(id, &snapshot.to_string(), false, era),
+                    Some(TOOL_STATS),
+                    0,
+                    0,
+                )
+            }
+            other => (
+                error_line(id, -32602, &format!("unknown tool: {other}")),
+                None,
+                0,
+                0,
+            ),
         }
     }
 
@@ -628,9 +965,13 @@ impl Server {
     /// `fn_id` is echoed when the item carried one (even an invalid
     /// one, so the caller can correlate); it is `null` when the item
     /// had no usable `fn_id` field at all.
-    fn execute_batch_item(&mut self, item: &Value) -> Value {
-        let fail =
-            |fn_id: Value, message: String| -> Value { json!({"fn_id": fn_id, "error": message}) };
+    /// Returns the per-item result value plus its stats outcome
+    /// (issue #20): `(value, errors, traps)` with errors/traps 0/1 —
+    /// the batch arm sums them into the batch's per-item counts.
+    fn execute_batch_item(&mut self, item: &Value) -> (Value, u64, u64) {
+        let fail = |fn_id: Value, message: String| -> (Value, u64, u64) {
+            (json!({"fn_id": fn_id, "error": message}), 1, 0)
+        };
         let Some(obj) = item.as_object() else {
             return fail(
                 Value::Null,
@@ -669,8 +1010,19 @@ impl Server {
                 json!(fn_id),
                 "execute failed: program produced a non-finite result (inf or NaN)".to_string(),
             ),
-            Ok(outcome) => json!({"fn_id": outcome.fn_id, "result": outcome.result}),
-            Err(e) => fail(json!(fn_id), format!("execute failed: {e}")),
+            Ok(outcome) => (
+                json!({"fn_id": outcome.fn_id, "result": outcome.result}),
+                0,
+                0,
+            ),
+            Err(e) => {
+                let traps = u64::from(is_trap(&e));
+                (
+                    json!({"fn_id": fn_id, "error": format!("execute failed: {e}")}),
+                    1,
+                    traps,
+                )
+            }
         }
     }
 }
@@ -756,6 +1108,16 @@ enum Era {
     Legacy,
 }
 
+impl Era {
+    /// The era label used as the stats key and in log lines.
+    fn as_str(self) -> &'static str {
+        match self {
+            Era::Modern => "modern",
+            Era::Legacy => "legacy",
+        }
+    }
+}
+
 /// Shape a result for its era. Results are built in the modern shape
 /// (server identity in `_meta`, `resultType: "complete"`); legacy
 /// results strip both, keeping the exact Slice-1 shape so old clients
@@ -826,6 +1188,14 @@ fn tools_list(registration_enabled: bool) -> Value {
                     }
                 },
                 "required": ["calls"]
+            }
+        }),
+        json!({
+            "name": TOOL_STATS,
+            "description": "Host-side observability for this server process (always on, not gated by --enable-register): per-tool, per-era call counts, error counts, guest-trap counts and latency histogram buckets since process start. The snapshot never includes this stats call itself. Takes no arguments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         }),
     ];
@@ -1139,6 +1509,24 @@ mod tests {
     }
 
     #[test]
+    fn log_level_threshold_defaults_to_error_and_honours_the_request() {
+        // Absent or invalid _meta.logLevel: the threshold is `error`
+        // — failure events surface, anything chattier stays silent.
+        assert!(should_log("error", None));
+        assert!(should_log("error", Some("bogus")));
+        assert!(!should_log("info", None));
+        assert!(!should_log("debug", Some("bogus")));
+        // An explicit level admits events at or above it only.
+        assert!(should_log("error", Some("debug")));
+        assert!(should_log("error", Some("error")));
+        assert!(!should_log("error", Some("emergency")));
+        assert!(should_log("emergency", Some("emergency")));
+        assert!(!should_log("warning", Some("error")));
+        // Unknown event levels never log.
+        assert!(!should_log("bogus", Some("debug")));
+    }
+
+    #[test]
     fn discover_returns_both_versions_capabilities_and_identity() {
         let mut server = live_server();
         // Bare discover (no _meta): a client probing for modern support.
@@ -1209,7 +1597,7 @@ mod tests {
                    "params": {"_meta": modern_meta("2025-06-18")}}),
         );
         assert_eq!(resp["error"], Value::Null);
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 4);
     }
 
     #[test]
@@ -1301,7 +1689,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
         );
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
         assert_eq!(resp["result"]["ttlMs"], 3_600_000);
         assert_eq!(resp["result"]["cacheScope"], "public");
 
@@ -1421,7 +1809,8 @@ mod tests {
             [
                 "functions.search",
                 "functions.execute",
-                "functions.execute_batch"
+                "functions.execute_batch",
+                "functions.stats"
             ]
         );
     }

@@ -9,7 +9,7 @@ JSON-RPC on its stdin/stdout, and checks:
 
   1. `server/discover` (modern era, per-request `_meta`, no handshake)
      advertises both protocol versions and this server's identity.
-  2. `tools/list` is exactly the three meta-tools — never one tool per
+  2. `tools/list` is exactly the four meta-tools — never one tool per
      registered function.
   3. `functions.search` finds each built-in sample by a natural query
      with the right function at top-1.
@@ -18,7 +18,7 @@ JSON-RPC on its stdin/stdout, and checks:
      the same computations performed natively here in the client
      (Python floats are IEEE-754 doubles, same arithmetic).
   5. Runtime registration (issue #5 / ADR-004): a second server
-     instance started with `--enable-register` lists five meta-tools
+     instance started with `--enable-register` lists six meta-tools
      and completes register -> search -> execute (exact) ->
      unregister -> execute-fails with `unknown fn_id`. The default
      instance above proves registration stays OFF unless opted in.
@@ -148,12 +148,18 @@ def main():
             f"got {result.get('serverInfo')}",
         )
 
-        # --- 2. tools/list: exactly the three meta-tools.
+        # --- 2. tools/list: exactly the four meta-tools.
         resp = client.send("tools/list", {"_meta": MODERN_META})
         names = [t["name"] for t in resp["result"]["tools"]]
         check(
-            "tools/list is exactly the three meta-tools",
-            names == ["functions.search", "functions.execute", "functions.execute_batch"],
+            "tools/list is exactly the four meta-tools",
+            names
+            == [
+                "functions.search",
+                "functions.execute",
+                "functions.execute_batch",
+                "functions.stats",
+            ],
             f"got {names}",
         )
 
@@ -274,12 +280,13 @@ def main():
         resp = reg.send("tools/list", {"_meta": MODERN_META})
         names = [t["name"] for t in resp["result"]["tools"]]
         check(
-            "enabled tools/list is the five meta-tools",
+            "enabled tools/list is the six meta-tools",
             names
             == [
                 "functions.search",
                 "functions.execute",
                 "functions.execute_batch",
+                "functions.stats",
                 "functions.register",
                 "functions.unregister",
             ],
