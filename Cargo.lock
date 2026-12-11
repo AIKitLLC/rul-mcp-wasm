@@ -639,6 +639,7 @@ dependencies = [
 name = "rul-mcp-wasm"
 version = "0.1.0"
 dependencies = [
+ "rul",
  "rul-mcp-host",
  "serde_json",
  "sha2",

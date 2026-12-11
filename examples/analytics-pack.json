@@ -1,0 +1,108 @@
+{
+  "format": 1,
+  "name": "analytics-basics",
+  "description": "Example function pack: window analytics over one 8-wide f64 window (rolling-window statistics, extrema, threshold and token counters) as Rul programs. See examples/README.md for the pack format.",
+  "functions": [
+    {
+      "name": "mean_values",
+      "description": "Arithmetic mean of a window of eight values; rolling window average aggregate",
+      "tags": [
+        "mean",
+        "average",
+        "analytics",
+        "window"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$v\nnode $n = ConstF64 f64x1 const=8.0\nnode $m = Div f64x1 a=$s b=$n\noutput $m\n"
+    },
+    {
+      "name": "variance_values",
+      "description": "Population variance of a window of eight values around their mean",
+      "tags": [
+        "variance",
+        "spread",
+        "analytics",
+        "window"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$v\nnode $n = ConstF64 f64x1 const=8.0\nnode $m = Div f64x1 a=$s b=$n\nnode $d = Sub f64x8 a=$v b=$m\nnode $sq = Mul f64x8 a=$d b=$d\nnode $ss = ReduceSum f64x1 a=$sq\nnode $var = Div f64x1 a=$ss b=$n\noutput $var\n"
+    },
+    {
+      "name": "stddev_values",
+      "description": "Population standard deviation of a window of eight values",
+      "tags": [
+        "stddev",
+        "deviation",
+        "spread",
+        "analytics",
+        "window"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$v\nnode $n = ConstF64 f64x1 const=8.0\nnode $m = Div f64x1 a=$s b=$n\nnode $d = Sub f64x8 a=$v b=$m\nnode $sq = Mul f64x8 a=$d b=$d\nnode $ss = ReduceSum f64x1 a=$sq\nnode $var = Div f64x1 a=$ss b=$n\nnode $sd = Sqrt f64x1 a=$var\noutput $sd\n"
+    },
+    {
+      "name": "min_value",
+      "description": "Minimum value in a window of eight values",
+      "tags": [
+        "min",
+        "minimum",
+        "extrema",
+        "analytics"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $m = ReduceMin f64x1 a=$v\noutput $m\n"
+    },
+    {
+      "name": "max_value",
+      "description": "Maximum value in a window of eight values",
+      "tags": [
+        "max",
+        "maximum",
+        "extrema",
+        "analytics"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $m = ReduceMax f64x1 a=$v\noutput $m\n"
+    },
+    {
+      "name": "value_range",
+      "description": "Range of a window of eight values: maximum minus minimum",
+      "tags": [
+        "range",
+        "extrema",
+        "spread",
+        "analytics"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $hi = ReduceMax f64x1 a=$v\nnode $lo = ReduceMin f64x1 a=$v\nnode $r = Sub f64x1 a=$hi b=$lo\noutput $r\n"
+    },
+    {
+      "name": "sum_of_squares",
+      "description": "Sum of squares of a window of eight values; energy aggregate",
+      "tags": [
+        "squares",
+        "energy",
+        "sum",
+        "analytics"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $sq = Mul f64x8 a=$v b=$v\nnode $s = ReduceSum f64x1 a=$sq\noutput $s\n"
+    },
+    {
+      "name": "count_above_thresholds",
+      "description": "Count positions where values exceed per-position thresholds (two arenas of eight: values, thresholds); threshold counter",
+      "tags": [
+        "count",
+        "threshold",
+        "above",
+        "analytics"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $t = ArenaInput f64x8 a=1\nnode $m = CmpGt maskx8 a=$v b=$t\nnode $z = Sub f64x8 a=$v b=$v\nnode $one = ConstF64 f64x1 const=1.0\nnode $ones = Add f64x8 a=$z b=$one\nnode $sel = SelectZero f64x8 a=$m b=$ones\nnode $c = ReduceSum f64x1 a=$sel\noutput $c\n"
+    },
+    {
+      "name": "count_token_matches",
+      "description": "Count positions where token ids equal per-position target token ids (two arenas of eight: tokens, targets); text token occurrence counter",
+      "tags": [
+        "count",
+        "token",
+        "match",
+        "text",
+        "analytics"
+      ],
+      "source": "cap 0x0\narena 0 len=8 lane=f64x8\narena 1 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $t = ArenaInput f64x8 a=1\nnode $m = CmpEq maskx8 a=$v b=$t\nnode $z = Sub f64x8 a=$v b=$v\nnode $one = ConstF64 f64x1 const=1.0\nnode $ones = Add f64x8 a=$z b=$one\nnode $sel = SelectZero f64x8 a=$m b=$ones\nnode $c = ReduceSum f64x1 a=$sel\noutput $c\n"
+    }
+  ]
+}

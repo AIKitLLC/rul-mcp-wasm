@@ -1,6 +1,18 @@
 //! Stdio shell for the rul-mcp-wasm MCP server.
 //!
-//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>] [--binary-listen <addr>] [--http-listen <addr>] [--pool <n>]`
+//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>] [--pack <path>]... [--binary-listen <addr>] [--http-listen <addr>] [--pool <n>]`
+//!
+//! `--pack <path>` (issue #19, repeatable) loads a function pack —
+//! a JSON file of name/description/tags/source entries in the
+//! format documented in `examples/README.md` — and registers every
+//! function through the same guest admission path as the startup
+//! samples, after them (or after a restored snapshot's functions).
+//! A pack that cannot be read, parsed or admitted aborts startup:
+//! the server never silently serves half a pack. `--pack` cannot
+//! be combined with `--registry-file`: pack registrations would
+//! be written into the snapshot and then registered AGAIN from the
+//! pack on the next start, duplicating every function under new
+//! fn_ids — so the combination is refused at startup instead.
 //!
 //! `--pool <n>` sets the guest instance pool size (issue #16,
 //! ADR-011): n guests instantiated from the one compiled module,
@@ -67,8 +79,8 @@ use std::process::ExitCode;
 use rul_mcp_host::Host;
 use rul_mcp_wasm::{binary, http};
 use rul_mcp_wasm::{
-    invalid_utf8_response, oversized_line_response, register_samples, Server,
-    MAX_REQUEST_LINE_BYTES,
+    invalid_utf8_response, load_pack_file, oversized_line_response, register_pack,
+    register_samples, Server, MAX_REQUEST_LINE_BYTES,
 };
 
 fn guest_path() -> PathBuf {
@@ -250,8 +262,33 @@ fn pool_size() -> usize {
         .unwrap_or(4)
 }
 
+/// Every `--pack <path>` argument, in command-line order (issue #19).
+fn pack_files() -> Vec<PathBuf> {
+    let mut packs = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--pack" {
+            if let Some(p) = args.next() {
+                packs.push(PathBuf::from(p));
+            }
+        }
+    }
+    packs
+}
+
 fn build_host() -> Result<Host, String> {
     let path = guest_path();
+    let packs = pack_files();
+    if !packs.is_empty() && registry_file().is_some() {
+        // Refused, not silently resolved either way — see the
+        // module docs: pack + persistence duplicates on restart.
+        return Err(
+            "--pack cannot be combined with --registry-file: pack functions would \
+             persist into the snapshot and duplicate on the next start; run with \
+             one or the other"
+                .to_string(),
+        );
+    }
     let mut host =
         Host::load_guest_file_with_pool(&path, pool_size()).map_err(|e| e.to_string())?;
     match registry_file() {
@@ -271,6 +308,18 @@ fn build_host() -> Result<Host, String> {
         None => {
             register_samples(&mut host);
         }
+    }
+    // Function packs (issue #19): after the base registry exists,
+    // through the same admission path. Any failure aborts startup.
+    for pack_path in &packs {
+        let pack = load_pack_file(pack_path)?;
+        register_pack(&mut host, &pack)?;
+        eprintln!(
+            "rul-mcp-wasm: loaded pack `{}` ({} functions) from {}",
+            pack.name,
+            pack.functions.len(),
+            pack_path.display()
+        );
     }
     Ok(host)
 }

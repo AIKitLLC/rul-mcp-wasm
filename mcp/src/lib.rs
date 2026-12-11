@@ -951,6 +951,154 @@ node $s = ReduceSum f64x1 a=$c2
 output $s
 ";
 
+/// One function entry of a function pack (issue #19): exactly the
+/// fields runtime registration takes — name, description, tags and
+/// the `.rls` source — so a pack function goes through the guest's
+/// same verify-once + CAP_NONE admission path as every other
+/// registration. Nothing in a pack is trusted: admission is the gate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackFunction {
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub source: String,
+}
+
+/// A function pack (issue #19): a named JSON file of
+/// [`PackFunction`]s an operator loads at startup with `--pack
+/// <path>` (see `examples/README.md` for the format). Packs are the
+/// file-based sibling of runtime registration (issue #5) and of the
+/// registry snapshot (issue #6): same admission path, no new trust.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunctionPack {
+    pub name: String,
+    pub description: String,
+    pub functions: Vec<PackFunction>,
+}
+
+/// Pack file format version written by this repo's examples. A file
+/// carrying any other version is rejected at load.
+pub const PACK_FORMAT: u64 = 1;
+
+/// Parse + structurally validate pack text (the file form of a
+/// [`FunctionPack`]). Every check names what is wrong: a malformed
+/// pack is an operator-visible startup error, never a silently
+/// partial load. Checks: integer `format` == [`PACK_FORMAT`],
+/// non-empty `name`, a non-empty `functions` array whose entries
+/// each carry string `name` / `description` / `source` (optional
+/// string-array `tags`), and no duplicate function names inside
+/// one pack. Program validity is NOT checked here — the guest's
+/// admission path is the only program gate, same as snapshots.
+pub fn parse_pack(text: &str) -> Result<FunctionPack, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("pack is not valid JSON: {e}"))?;
+    let format = value
+        .get("format")
+        .and_then(Value::as_u64)
+        .ok_or("pack: missing or non-integer `format`")?;
+    if format != PACK_FORMAT {
+        return Err(format!(
+            "pack: unsupported format {format} (this build reads format {PACK_FORMAT})"
+        ));
+    }
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("pack: missing or empty `name`")?
+        .to_string();
+    let description = value
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let items = value
+        .get("functions")
+        .and_then(Value::as_array)
+        .ok_or("pack: missing or non-array `functions`")?;
+    if items.is_empty() {
+        return Err(
+            "pack: `functions` is empty — a pack with no functions is a typo, not a pack"
+                .to_string(),
+        );
+    }
+    let mut functions = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = |field: &str| format!("pack functions[{i}]: missing or mistyped `{field}`");
+        let fname = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| at("name"))?
+            .to_string();
+        if !seen.insert(fname.clone()) {
+            return Err(format!(
+                "pack functions[{i}]: duplicate function name `{fname}` in one pack"
+            ));
+        }
+        let fdesc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or_else(|| at("description"))?
+            .to_string();
+        let tags: Vec<String> = match item.get("tags") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut tags = Vec::with_capacity(items.len());
+                for t in items {
+                    tags.push(t.as_str().ok_or_else(|| at("tags"))?.to_string());
+                }
+                tags
+            }
+            Some(_) => return Err(at("tags")),
+        };
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| at("source"))?
+            .to_string();
+        functions.push(PackFunction {
+            name: fname,
+            description: fdesc,
+            tags,
+            source,
+        });
+    }
+    Ok(FunctionPack {
+        name,
+        description,
+        functions,
+    })
+}
+
+/// Load a pack file from disk and parse it (see [`parse_pack`]).
+pub fn load_pack_file(path: &std::path::Path) -> Result<FunctionPack, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("pack {}: cannot read file: {e}", path.display()))?;
+    parse_pack(&text).map_err(|e| format!("pack {}: {e}", path.display()))
+}
+
+/// Register every function of a pack through the host's one
+/// admission path, in file order. Returns the assigned fn_ids in
+/// the same order. On an admission failure the error names the
+/// function; functions already registered from this pack stay
+/// registered (registration is monotonic — there is no rollback
+/// across the registry, same as sequential `functions.register`
+/// calls). Cost: O(pack functions x admission cost).
+pub fn register_pack(host: &mut Host, pack: &FunctionPack) -> Result<Vec<u32>, String> {
+    let mut ids = Vec::with_capacity(pack.functions.len());
+    for f in &pack.functions {
+        let tags: Vec<&str> = f.tags.iter().map(String::as_str).collect();
+        let id = host
+            .register_function(&f.name, &f.description, &tags, &f.source)
+            .map_err(|e| format!("pack `{}`: function `{}` rejected: {e}", pack.name, f.name))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

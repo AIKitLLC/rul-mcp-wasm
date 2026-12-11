@@ -87,6 +87,8 @@ jobs:
         run: cargo build --release -p rul-mcp-wasm
       - name: dogfood — real server, real MCP client, exact-equality
         run: python3 tools/dogfood.py
+      - name: demo client — example pack walkthrough, both eras (issue #19)
+        run: python3 examples/demo_client.py
 
   bench-gate:
     name: bench gate (medians vs checked-in baseline)

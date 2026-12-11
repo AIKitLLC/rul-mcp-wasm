@@ -60,6 +60,17 @@ guest assembles the `.rls` source, rejects anything that is not
 The server binary pre-registers three sample functions
 (`sum_values`, `weighted_sum`, `clamp_sum`) at startup.
 
+- **EXAMPLES** (issue #19) — `examples/` ships a real function
+  pack (`analytics-pack.json`: 9 window-analytics programs —
+  mean/variance/stddev/extrema, threshold and token counters) in
+  a documented pack format, loaded at startup with
+  `--pack examples/analytics-pack.json`, plus a demo client that
+  prints the whole discover → search → execute conversation in
+  both eras: `python3 examples/demo_client.py`. See
+  [examples/README.md](examples/README.md) — including the honest
+  note on why there is no median/percentile function (the kernel
+  has no lane-permutation op for a sorting network).
+
 - **REGISTER** (opt-in, issue #5 / [docs/ADR-004.md](docs/ADR-004.md)) —
   `functions.register(name, description, tags, source)` and
   `functions.unregister(fn_id)` are exposed only when the server is

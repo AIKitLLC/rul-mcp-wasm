@@ -79,6 +79,7 @@ if command -v python3 >/dev/null 2>&1; then
     step "release check (issues #17/#18)" python3 tools/release_check.py
     step "build server (release, for dogfood)" cargo build --release -p rul-mcp-wasm
     step "dogfood (real server over stdio)" python3 tools/dogfood.py
+    step "demo client (issue #19: pack + both eras)" python3 examples/demo_client.py
 else
     RESULTS+=("SKIP  dogfood (python3 not found)")
 fi
