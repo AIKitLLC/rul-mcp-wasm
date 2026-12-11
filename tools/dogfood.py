@@ -26,6 +26,12 @@ JSON-RPC on its stdin/stdout, and checks:
      `--registry-file` registers a function, is killed with SIGKILL
      (no shutdown hook), and after a restart the same fn_id executes
      with the exact same result at the same registry_version.
+  7. Binary turbo lane (issue #8 / ADR-007): an instance started
+     with `--binary-listen` serves EXECUTE over TCP loopback in
+     length-prefixed binary frames; this client re-implements the
+     frame format independently, asserts exact-equality against
+     native computation, and checks a malformed frame is rejected
+     without killing the channel.
 
 Usage:
     python3 tools/dogfood.py [--server PATH] [--guest PATH]
@@ -366,6 +372,100 @@ def main():
             )
         finally:
             second.close()
+
+    # --- 7. Binary turbo lane (issue #8 / ADR-007): a second server
+    # process in --binary-listen mode, driven over a real TCP socket
+    # with an independent Python implementation of the frame format.
+    print("dogfood: binary turbo lane (--binary-listen, TCP loopback)")
+    import socket
+    import struct
+
+    proc = subprocess.Popen(
+        [server, "--guest", guest, "--binary-listen", "127.0.0.1:0"],
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        banner = proc.stderr.readline()
+        check(
+            "binary lane banner announces the bound address",
+            "binary lane listening on 127.0.0.1:" in banner,
+            f"got {banner!r}",
+        )
+        port = int(banner.rsplit(":", 1)[1].strip())
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+
+        def exchange(frame_bytes):
+            sock.sendall(frame_bytes)
+            header = b""
+            while len(header) < 10:
+                chunk = sock.recv(10 - len(header))
+                if not chunk:
+                    raise RuntimeError("binary lane closed the connection")
+                header += chunk
+            magic, _ver, kind, plen = struct.unpack("<4sBBI", header)
+            assert magic == b"RULB", f"bad response magic {magic!r}"
+            payload = b""
+            while len(payload) < plen:
+                chunk = sock.recv(plen - len(payload))
+                if not chunk:
+                    raise RuntimeError("binary lane closed mid-payload")
+                payload += chunk
+            return kind, payload
+
+        def frame(kind, payload):
+            return struct.pack("<4sBBI", b"RULB", 1, kind, len(payload)) + payload
+
+        def execute(fn_id, inputs):
+            payload = struct.pack("<II", fn_id, len(inputs)) + b"".join(
+                struct.pack("<d", v) for v in inputs
+            )
+            kind, resp = exchange(frame(1, payload))
+            if kind == 3:
+                code = struct.unpack("<I", resp[:4])[0]
+                raise RuntimeError(f"binary execute error {code}: {resp[4:].decode()}")
+            assert kind == 2, f"unexpected response kind {kind}"
+            result, version = struct.unpack("<dQ", resp)
+            return result, version
+
+        inputs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        result, version = execute(0, inputs)
+        check(
+            "binary execute sum_values exact-equality (native 36.0, version 3)",
+            result == sum(inputs) and version == 3,
+            f"got result={result} version={version}",
+        )
+        w_inputs = inputs + [0.5, 1.0, 1.5, 2.0, 0.5, 1.0, 1.5, 2.0]
+        result, _ = execute(1, w_inputs)
+        expected = sum(a * b for a, b in zip(w_inputs[:8], w_inputs[8:]))
+        check(
+            "binary execute weighted_sum exact-equality",
+            result == expected,
+            f"got {result}, native {expected}",
+        )
+        # Malformed frame (bad magic) on the SAME connection: an
+        # error frame comes back and the channel stays alive.
+        bad = bytearray(
+            frame(1, struct.pack("<II", 0, 8) + b"".join(struct.pack("<d", 1.0) for _ in range(8)))
+        )
+        bad[0:4] = b"XXXX"
+        kind, resp = exchange(bytes(bad))
+        code = struct.unpack("<I", resp[:4])[0] if len(resp) >= 4 else None
+        check(
+            "binary malformed frame rejected (kind=error, code=1)",
+            kind == 3 and code == 1,
+            f"got kind={kind} code={code}",
+        )
+        result, _ = execute(0, [1.0] * 8)
+        check(
+            "binary channel exact after a malformed frame (8.0)",
+            result == 8.0,
+            f"got {result}",
+        )
+        sock.close()
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
 
     if failures:
         print(f"\nDOGFOOD VERDICT: FAIL ({len(failures)} check(s) failed)")

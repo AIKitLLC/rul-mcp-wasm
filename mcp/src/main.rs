@@ -1,6 +1,15 @@
 //! Stdio shell for the rul-mcp-wasm MCP server.
 //!
-//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>]`
+//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>] [--binary-listen <addr>]`
+//!
+//! `--binary-listen 127.0.0.1:<port>` runs the process as the binary
+//! turbo lane instead of the stdio JSON-RPC server (issue #8,
+//! ADR-007): a separate process serves EXECUTE over length-prefixed
+//! binary frames on a TCP loopback socket (loopback only — the lane
+//! has no auth, same trust domain as the stdio pipe; port 0 picks an
+//! ephemeral port, and the bound address is printed to stderr). The
+//! registry is loaded exactly as in stdio mode (samples, or the
+//! `--registry-file` snapshot).
 //! The guest path falls back to $RUL_MCP_GUEST_WASM, then to the
 //! workspace build output `target/wasm32-unknown-unknown/release/
 //! rul_mcp_guest.wasm` relative to the current directory.
@@ -41,6 +50,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rul_mcp_host::Host;
+use rul_mcp_wasm::binary;
 use rul_mcp_wasm::{
     invalid_utf8_response, oversized_line_response, register_samples, Server,
     MAX_REQUEST_LINE_BYTES,
@@ -151,7 +161,22 @@ fn registry_file() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn run() -> Result<(), String> {
+fn binary_listen_addr() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--binary-listen" {
+            if let Some(p) = args.next() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Load the guest and seed the registry (samples, or the
+/// `--registry-file` snapshot) — shared by the stdio mode and the
+/// binary-lane mode so both channels serve the same registry shape.
+fn build_host() -> Result<Host, String> {
     let path = guest_path();
     let mut host = Host::load_guest_file(&path).map_err(|e| e.to_string())?;
     match registry_file() {
@@ -172,6 +197,29 @@ fn run() -> Result<(), String> {
             register_samples(&mut host);
         }
     }
+    Ok(host)
+}
+
+fn run() -> Result<(), String> {
+    if let Some(addr) = binary_listen_addr() {
+        // Binary turbo lane mode (issue #8, ADR-007): loopback only —
+        // the lane has no auth, so a non-loopback bind is refused at
+        // startup rather than silently exposing EXECUTE to a network.
+        let addr: std::net::SocketAddr = addr
+            .parse()
+            .map_err(|e| format!("--binary-listen: invalid socket address: {e}"))?;
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "--binary-listen: refusing non-loopback address {addr} (the binary lane has no auth; loopback only)"
+            ));
+        }
+        let host = build_host()?;
+        let listener = std::net::TcpListener::bind(addr).map_err(|e| e.to_string())?;
+        let bound = listener.local_addr().map_err(|e| e.to_string())?;
+        eprintln!("rul-mcp-wasm binary lane listening on {bound}");
+        return binary::serve(host, listener).map_err(|e| e.to_string());
+    }
+    let host = build_host()?;
     let mut server = Server::new(host);
     server.set_registration_enabled(registration_enabled());
 

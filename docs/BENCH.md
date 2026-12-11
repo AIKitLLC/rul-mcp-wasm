@@ -254,3 +254,62 @@ wasmtime 51.0.1 · medians are the headline.
   ~1 s each.
 - `tools/bench_gate.py` now gates this on every push: warm median
   < 100 ms absolute and strictly below the same run's cold median.
+
+---
+
+# BENCH — Issue #8 addendum: binary turbo lane vs JSON lane
+
+Same bench binary, new section (d): the binary lane (ADR-007) vs
+the JSON lane, same tiny program (sum of 8 f64), same guest, same
+session, measured **interleaved** in one loop (alternating which
+lane goes first) so VM load drift hits both equally. Two binary
+rows: in-process frame handling (encode + `handle_frame` + decode —
+the apples-to-apples counterpart of the JSON row's in-process
+`handle_line`), and a real TCP loopback round-trip through the
+actual `serve()` loop with the checked-in `BinaryClient`.
+
+**Recorded run:** 2026-12-10 · same shared sandbox VM context as
+the sections above · rustc 1.100.1 · wasmtime 51.0.1 · medians are
+the headline. A second run minutes later reproduced the lane delta
+(3.4 vs 8.7 µs, −60.97%).
+
+| Measurement | Mean | Median | p95 | Iters |
+|---|---|---|---|---|
+| EXECUTE BINARY lane — length-prefixed frame, no JSON (in-process) | 3.6 µs | **3.4 µs** | 3.6 µs | 5000 |
+| EXECUTE JSON lane (paired with binary, interleaved) | 9.0 µs | **8.6 µs** | 8.9 µs | 5000 |
+| EXECUTE BINARY lane — TCP loopback round-trip (real serve + client) | 24.1 µs | **22.5 µs** | 32.5 µs | 2000 |
+
+**Lane delta (binary in-process vs paired JSON median, same run):
+−60.2%** — the issue gate (binary median beats JSON median in the
+same-session bench) is met, and `tools/bench_gate.py` now enforces
+exactly that invariant on every CI push.
+
+## How to read this (honest scope)
+
+- The −60% is the **protocol** term only: framing + decode of a
+  fixed binary layout vs JSON parse, tool-name dispatch, JSON arg
+  extraction and JSON result shaping. The guest execute underneath
+  (~2.9–3.4 µs) is identical on both lanes and is the floor the
+  binary lane now sits on — there is almost no protocol left to
+  remove in-process.
+- The TCP round-trip row (22.5 µs median) is **slower than the
+  in-process JSON row** — say so plainly. It pays two socket
+  syscalls and a thread wakeup per call, which dwarf the ~5 µs of
+  serialization the lane saves, for THIS toy program on loopback.
+  The comparison that matters for a real fleet client is
+  transport-vs-transport: the JSON lane over a real stdio pipe pays
+  the same class of syscall cost per call, and there the binary
+  lane's saving (no JSON either direction, ~10× smaller payloads)
+  is additive. This bench does not measure JSON-over-stdio, so no
+  end-to-end transport claim is made here.
+- Where the binary lane wins unconditionally: payload size (an
+  8-f64 execute request is 82 bytes on the wire vs the 135-byte
+  JSON-RPC request line recorded in the Slice-2 section,
+  and the gap grows linearly with frame size — O(frame) bytes with
+  a ~4× smaller constant and zero text encoding of doubles, whose
+  decimal round-trip is the JSON lane's per-element cost driver).
+
+**Big O note.** Per frame: header O(1), payload decode O(frame
+length) — the same class EXECUTE already pays to write the frame
+into guest memory, with the text-processing constant removed.
+Serving is sequential in v1 (ADR-007 §4); concurrency is #16.

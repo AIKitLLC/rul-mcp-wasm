@@ -43,6 +43,11 @@
 //! treated as modern (stateless is the default): they are answered
 //! with the modern result shape.
 //!
+//! The binary turbo lane for EXECUTE (issue #8, ADR-007) lives in
+//! [`binary`]: a separate TCP-loopback channel speaking
+//! length-prefixed frames, no JSON in the hot path. SEARCH stays on
+//! this JSON lane.
+//!
 //! Result shaping is era-aware: modern results carry
 //! `io.modelcontextprotocol/serverInfo` in `_meta` and
 //! `resultType: "complete"`; legacy results (after `initialize`) keep
@@ -63,6 +68,8 @@
 //! reads bytes with the same cap and answers invalid UTF-8 lines
 //! with -32700 instead of dying. The corpus that pins all of this
 //! lives in `mcp/tests/adversarial.rs`.
+
+pub mod binary;
 
 use rul_mcp_host::Host;
 use serde_json::{json, Value};

@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rul_mcp_host::Host;
-use rul_mcp_wasm::{Server, SUM_SRC};
+use rul_mcp_wasm::binary::{encode_frame, handle_frame, BinaryClient, KIND_EXECUTE};
+use rul_mcp_wasm::{register_samples, Server, SUM_SRC};
 
 fn guest_path() -> PathBuf {
     if let Ok(p) = std::env::var("RUL_MCP_GUEST_WASM") {
@@ -266,6 +267,86 @@ fn main() {
         / legacy_median.as_nanos() as f64
         * 100.0;
 
+    // --- (d) Issue #8: binary turbo lane vs JSON lane, same session,
+    // INTERLEAVED (alternating order, like the era bench) so VM load
+    // drift hits both lanes equally. Two binary rows:
+    //   * in-process frame handling (encode + handle_frame + decode
+    //     the result payload) — the apples-to-apples counterpart of
+    //     the JSON row's in-process handle_line;
+    //   * TCP loopback round-trip through the real serve() loop and
+    //     the checked-in BinaryClient — the honest end-to-end cost a
+    //     fleet client pays, socket included.
+    let mut bin_host = Host::load_guest_file(&path).expect("load guest (binary bench)");
+    register_samples(&mut bin_host);
+    let mut bin_payload = Vec::new();
+    bin_payload.extend_from_slice(&0u32.to_le_bytes());
+    bin_payload.extend_from_slice(&8u32.to_le_bytes());
+    for _ in 0..8 {
+        bin_payload.extend_from_slice(&1.0f64.to_le_bytes());
+    }
+    let bin_frame = encode_frame(KIND_EXECUTE, &bin_payload);
+    let mut json_server_b = {
+        let mut h = Host::load_guest_file(&path).expect("load guest (binary bench json)");
+        register_samples(&mut h);
+        Server::new(h)
+    };
+    let json_req_b = request.clone();
+    for _ in 0..500 {
+        let resp = handle_frame(&mut bin_host, &bin_frame);
+        assert_eq!(resp[5], 2, "binary warmup must be a result frame");
+        let _ = json_server_b.handle_line(&json_req_b);
+    }
+    let mut bin_samples = Vec::new();
+    let mut json_b_samples = Vec::new();
+    for i in 0..5000 {
+        let bin_call = |host: &mut Host| {
+            let start = Instant::now();
+            let resp = handle_frame(host, &bin_frame);
+            let elapsed = start.elapsed();
+            assert_eq!(resp[5], 2, "binary execute must return a result frame");
+            let result = f64::from_le_bytes(resp[10..18].try_into().unwrap());
+            assert_eq!(result, 8.0);
+            elapsed
+        };
+        if i % 2 == 0 {
+            bin_samples.push(bin_call(&mut bin_host));
+            json_b_samples.push(era_call(&mut json_server_b, &json_req_b));
+        } else {
+            json_b_samples.push(era_call(&mut json_server_b, &json_req_b));
+            bin_samples.push(bin_call(&mut bin_host));
+        }
+    }
+    let (bin_mean, bin_median, bin_p95) = stats(bin_samples);
+    let (json_b_mean, json_b_median, json_b_p95) = stats(json_b_samples);
+
+    // TCP round-trip row: real serve() thread, real BinaryClient.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind binary bench");
+    let tcp_addr = listener.local_addr().unwrap();
+    let tcp_host = {
+        let mut h = Host::load_guest_file(&path).expect("load guest (binary bench tcp)");
+        register_samples(&mut h);
+        h
+    };
+    let _tcp_thread = std::thread::spawn(move || {
+        let _ = rul_mcp_wasm::binary::serve(tcp_host, listener);
+    });
+    let mut tcp_client = BinaryClient::connect(tcp_addr).expect("connect binary bench");
+    for _ in 0..200 {
+        let out = tcp_client.execute(0, &[1.0; 8]).expect("tcp warmup");
+        assert_eq!(out.result, 8.0);
+    }
+    let mut tcp_samples = Vec::new();
+    for _ in 0..2000 {
+        let start = Instant::now();
+        let out = tcp_client.execute(0, &[1.0; 8]).expect("tcp execute");
+        tcp_samples.push(start.elapsed());
+        assert_eq!(out.result, 8.0);
+    }
+    let (tcp_mean, tcp_median, tcp_p95) = stats(tcp_samples);
+    let bin_vs_json_pct = (bin_median.as_nanos() as f64 - json_b_median.as_nanos() as f64)
+        / json_b_median.as_nanos() as f64
+        * 100.0;
+
     println!("| Measurement | Mean | Median | p95 | Iters |");
     println!("|---|---|---|---|---|");
     println!(
@@ -309,6 +390,28 @@ fn main() {
         fmt_d(modern_mean),
         fmt_d(modern_median),
         fmt_d(modern_p95)
+    );
+    println!(
+        "| EXECUTE BINARY lane — length-prefixed frame, no JSON (in-process) | {} | {} | {} | 5000 |",
+        fmt_d(bin_mean),
+        fmt_d(bin_median),
+        fmt_d(bin_p95)
+    );
+    println!(
+        "| EXECUTE JSON lane (paired with binary, interleaved) | {} | {} | {} | 5000 |",
+        fmt_d(json_b_mean),
+        fmt_d(json_b_median),
+        fmt_d(json_b_p95)
+    );
+    println!(
+        "| EXECUTE BINARY lane — TCP loopback round-trip (real serve + client) | {} | {} | {} | 2000 |",
+        fmt_d(tcp_mean),
+        fmt_d(tcp_median),
+        fmt_d(tcp_p95)
+    );
+    println!();
+    println!(
+        "Issue #8 lane delta (binary in-process vs paired JSON median, same run, interleaved): {bin_vs_json_pct:+.2}%"
     );
     println!();
     println!("Slice 2 era delta (modern vs legacy execute median, same run): {era_delta_pct:+.2}%");

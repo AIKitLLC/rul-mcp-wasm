@@ -37,6 +37,9 @@ ROW_KEYS = {
     "EXECUTE Slice 2 MODERN era — no initialize, tools/call with _meta (2026-07-28)": "execute_modern_era",
     "Guest load — compile + instantiate module (fresh Host)": "guest_load",
     "Guest load WARM — precompile cache hit (fresh Host)": "guest_load_warm",
+    "EXECUTE BINARY lane — length-prefixed frame, no JSON (in-process)": "execute_binary_lane",
+    "EXECUTE JSON lane (paired with binary, interleaved)": "execute_json_paired",
+    "EXECUTE BINARY lane — TCP loopback round-trip (real serve + client)": "execute_binary_tcp",
 }
 
 ROW_RE = re.compile(r"^\| (.+?) \| ([\d.]+) µs \| ([\d.]+) µs \| ([\d.]+) µs \| (\d+) \|$")
@@ -120,6 +123,32 @@ def main():
                     f"invariant: guest_load_warm median {warm} !< guest_load cold {cold}"
                 )
                 print(f"  FAIL  invariant: guest_load_warm ({warm}) !< guest_load cold ({cold})")
+
+    # Issue #8 gate, as a tool: the binary turbo lane's median must
+    # beat the JSON lane's median in the SAME interleaved bench run
+    # (the pair is measured alternating in one loop, so runner load
+    # drift hits both). The TCP round-trip row is reported only: its
+    # absolute value is dominated by loopback/syscall cost on the
+    # runner class, but it must be present (the lane must really run).
+    binary = medians.get("execute_binary_lane")
+    paired = medians.get("execute_json_paired")
+    if binary is None or paired is None:
+        failures.append("execute_binary_lane/execute_json_paired: rows missing from bench output")
+        print("  FAIL  execute_binary_lane: row missing from bench output")
+    else:
+        if binary < paired:
+            print(f"  ok    invariant: execute_binary_lane ({binary}) < paired JSON lane ({paired})")
+        else:
+            failures.append(
+                f"invariant: execute_binary_lane median {binary} !< paired JSON median {paired}"
+            )
+            print(f"  FAIL  invariant: execute_binary_lane ({binary}) !< paired JSON ({paired})")
+    tcp = medians.get("execute_binary_tcp")
+    if tcp is None:
+        failures.append("execute_binary_tcp: row missing from bench output")
+        print("  FAIL  execute_binary_tcp: row missing from bench output")
+    else:
+        print(f"  info  execute_binary_tcp: median {tcp} µs (recorded only, not gated)")
 
     after = medians.get("execute_after_fn_id")
     before = medians.get("execute_before_json")
