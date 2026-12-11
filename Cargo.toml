@@ -4,7 +4,7 @@ members = ["guest", "host", "mcp"]
 # The vendored rul crate is a path dependency, not a member: it keeps
 # its own (empty) workspace table and is excluded here so the repo
 # builds self-contained. See vendor/PROVENANCE.md.
-exclude = ["vendor/rul"]
+exclude = ["vendor/rul", "tools/headtohead"]
 # The guest only makes sense built for wasm32-unknown-unknown; keep it out
 # of the default (native) build so `cargo build` / `cargo test` at the root
 # build host + mcp. Build the guest with scripts/build-guest.sh.

@@ -17,6 +17,11 @@
 //! overhead only; the guest execution underneath is identical. This
 //! bench does NOT measure TurboMCP itself and does NOT compare against
 //! native rul execution.
+//!
+//! (e) Issue #13 addendum: EXECUTE at realistic arena sizes
+//!     (len=1000, len=100000; len=8 is section (b)), both lanes. The
+//!     head-to-head against the real TurboMCP lives in
+//!     tools/headtohead/ and is recorded in docs/BENCH.md.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -347,6 +352,74 @@ fn main() {
         / json_b_median.as_nanos() as f64
         * 100.0;
 
+    // --- (e) Issue #13: realistic arena sizes — EXECUTE at len=1000
+    // and len=100000 (the len=8 case is rows (b) above), both lanes:
+    // in-process by fn_id and full JSON-RPC tools/call. Probe-verified
+    // before this section existed: sum programs with arena len=1000 /
+    // len=100000 register and execute exactly in the guest (sum of N
+    // ones == N). Iteration counts shrink as N grows so the section
+    // stays bounded; exact results are asserted on every call.
+    let mut size_rows: Vec<(String, (Duration, Duration, Duration), usize)> = Vec::new();
+    for (n, iters) in [(1000usize, 2000usize), (100_000usize, 200usize)] {
+        let src = format!(
+            "cap 0x0\narena 0 len={n} lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$v\noutput $s\n"
+        );
+        let frame = vec![1.0f64; n];
+        // fn_id lane.
+        let mut h = Host::load_guest_file(&path).expect("load guest (size bench)");
+        let fid = h
+            .register_function(&format!("sum_{n}"), "realistic-size sum", &["sum"], &src)
+            .expect("register sized sum");
+        for _ in 0..50 {
+            assert_eq!(h.execute(fid, &frame).expect("warmup").result, n as f64);
+        }
+        let mut s = Vec::new();
+        for _ in 0..iters {
+            let start = Instant::now();
+            let out = h.execute(fid, &frame).expect("execute sized");
+            s.push(start.elapsed());
+            assert_eq!(out.result, n as f64);
+        }
+        size_rows.push((
+            format!("EXECUTE size={n} — in-process by fn_id, binary f64 frame"),
+            stats(s),
+            iters,
+        ));
+        // JSON lane: fresh server holding only this size's program.
+        let mut h2 = Host::load_guest_file(&path).expect("load guest (size bench json)");
+        let fid2 = h2
+            .register_function(&format!("sum_{n}"), "realistic-size sum", &["sum"], &src)
+            .expect("register sized sum (json)");
+        let mut srv = Server::new(h2);
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "functions.execute",
+                       "arguments": {"fn_id": fid2, "inputs": vec![1.0f64; n]}}
+        })
+        .to_string();
+        for _ in 0..20 {
+            let _ = srv.handle_line(&request).expect("json warmup response");
+        }
+        let mut s = Vec::new();
+        for _ in 0..iters {
+            let start = Instant::now();
+            let response = srv.handle_line(&request).expect("json response");
+            s.push(start.elapsed());
+            let v: serde_json::Value =
+                serde_json::from_str(&response).expect("parse json response");
+            let text = v["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool text");
+            let payload: serde_json::Value = serde_json::from_str(text).expect("parse payload");
+            assert_eq!(payload["result"].as_f64(), Some(n as f64));
+        }
+        size_rows.push((
+            format!("EXECUTE size={n} — JSON-RPC tools/call by tool name, JSON args"),
+            stats(s),
+            iters,
+        ));
+    }
+
     println!("| Measurement | Mean | Median | p95 | Iters |");
     println!("|---|---|---|---|---|");
     println!(
@@ -409,6 +482,16 @@ fn main() {
         fmt_d(tcp_median),
         fmt_d(tcp_p95)
     );
+    for (label, (mean, median, p95), iters) in &size_rows {
+        println!(
+            "| {} | {} | {} | {} | {} |",
+            label,
+            fmt_d(*mean),
+            fmt_d(*median),
+            fmt_d(*p95),
+            iters
+        );
+    }
     println!();
     println!(
         "Issue #8 lane delta (binary in-process vs paired JSON median, same run, interleaved): {bin_vs_json_pct:+.2}%"

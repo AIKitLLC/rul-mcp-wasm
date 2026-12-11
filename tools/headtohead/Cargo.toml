@@ -1,0 +1,19 @@
+# Head-to-head bench harness for issue #13: the REAL TurboMCP
+# (crates.io `turbomcp`) measured on identical workloads to
+# mcp/src/bin/bench.rs section (e). This crate is deliberately NOT a
+# workspace member (own [workspace] table + listed in the root
+# workspace `exclude`) so the product build never depends on it.
+[package]
+name = "rul-mcp-headtohead"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+turbomcp = "3"
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3

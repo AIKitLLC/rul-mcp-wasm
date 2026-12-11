@@ -40,6 +40,13 @@ ROW_KEYS = {
     "EXECUTE BINARY lane — length-prefixed frame, no JSON (in-process)": "execute_binary_lane",
     "EXECUTE JSON lane (paired with binary, interleaved)": "execute_json_paired",
     "EXECUTE BINARY lane — TCP loopback round-trip (real serve + client)": "execute_binary_tcp",
+    # Issue #13: realistic-size rows are RECORDED-ONLY (printed, never
+    # factor-gated): their absolute times scale with arena size and
+    # runner class; the head-to-head record lives in docs/BENCH.md.
+    "EXECUTE size=1000 — in-process by fn_id, binary f64 frame": "execute_size_1000_fn_id",
+    "EXECUTE size=1000 — JSON-RPC tools/call by tool name, JSON args": "execute_size_1000_json",
+    "EXECUTE size=100000 — in-process by fn_id, binary f64 frame": "execute_size_100000_fn_id",
+    "EXECUTE size=100000 — JSON-RPC tools/call by tool name, JSON args": "execute_size_100000_json",
 }
 
 ROW_RE = re.compile(r"^\| (.+?) \| ([\d.]+) µs \| ([\d.]+) µs \| ([\d.]+) µs \| (\d+) \|$")
@@ -149,6 +156,20 @@ def main():
         print("  FAIL  execute_binary_tcp: row missing from bench output")
     else:
         print(f"  info  execute_binary_tcp: median {tcp} µs (recorded only, not gated)")
+
+    # Issue #13 rows: recorded only — must be present (the sizes must
+    # really run) but are never factor-gated.
+    for key in (
+        "execute_size_1000_fn_id",
+        "execute_size_1000_json",
+        "execute_size_100000_fn_id",
+        "execute_size_100000_json",
+    ):
+        if key in medians:
+            print(f"  info  {key}: median {medians[key]} µs (recorded only, not gated)")
+        else:
+            failures.append(f"{key}: row missing from bench output")
+            print(f"  FAIL  {key}: row missing from bench output")
 
     after = medians.get("execute_after_fn_id")
     before = medians.get("execute_before_json")

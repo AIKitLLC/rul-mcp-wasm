@@ -313,3 +313,85 @@ exactly that invariant on every CI push.
 length) — the same class EXECUTE already pays to write the frame
 into guest memory, with the text-processing constant removed.
 Serving is sequential in v1 (ADR-007 §4); concurrency is #16.
+
+---
+
+# BENCH — Issue #13 addendum: head-to-head vs the real TurboMCP + realistic sizes
+
+The founding comparison, finally measured against the real thing:
+crates.io **`turbomcp` 3.7.3** (pinned in
+`tools/headtohead/Cargo.lock`), driven in-process through its own
+dispatch (`call_tool`, the shape its bundled examples test with),
+against this server on **identical workloads** — sum of N ones,
+exact-equality asserted on every timed call — **same machine, same
+session**, both benches run back-to-back by one command:
+`tools/headtohead/run.sh`. Our bench gained section (e): EXECUTE at
+arena len=1000 and len=100000 (probe-verified first: sum programs
+with those lens register and execute exactly in the guest; len=8 is
+the pre-existing section-(b) rows). Medians are the headline.
+
+**Recorded run:** 2026-12-10 · Linux 7.0.0-56-generic x86_64 ·
+AMD EPYC 9D25 · shared sandbox VM (~1.5 vCPU effective) ·
+rustc 1.100.1 · wasmtime 51.0.1 · turbomcp 3.7.3.
+
+| Workload (sum of N ones) | Ours — fn_id lane median | Ours — JSON lane median | TurboMCP `call_tool` median |
+|---|---|---|---|
+| N=8 | 3.3 µs | 8.8 µs | **1.4 µs** |
+| N=1000 | **6.3 µs** | 59.7 µs | 115.0 µs |
+| N=100000 | **336.8 µs** | 5,100.3 µs | 19,814.4 µs |
+
+Full rows (mean / median / p95, same run): ours fn_id N=1000
+6.9 / 6.3 / 6.5 µs (2000 iters), N=100000 343.7 / 336.8 / 387.7 µs
+(200 iters); ours JSON N=1000 62.8 / 59.7 / 71.1 µs, N=100000
+5,268.3 / 5,100.3 / 6,654.0 µs; TurboMCP N=8 1.4 / 1.4 / 1.5 µs
+(5000 iters), N=1000 122.9 / 115.0 / 136.7 µs, N=100000
+20,439.6 / 19,814.4 / 23,236.6 µs. A second run minutes later
+reproduced the ordering and magnitudes (TurboMCP N=100000 median
+17,626.3 µs; ours fn_id 358.9 µs; ours JSON 5,054.8 µs).
+
+**Discovery:** TurboMCP has no SEARCH — its tools are static and
+macro-defined, so there is nothing to search. The discovery
+counterpart is `tools/list`: TurboMCP `tools/list` (1 static tool)
+measured 1.4 / **1.4** / 1.5 µs. Ours: `tools/list` is likewise
+O(1) (meta-tools only), and SEARCH over a 1,000-function registry
+measured 87.0 µs median in the same run — the price of finding one
+function among a thousand that TurboMCP's static surface cannot
+express at all. Reported as N/A for TurboMCP, not simulated.
+
+## How to read this (honest scope)
+
+- **TurboMCP wins at N=8** (1.4 µs vs our 3.3 µs fn_id / 8.8 µs
+  JSON): a native function call behind a thin dispatch beats any
+  guest crossing on a toy payload. Published plainly.
+- **At N=1000 and N=100000 ours wins — but read why before citing
+  it.** TurboMCP's cost at large N is NOT its execution: a
+  same-session side probe measured the raw native sum at ≈0.1 /
+  1.1 / 104.4 µs (N=8 / 1k / 100k) and cloning the 100k-element
+  JSON args `Value` at ≈1.0 ms, so most of TurboMCP's 19.8 ms at
+  N=100k is its own per-call argument materialization
+  (JSON `Value` → typed `Vec<f64>`, incl. validation) inside
+  `call_tool`. Our fn_id lane takes a binary f64 frame — no text,
+  no per-element JSON — so its O(N) term is the frame copy plus
+  guest execution. Our JSON lane shows the same disease at 100k
+  (5.1 ms: text encoding of 100k numbers dominates the 337 µs of
+  guest execution ~15×).
+- **What is NOT comparable:** TurboMCP executes native Rust — no
+  sandbox, no guest, no verify-once admission, no registry. Ours
+  executes a verified rul program inside wasmtime. The table prices
+  dispatch + execution as each system actually ships them; it is
+  not a claim that WASM beats native code (at N=8 the native side
+  wins, above).
+- The new size rows are recorded-only in `tools/bench_gate.py`
+  (printed, never factor-gated): absolute times scale with arena
+  size and runner class.
+
+**Big O note.** EXECUTE is O(N) in arena size on both sides.
+Dispatch overhead: ours fn_id lane O(1) per call plus the O(N)
+frame copy; both JSON-shaped lanes (ours JSON, TurboMCP
+`call_tool`) are O(request bytes) with a per-element text/Value
+constant. From the measured numbers: on our fn_id lane the ≈3 µs
+dispatch floor and execution cross at roughly N≈1000 (6.3 µs
+total); by N=100000 execution is ~99% of the fn_id-lane time —
+**execution dominates dispatch from ~1k elements up**. On the
+JSON lanes, serialization dominates execution at every size
+measured here.
