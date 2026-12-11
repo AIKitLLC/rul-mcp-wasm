@@ -641,6 +641,7 @@ version = "0.1.0"
 dependencies = [
  "rul-mcp-host",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

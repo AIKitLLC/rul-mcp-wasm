@@ -85,6 +85,7 @@
 //! with -32700 instead of dying. The corpus that pins all of this
 //! lives in `mcp/tests/adversarial.rs`.
 
+pub mod auth;
 pub mod binary;
 pub mod http;
 

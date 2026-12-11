@@ -181,6 +181,46 @@ fn binary_listen_addr() -> Option<String> {
     None
 }
 
+fn arg_value(flag: &str) -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            if let Some(p) = args.next() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Issue #11 (ADR-009): `--auth-issuer <url>` turns the HTTP
+/// transport into an OAuth 2.1 resource server. The HS256 secret
+/// comes from $RUL_MCP_AUTH_SECRET (never argv — argv is visible in
+/// `ps`); the resource identifier defaults to the issuer-side
+/// audience `https://<bind>/mcp`-style value the operator sets with
+/// `--auth-resource`. All three must be consistent or startup
+/// fails: a half-configured auth gate is worse than none.
+fn auth_config() -> Result<Option<rul_mcp_wasm::auth::AuthConfig>, String> {
+    let Some(issuer) = arg_value("--auth-issuer") else {
+        return Ok(None);
+    };
+    let secret = std::env::var("RUL_MCP_AUTH_SECRET").map_err(|_| {
+        "--auth-issuer requires $RUL_MCP_AUTH_SECRET to be set (the HS256 shared secret)"
+            .to_string()
+    })?;
+    if secret.is_empty() {
+        return Err("--auth-issuer: $RUL_MCP_AUTH_SECRET is empty".to_string());
+    }
+    let resource = arg_value("--auth-resource")
+        .or_else(|| std::env::var("RUL_MCP_AUTH_RESOURCE").ok())
+        .ok_or("--auth-issuer requires --auth-resource <resource identifier> (the aud tokens must name)")?;
+    Ok(Some(rul_mcp_wasm::auth::AuthConfig {
+        issuer,
+        resource,
+        secret: secret.into_bytes(),
+    }))
+}
+
 fn http_listen_addr() -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -240,15 +280,17 @@ fn run() -> Result<(), String> {
         return binary::serve(host, listener).map_err(|e| e.to_string());
     }
     if let Some(addr) = http_listen_addr() {
-        // Streamable HTTP mode (issue #10, ADR-008): loopback only
-        // until issue #11 adds auth — an unauthenticated EXECUTE
-        // endpoint must not be reachable off this machine.
+        // Streamable HTTP mode (issue #10, ADR-008) + auth (issue
+        // #11, ADR-009): without auth the bind stays loopback-only;
+        // WITH --auth-issuer configured the resource-server gate is
+        // what protects EXECUTE, so a non-loopback bind is allowed.
+        let auth = auth_config()?;
         let addr: std::net::SocketAddr = addr
             .parse()
             .map_err(|e| format!("--http-listen: invalid socket address: {e}"))?;
-        if !addr.ip().is_loopback() {
+        if !addr.ip().is_loopback() && auth.is_none() {
             return Err(format!(
-                "--http-listen: refusing non-loopback address {addr} (the HTTP transport has no auth until issue #11; loopback only)"
+                "--http-listen: refusing non-loopback address {addr} (no auth configured; pass --auth-issuer + $RUL_MCP_AUTH_SECRET + --auth-resource, or bind loopback)"
             ));
         }
         let host = build_host()?;
@@ -256,8 +298,15 @@ fn run() -> Result<(), String> {
         server.set_registration_enabled(registration_enabled());
         let listener = std::net::TcpListener::bind(addr).map_err(|e| e.to_string())?;
         let bound = listener.local_addr().map_err(|e| e.to_string())?;
-        eprintln!("rul-mcp-wasm http transport listening on {bound}");
-        return http::serve(server, listener).map_err(|e| e.to_string());
+        eprintln!(
+            "rul-mcp-wasm http transport listening on {bound} (auth: {})",
+            if auth.is_some() {
+                "oauth2 resource server"
+            } else {
+                "off, loopback only"
+            }
+        );
+        return http::serve_with_auth(&mut server, listener, auth).map_err(|e| e.to_string());
     }
     let host = build_host()?;
     let mut server = Server::new(host);

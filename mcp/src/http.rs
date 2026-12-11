@@ -59,6 +59,7 @@ use std::net::{TcpListener, TcpStream};
 
 use serde_json::{json, Value};
 
+use crate::auth::{now_secs, required_scope, AuthConfig, METADATA_PATH};
 use crate::{
     Server, ERR_UNSUPPORTED_PROTOCOL_VERSION, MAX_REQUEST_LINE_BYTES, META_PROTOCOL_VERSION,
     SUPPORTED_VERSIONS,
@@ -152,6 +153,45 @@ fn origin_is_loopback(origin: &str) -> bool {
 /// bad request can never poison the next (issue #2's invariant on
 /// the new transport).
 pub fn handle_http(server: &mut Server, req: &HttpRequest) -> HttpResponse {
+    handle_http_auth(server, req, None)
+}
+
+/// `handle_http` with the OAuth 2.1 resource-server gate of issue
+/// #11 (ADR-009) when `auth` is configured. With `auth: None` the
+/// behaviour is exactly the pre-#11 loopback-only transport.
+pub fn handle_http_auth(
+    server: &mut Server,
+    req: &HttpRequest,
+    auth: Option<&AuthConfig>,
+) -> HttpResponse {
+    // 0. RFC 9728 protected-resource metadata (only exists when
+    // auth is configured; without auth there is no AS to point at).
+    let raw_path = req.path.split('?').next().unwrap_or("");
+    if raw_path == METADATA_PATH {
+        let Some(cfg) = auth else {
+            return json_error_response(
+                404,
+                &Value::Null,
+                -32600,
+                "not found: auth is not configured on this server",
+            );
+        };
+        if req.method != "GET" {
+            let mut resp = json_error_response(
+                405,
+                &Value::Null,
+                -32600,
+                "method not allowed: the metadata document is read with GET",
+            );
+            resp.headers.push(("Allow".to_string(), "GET".to_string()));
+            return resp;
+        }
+        return HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: cfg.metadata().to_string().into_bytes(),
+        };
+    }
     // 1. Path + method.
     let path = req.path.split('?').next().unwrap_or("");
     if path != HTTP_PATH {
@@ -219,6 +259,58 @@ pub fn handle_http(server: &mut Server, req: &HttpRequest) -> HttpResponse {
         .unwrap_or("")
         .to_string();
 
+    // 3b. OAuth 2.1 resource-server gate (issue #11, ADR-009), when
+    // configured: a valid bearer token for THIS resource, granting
+    // the scope this call needs. Runs before protocol-version
+    // checks so an unauthenticated caller learns nothing about the
+    // protocol surface beyond the challenge.
+    if let Some(cfg) = auth {
+        let presented = req
+            .header("authorization")
+            .and_then(|v| v.strip_prefix("Bearer ").or(v.strip_prefix("bearer ")));
+        let Some(token) = presented else {
+            let mut resp = json_error_response(
+                401,
+                &id,
+                -32600,
+                "unauthorized: a Bearer access token is required (see the protected-resource metadata)",
+            );
+            resp.headers
+                .push(("WWW-Authenticate".to_string(), cfg.challenge(None)));
+            return resp;
+        };
+        let scopes = match cfg.validate(token.trim(), now_secs()) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut resp = json_error_response(401, &id, -32600, e.message());
+                resp.headers.push((
+                    "WWW-Authenticate".to_string(),
+                    cfg.challenge(Some("invalid_token")),
+                ));
+                return resp;
+            }
+        };
+        let tool_name = parsed
+            .as_ref()
+            .and_then(|v| v.get("params"))
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str);
+        if let Some(required) = required_scope(&body_method, tool_name) {
+            if !scopes.iter().any(|s| s == required) {
+                let mut resp = json_error_response(
+                    403,
+                    &id,
+                    -32602,
+                    &format!("insufficient scope: this call requires the '{required}' scope"),
+                );
+                resp.headers.push((
+                    "WWW-Authenticate".to_string(),
+                    cfg.insufficient_scope_challenge(required),
+                ));
+                return resp;
+            }
+        }
+    }
     // 4. MCP-Protocol-Version: required on every POST.
     let Some(header_version) = req.header("mcp-protocol-version") else {
         return json_error_response(
@@ -339,10 +431,19 @@ pub fn handle_http(server: &mut Server, req: &HttpRequest) -> HttpResponse {
 /// accept connections one at a time, one request per connection.
 /// Per-connection failures end only that connection.
 pub fn serve(mut server: Server, listener: TcpListener) -> std::io::Result<()> {
+    serve_with_auth(&mut server, listener, None)
+}
+
+/// Serve with the issue-#11 auth gate when `auth` is `Some`.
+pub fn serve_with_auth(
+    server: &mut Server,
+    listener: TcpListener,
+    auth: Option<AuthConfig>,
+) -> std::io::Result<()> {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let _ = serve_connection(&mut server, stream);
+                let _ = serve_connection(server, stream, auth.as_ref());
             }
             Err(_) => continue,
         }
@@ -355,6 +456,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -384,7 +486,11 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
     stream.flush()
 }
 
-fn serve_connection(server: &mut Server, stream: TcpStream) -> std::io::Result<()> {
+fn serve_connection(
+    server: &mut Server,
+    stream: TcpStream,
+    auth: Option<&AuthConfig>,
+) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let req = match read_request(&mut reader) {
@@ -395,7 +501,7 @@ fn serve_connection(server: &mut Server, stream: TcpStream) -> std::io::Result<(
             return Ok(());
         }
     };
-    let resp = handle_http(server, &req);
+    let resp = handle_http_auth(server, &req, auth);
     write_response(&mut writer, &resp)
 }
 

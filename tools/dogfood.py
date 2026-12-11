@@ -535,7 +535,9 @@ def main():
             "http transport listening on 127.0.0.1:" in banner,
             f"got {banner!r}",
         )
-        port = int(banner.rsplit(":", 1)[1].strip())
+        import re as _re
+
+        port = int(_re.search(r"127\.0\.0\.1:(\d+)", banner).group(1))
 
         def http_post(req, extra_headers=None, version="2026-07-28"):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -624,6 +626,118 @@ def main():
         resp.read()
         conn.close()
         check("http GET -> 405 (POST-only)", resp.status == 405, f"got {resp.status}")
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+    # --- 10. OAuth 2.1 resource server (issue #11 / ADR-009): a
+    # server process with --auth-issuer; this client mints HS256
+    # JWTs with Python's stdlib hmac (an independent implementation
+    # of the token format) and checks the spec-shaped gate: no
+    # token -> 401 + metadata challenge, metadata document,
+    # search-only token -> execute 403 insufficient_scope,
+    # full-scope token -> execute exact-equality.
+    print("dogfood: OAuth 2.1 resource server (--auth-issuer, RFC 9728/8707/9207)")
+    import base64
+    import hashlib
+    import hmac as hmac_mod
+    import os
+    import time
+
+    ISSUER = "https://issuer.example"
+    RESOURCE = "https://mcp.example"
+    SECRET = b"dogfood-secret"
+
+    def b64u(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    def mint(scope: str) -> str:
+        header = b64u(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+        claims = {"iss": ISSUER, "aud": RESOURCE, "exp": int(time.time()) + 3600,
+                  "scope": scope}
+        payload = b64u(json.dumps(claims).encode())
+        sig = b64u(hmac_mod.new(SECRET, f"{header}.{payload}".encode(),
+                                hashlib.sha256).digest())
+        return f"{header}.{payload}.{sig}"
+
+    env = dict(os.environ)
+    env["RUL_MCP_AUTH_SECRET"] = SECRET.decode()
+    proc = subprocess.Popen(
+        [server, "--guest", guest, "--http-listen", "127.0.0.1:0",
+         "--auth-issuer", ISSUER, "--auth-resource", RESOURCE],
+        stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        banner = proc.stderr.readline()
+        check(
+            "auth transport banner announces oauth2 resource server",
+            "auth: oauth2 resource server" in banner,
+            f"got {banner!r}",
+        )
+        import re
+        port = int(re.search(r"127\.0\.0\.1:(\d+)", banner).group(1))
+
+        def auth_post(req, token=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            headers = {"Content-Type": "application/json",
+                       "MCP-Protocol-Version": "2026-07-28"}
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            conn.request("POST", "/mcp", json.dumps(req), headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode()
+            challenge = resp.getheader("WWW-Authenticate")
+            status = resp.status
+            conn.close()
+            return status, challenge, json.loads(raw) if raw else None
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/.well-known/oauth-protected-resource")
+        resp = conn.getresponse()
+        doc = json.loads(resp.read().decode())
+        conn.close()
+        check(
+            "auth metadata document (RFC 9728)",
+            resp.status == 200 and doc["resource"] == RESOURCE
+            and doc["authorization_servers"] == [ISSUER]
+            and doc["scopes_supported"] == ["functions.search", "functions.execute"],
+            f"got status={resp.status} doc={doc}",
+        )
+        search_req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"_meta": MODERN_META, "name": "functions.search",
+                                 "arguments": {"query": "weighted dot product", "k": 3}}}
+        status, challenge, body = auth_post(search_req)
+        check(
+            "auth no token -> 401 with resource_metadata challenge",
+            status == 401 and challenge is not None
+            and "resource_metadata=" in challenge,
+            f"got status={status} challenge={challenge} body={body}",
+        )
+        status, _, body = auth_post(search_req, token=mint("functions.search"))
+        payload = tool_payload(body)
+        fn_id = payload["results"][0]["fn_id"]
+        check(
+            "auth search-only token can search",
+            status == 200 and payload["results"][0]["name"] == "weighted_sum",
+            f"got status={status} payload={payload}",
+        )
+        exec_req = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"_meta": MODERN_META, "name": "functions.execute",
+                               "arguments": {"fn_id": fn_id, "inputs": w_inputs}}}
+        status, challenge, body = auth_post(exec_req, token=mint("functions.search"))
+        check(
+            "auth search-only token -> execute 403 insufficient_scope",
+            status == 403 and challenge is not None
+            and "insufficient_scope" in challenge,
+            f"got status={status} challenge={challenge} body={body}",
+        )
+        status, _, body = auth_post(exec_req, token=mint("functions.search functions.execute"))
+        payload = tool_payload(body)
+        check(
+            "auth full-scope token execute exact-equality (native 50.0)",
+            status == 200 and payload["result"] == 50.0,
+            f"got status={status} payload={payload}",
+        )
     finally:
         proc.kill()
         proc.wait(timeout=10)
