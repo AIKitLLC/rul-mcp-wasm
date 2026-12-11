@@ -395,3 +395,50 @@ total); by N=100000 execution is ~99% of the fn_id-lane time —
 **execution dominates dispatch from ~1k elements up**. On the
 JSON lanes, serialization dominates execution at every size
 measured here.
+
+---
+
+# BENCH — Issue #15 addendum: SEARCH recall harness + baseline
+
+Bench section (f): `cargo run --release -p rul-mcp-wasm --bin bench`
+prints a recall@1 / recall@5 report over a **labelled** query set
+on a 1,000-function synthetic registry (200 topic groups × 5
+members, one per action: aggregate/filter/sort/join/window; every
+function also carries a unique token `uniq{i}`, generic filler
+words shared by all — compute/over/dataset/values/analytics — and
+the shared SUM_SRC source tokens).
+
+Definitions: recall@1 = fraction of queries whose top-1 hit is in
+the labelled relevant set; recall@5 = mean of
+|top-5 ∩ relevant| / min(5, |relevant|).
+
+**Baseline (recorded run 2026-12-11, current ranker: exact-token
+primary + hashed-cosine tiebreak), same session as the run above:**
+
+| Query category | Queries | recall@1 | recall@5 | Search median |
+|---|---|---|---|---|
+| unique-token | 200 | 1.0000 | 1.0000 | 84.4 µs |
+| topic-group | 200 | 1.0000 | 1.0000 | 85.4 µs |
+| action+topic | 200 | 1.0000 | 1.0000 | 102.4 µs |
+| topic+member | 200 | 1.0000 | 1.0000 | 102.7 µs |
+| action-only | 5 | 1.0000 | 1.0000 | 99.5 µs |
+| **overall** | 805 | **1.0000** | **1.0000** | — |
+
+**Gate.** The same generator is locked as a test
+(`host/tests/search_recall.rs`, part of `cargo test` and therefore
+of `tools/verify.sh`): ranker and corpus are deterministic, so it
+asserts recall@1 = recall@5 = 1.0 per query — any drop is a real
+regression, not noise. A future ranking change (v2: code-token
+weighting, embeddings, …) ships only if (a) this test stays green,
+(b) the PR attaches the bench harness output, and (c) SEARCH
+latency stays within 10% of the baseline medians above
+(≈85–103 µs by category on this VM class). No ranking change is
+made in this issue: the harness + baseline come first, per the
+issue's Scope. The historical failure this guards against is
+Slice 1's: a pure hashed-cosine ranker lost top-1 on unique-token
+queries to hash collisions at 1,000 functions — the unique-token
+category is exactly that probe, at labelled scale.
+
+**Big O note.** SEARCH stays O(R) per query over R registry
+entries (exact-token count + cosine per entry, sort of matches);
+the harness adds no runtime cost — it is bench/test-only code.

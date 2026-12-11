@@ -22,6 +22,14 @@
 //!     (len=1000, len=100000; len=8 is section (b)), both lanes. The
 //!     head-to-head against the real TurboMCP lives in
 //!     tools/headtohead/ and is recorded in docs/BENCH.md.
+//!
+//! (f) Issue #15: SEARCH recall harness — a labelled query set
+//!     (805 queries, 5 categories) over a 1,000-function synthetic
+//!     registry with known relevant sets, reporting recall@1 and
+//!     recall@5 per category and overall. This is the gate any
+//!     future ranking change must attach (see docs/BENCH.md #15
+//!     section); the same generator + floors are locked as a test
+//!     in host/tests/search_recall.rs.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -146,6 +154,148 @@ fn era_execute_stats_interleaved(
         }
     }
     (stats(legacy_samples), stats(modern_samples))
+}
+
+/// Issue #15 recall harness: deterministic synthetic registry —
+/// 200 topic groups × 5 members (one per action) = 1,000 functions.
+/// Every function also carries a unique token (`uniq{i}`) and the
+/// same generic filler words ("compute", "over", "dataset",
+/// "values", "analytics") + the shared SUM_SRC source tokens, so
+/// generic-token collisions are part of the measured reality.
+/// Mirrored by host/tests/search_recall.rs (the gate test).
+const RECALL_ACTIONS: [&str; 5] = ["aggregate", "filter", "sort", "join", "window"];
+const RECALL_GROUPS: usize = 200;
+
+fn recall_registry(path: &Path) -> Host {
+    let mut host = Host::load_guest_file(path).expect("load guest (recall harness)");
+    for g in 0..RECALL_GROUPS {
+        for (m, action) in RECALL_ACTIONS.iter().enumerate() {
+            let i = g * RECALL_ACTIONS.len() + m;
+            let topic = format!("topic{g:03}");
+            let name = format!("{action}_{topic}_{m}");
+            let desc = format!("compute {action} over {topic} dataset values member uniq{i}");
+            let tags: Vec<&str> = vec![topic.as_str(), action, "analytics"];
+            host.register_function(&name, &desc, &tags, SUM_SRC)
+                .expect("register recall function");
+        }
+    }
+    assert_eq!(host.function_count(), 1000);
+    host
+}
+
+/// One labelled query: the query string plus the fn_id set that a
+/// correct ranker must surface.
+struct LabelledQuery {
+    category: &'static str,
+    query: String,
+    relevant: Vec<u32>,
+}
+
+fn recall_queries() -> Vec<LabelledQuery> {
+    let per_group = RECALL_ACTIONS.len() as u32;
+    let mut qs = Vec::new();
+    // unique-token: the owner of `uniq{i}` is the only relevant hit.
+    for i in (0..1000u32).step_by(5) {
+        qs.push(LabelledQuery {
+            category: "unique-token",
+            query: format!("uniq{i}"),
+            relevant: vec![i],
+        });
+    }
+    // topic: all 5 members of the group are relevant.
+    for g in 0..RECALL_GROUPS as u32 {
+        qs.push(LabelledQuery {
+            category: "topic-group",
+            query: format!("topic{g:03}"),
+            relevant: (0..per_group).map(|m| g * per_group + m).collect(),
+        });
+    }
+    // action+topic pair: exactly one member matches both tokens.
+    for g in 0..RECALL_GROUPS as u32 {
+        let m = 2u32;
+        qs.push(LabelledQuery {
+            category: "action+topic",
+            query: format!("{} topic{g:03}", RECALL_ACTIONS[m as usize]),
+            relevant: vec![g * per_group + m],
+        });
+    }
+    // topic+member: the member-index token ("2") appears in 200
+    // functions across all groups; only one function owns both
+    // tokens, so this separates exact-token counting from
+    // single-token popularity.
+    for g in 0..RECALL_GROUPS as u32 {
+        let m = 2u32;
+        qs.push(LabelledQuery {
+            category: "topic+member",
+            query: format!("topic{g:03} {m}"),
+            relevant: vec![g * per_group + m],
+        });
+    }
+    // action-only: 200 relevant functions (one per group); recall@5
+    // asks whether the top-5 are all true action owners.
+    for (m, action) in RECALL_ACTIONS.iter().enumerate() {
+        qs.push(LabelledQuery {
+            category: "action-only",
+            query: action.to_string(),
+            relevant: (0..RECALL_GROUPS as u32)
+                .map(|g| g * per_group + m as u32)
+                .collect(),
+        });
+    }
+    qs
+}
+
+/// recall@1 = fraction of queries whose top-1 hit is relevant;
+/// recall@5 = mean over queries of |top-5 ∩ relevant| / min(5, |relevant|).
+fn run_recall_harness(host: &Host) -> Vec<(&'static str, usize, f64, f64, Duration)> {
+    let queries = recall_queries();
+    let mut cats: Vec<(&'static str, usize, f64, f64, Vec<Duration>)> = Vec::new();
+    let mut misses: Vec<String> = Vec::new();
+    for q in &queries {
+        let start = Instant::now();
+        let hits = host.search(&q.query, 5);
+        let elapsed = start.elapsed();
+        let top1 = hits.first().map(|h| h.fn_id);
+        let r1 = match top1 {
+            Some(id) if q.relevant.contains(&id) => 1.0,
+            _ => 0.0,
+        };
+        if r1 == 0.0 && misses.len() < 10 {
+            misses.push(format!(
+                "{} '{}' -> top1 {:?}, relevant {:?}",
+                q.category,
+                q.query,
+                top1,
+                &q.relevant[..q.relevant.len().min(3)]
+            ));
+        }
+        let denom = q.relevant.len().min(5) as f64;
+        let in5 = hits
+            .iter()
+            .filter(|h| q.relevant.contains(&h.fn_id))
+            .count() as f64;
+        let r5 = in5 / denom;
+        let idx = match cats.iter().position(|(c, _, _, _, _)| *c == q.category) {
+            Some(i) => i,
+            None => {
+                cats.push((q.category, 0, 0.0, 0.0, Vec::new()));
+                cats.len() - 1
+            }
+        };
+        cats[idx].1 += 1;
+        cats[idx].2 += r1;
+        cats[idx].3 += r5;
+        cats[idx].4.push(elapsed);
+    }
+    for m in &misses {
+        println!("recall miss: {m}");
+    }
+    cats.into_iter()
+        .map(|(c, n, r1, r5, times)| {
+            let (_, median, _) = stats(times);
+            (c, n, r1 / n as f64, r5 / n as f64, median)
+        })
+        .collect()
 }
 
 fn main() {
@@ -502,5 +652,37 @@ fn main() {
     println!(
         "Registry setup (register 1,000 functions, incl. guest assemble+verify each): {:.2} s",
         setup.as_secs_f64()
+    );
+
+    // --- (f) Issue #15: SEARCH recall harness on a fresh
+    // 1,000-function labelled registry (see run_recall_harness).
+    // Report-only here; the gate floors live in
+    // host/tests/search_recall.rs. ---
+    let recall_host = recall_registry(&path);
+    let recall_rows = run_recall_harness(&recall_host);
+    println!();
+    println!("SEARCH recall harness (issue #15) — 1,000-function labelled registry:");
+    println!();
+    println!("| Query category | Queries | recall@1 | recall@5 | Search median |");
+    println!("|---|---|---|---|---|");
+    let (mut tq, mut tr1, mut tr5) = (0usize, 0.0f64, 0.0f64);
+    for (cat, n, r1, r5, median) in &recall_rows {
+        println!(
+            "| {} | {} | {:.4} | {:.4} | {} |",
+            cat,
+            n,
+            r1,
+            r5,
+            fmt_d(*median)
+        );
+        tq += n;
+        tr1 += r1 * *n as f64;
+        tr5 += r5 * *n as f64;
+    }
+    println!(
+        "| **overall** | {} | {:.4} | {:.4} | — |",
+        tq,
+        tr1 / tq as f64,
+        tr5 / tq as f64
     );
 }
