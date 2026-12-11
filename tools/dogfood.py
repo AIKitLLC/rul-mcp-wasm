@@ -511,6 +511,51 @@ def main():
             result == 8.0,
             f"got {result}",
         )
+
+        # Frame v2 (issue #12 / ADR-010): named arenas in (sent in
+        # reverse order — names, not positions, route the columns),
+        # typed results out. Same connection, v1 already exercised
+        # above: the versions interleave.
+        def frame_v2(payload):
+            return struct.pack("<4sBBI", b"RULB", 2, 4, len(payload)) + payload
+
+        def execute_v2(tag, fn_ids, arenas):
+            payload = struct.pack("<BI", tag, len(fn_ids))
+            for fn_id in fn_ids:
+                payload += struct.pack("<I", fn_id)
+            payload += struct.pack("<I", len(arenas))
+            for name, col in arenas:
+                payload += struct.pack("<H", len(name)) + name.encode()
+                payload += struct.pack("<I", len(col))
+                payload += b"".join(struct.pack("<d", v) for v in col)
+            kind, resp = exchange(frame_v2(payload))
+            if kind == 3:
+                code = struct.unpack("<I", resp[:4])[0]
+                raise RuntimeError(f"binary v2 execute error {code}: {resp[4:].decode()}")
+            assert kind == 5, f"unexpected v2 response kind {kind}"
+            rtag = resp[0]
+            count = struct.unpack("<I", resp[1:5])[0]
+            vals = list(struct.unpack(f"<{count}d", resp[5 : 5 + 8 * count]))
+            ver = struct.unpack("<Q", resp[5 + 8 * count : 13 + 8 * count])[0]
+            return rtag, vals, ver
+
+        weights = [0.5, 1.0, 1.5, 2.0, 0.5, 1.0, 1.5, 2.0]
+        rtag, vals, ver = execute_v2(
+            1, [1], [("arena1", weights), ("arena0", inputs)]
+        )
+        check(
+            "binary v2 scalar weighted_sum by named arenas (native 50.0, version 3)",
+            rtag == 1 and vals == [50.0] and ver == 3,
+            f"got tag={rtag} vals={vals} version={ver}",
+        )
+        rtag, vals, ver = execute_v2(
+            2, [1, 1], [("arena0", inputs), ("arena1", weights)]
+        )
+        check(
+            "binary v2 column result (two programs, one snapshot, [50.0, 50.0])",
+            rtag == 2 and vals == [50.0, 50.0] and ver == 3,
+            f"got tag={rtag} vals={vals} version={ver}",
+        )
         sock.close()
     finally:
         proc.kill()

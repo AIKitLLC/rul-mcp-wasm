@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use rul_mcp_host::Host;
 use rul_mcp_wasm::binary::{
     encode_frame, serve, BinaryClient, BinaryError, ERR_MALFORMED, ERR_UNKNOWN_FUNCTION,
-    ERR_UNSUPPORTED_VERSION, FORMAT_VERSION, KIND_ERROR, KIND_EXECUTE, MAGIC,
+    ERR_UNSUPPORTED_VERSION, FORMAT_VERSION, FORMAT_VERSION_V2, KIND_ERROR, KIND_EXECUTE, MAGIC,
     MAX_BINARY_PAYLOAD_BYTES,
 };
 use rul_mcp_wasm::{register_samples, Server};
@@ -131,8 +131,10 @@ fn malformed_frames_are_rejected_without_killing_the_channel() {
     assert_eq!(error_code(&payload), ERR_MALFORMED);
 
     // (b) Unsupported format version: error frame, channel lives.
+    // (Since issue #12, version 2 is supported too, so the
+    // unsupported probe is one past the newest spoken version.)
     let mut frame = encode_frame(KIND_EXECUTE, &execute_payload(0, &[1.0; 8]));
-    frame[4] = FORMAT_VERSION + 1;
+    frame[4] = FORMAT_VERSION_V2 + 1;
     let (kind, payload) = client
         .raw_exchange(&frame)
         .expect("raw exchange (bad version)");

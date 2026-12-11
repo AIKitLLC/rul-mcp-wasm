@@ -56,7 +56,10 @@
 //! The binary turbo lane for EXECUTE (issue #8, ADR-007) lives in
 //! [`binary`]: a separate TCP-loopback channel speaking
 //! length-prefixed frames, no JSON in the hot path. SEARCH stays on
-//! this JSON lane.
+//! this JSON lane. Frame v2 (issue #12, ADR-010) extends that lane
+//! with named arenas in and typed (scalar | column) results out;
+//! SEARCH hits on this lane carry each function's arena/result
+//! schema so clients can build v2 requests.
 //!
 //! The Streamable HTTP transport for the modern era (issue #10,
 //! ADR-008) lives in [`http`]: a POST-only stateless endpoint that
@@ -374,11 +377,20 @@ impl Server {
                 let results: Vec<Value> = hits
                     .iter()
                     .map(|h| {
+                        // Issue #12: every hit carries the function's
+                        // arena/result schema — the named arenas a
+                        // frame-v2 client supplies (flat-frame order)
+                        // and the result type tag. Every program's
+                        // own result is `scalar` (kernel contract);
+                        // `column` results are composed at the frame
+                        // layer from several programs (ADR-010).
                         json!({
                             "fn_id": h.fn_id,
                             "name": h.name,
                             "description": h.description,
                             "score": h.score,
+                            "arenas": h.arenas.iter().map(|a| json!({"name": a.name, "len": a.len})).collect::<Vec<_>>(),
+                            "result": {"type": "scalar"},
                         })
                     })
                     .collect();

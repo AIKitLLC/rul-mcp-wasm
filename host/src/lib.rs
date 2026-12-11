@@ -137,6 +137,50 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// One named input arena of a program (issue #12, ADR-010). Arena
+/// names are derived from the program's arena declarations in
+/// order — `arena0`, `arena1`, ... — because the `.rls` arena syntax
+/// (`arena <idx> len=<n> lane=...`) carries an index, not a name.
+/// Frame v2 clients address columns by these names; the flat v1
+/// frame is the concatenation of the arenas in this order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArenaMeta {
+    pub name: String,
+    /// f64 elements in this arena's column.
+    pub len: usize,
+}
+
+/// Parse the arena layout out of a `.rls` source: one `ArenaMeta`
+/// per `arena <idx> len=<n>` declaration, ordered by arena index.
+/// A source with no parseable arena lines yields an empty layout
+/// (the guest's verifier is the authority on program validity; this
+/// is metadata extraction only). Big O: O(source lines).
+fn parse_arenas(source: &str) -> Vec<ArenaMeta> {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for line in source.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("arena") {
+            continue;
+        }
+        let Some(Ok(index)) = parts.next().map(str::parse::<usize>) else {
+            continue;
+        };
+        let len = parts.find_map(|p| p.strip_prefix("len=")?.parse::<usize>().ok());
+        if let Some(len) = len {
+            found.push((index, len));
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+        .into_iter()
+        .map(|(index, len)| ArenaMeta {
+            name: format!("arena{index}"),
+            len,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct FunctionMeta {
     pub fn_id: u32,
@@ -146,6 +190,12 @@ pub struct FunctionMeta {
     pub source: String,
     /// Total f64 elements the program's arenas expect.
     pub frame_len: usize,
+    /// The program's named arena layout (issue #12): the flat frame
+    /// is these arenas concatenated, in this order. Every program's
+    /// result type is `scalar` — the rul kernel returns exactly one
+    /// scalar per program; column results are a frame-layer
+    /// composition of several programs (ADR-010).
+    pub arenas: Vec<ArenaMeta>,
 }
 
 /// One function's persisted state (issue #6): everything needed to
@@ -184,6 +234,9 @@ pub struct SearchHit {
     pub name: String,
     pub description: String,
     pub score: f32,
+    /// Arena/result schema for this function (issue #12): the named
+    /// arenas a frame-v2 client must supply, in flat-frame order.
+    pub arenas: Vec<ArenaMeta>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -493,6 +546,7 @@ impl Host {
             name: name.to_string(),
             description: description.to_string(),
             tags,
+            arenas: parse_arenas(source),
             source: source.to_string(),
             frame_len: frame_len as usize,
         });
@@ -709,6 +763,7 @@ impl Host {
                     name: meta.name.clone(),
                     description: meta.description.clone(),
                     score,
+                    arenas: meta.arenas.clone(),
                 }
             })
             .collect()

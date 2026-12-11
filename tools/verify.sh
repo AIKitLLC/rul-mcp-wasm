@@ -27,6 +27,11 @@
 # O(bench iterations) by design and therefore opt-in locally.
 
 set -u
+# pipefail: the cargo-test step pipes through tee; without this its
+# exit code is tee's and a failing suite would report PASS (found
+# by issue #12's self-gate, where the totals line disagreed with
+# the step verdict).
+set -o pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
