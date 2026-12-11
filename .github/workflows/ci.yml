@@ -89,6 +89,8 @@ jobs:
         run: python3 tools/dogfood.py
       - name: demo client — example pack walkthrough, both eras (issue #19)
         run: python3 examples/demo_client.py
+      - name: tutorial smoke — docs/TUTORIAL.md core path, pack extracted from the doc
+        run: python3 tools/tutorial_smoke.py
 
   bench-gate:
     name: bench gate (medians vs checked-in baseline)

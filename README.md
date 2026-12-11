@@ -23,6 +23,8 @@ natively.
 - Upstream rul's own MCP only compiles/traces programs on synthetic
   arenas; it has no function registry over caller data and no SEARCH.
 
+New here? [docs/TUTORIAL.md](docs/TUTORIAL.md) walks the whole
+path step by step — build, demo, your first hand-written pack.
 Full reasoning, the runtime tradeoff and the verify-once caveat:
 [docs/ADR-001.md](docs/ADR-001.md).
 Measured dispatch/search numbers: [docs/BENCH.md](docs/BENCH.md).

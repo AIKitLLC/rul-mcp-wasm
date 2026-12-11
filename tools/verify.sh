@@ -14,7 +14,10 @@
 #   4. test          cargo test --workspace (unit + integration + e2e +
 #                    the accumulated regression pack from every issue)
 #   5. dogfood       python3 tools/dogfood.py — the real server binary
-#                    driven over stdio as an MCP client would
+#                    driven over stdio as an MCP client would;
+#                    examples/demo_client.py and
+#                    tools/tutorial_smoke.py (the docs/TUTORIAL.md
+#                    core path, pack extracted verbatim from the doc)
 #   6. bench gate    python3 tools/bench_gate.py — only with --bench
 #                    (slow: full release bench; CI runs it every push)
 #   7. CI            the GitHub Actions run for the CURRENT head SHA
@@ -80,6 +83,7 @@ if command -v python3 >/dev/null 2>&1; then
     step "build server (release, for dogfood)" cargo build --release -p rul-mcp-wasm
     step "dogfood (real server over stdio)" python3 tools/dogfood.py
     step "demo client (issue #19: pack + both eras)" python3 examples/demo_client.py
+    step "tutorial smoke (docs/TUTORIAL.md core path)" python3 tools/tutorial_smoke.py
 else
     RESULTS+=("SKIP  dogfood (python3 not found)")
 fi
