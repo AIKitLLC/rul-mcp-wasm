@@ -58,6 +58,12 @@
 //! length-prefixed frames, no JSON in the hot path. SEARCH stays on
 //! this JSON lane.
 //!
+//! The Streamable HTTP transport for the modern era (issue #10,
+//! ADR-008) lives in [`http`]: a POST-only stateless endpoint that
+//! runs the transport checks (protocol-version header, routing
+//! headers, Origin) and then delegates the body verbatim to
+//! `handle_line` — the handler is shared, never forked.
+//!
 //! Result shaping is era-aware: modern results carry
 //! `io.modelcontextprotocol/serverInfo` in `_meta` and
 //! `resultType: "complete"`; legacy results (after `initialize`) keep
@@ -80,6 +86,7 @@
 //! lives in `mcp/tests/adversarial.rs`.
 
 pub mod binary;
+pub mod http;
 
 use rul_mcp_host::Host;
 use serde_json::{json, Value};

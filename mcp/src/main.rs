@@ -1,6 +1,14 @@
 //! Stdio shell for the rul-mcp-wasm MCP server.
 //!
-//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>] [--binary-listen <addr>]`
+//! Usage: `rul-mcp-wasm [--guest <path-to-rul_mcp_guest.wasm>] [--enable-register] [--registry-file <path>] [--binary-listen <addr>] [--http-listen <addr>]`
+//!
+//! `--http-listen 127.0.0.1:<port>` runs the process as the
+//! Streamable HTTP transport (issue #10, ADR-008) instead of the
+//! stdio server: a POST-only stateless endpoint at `/mcp` for the
+//! 2026-07-28 era. Loopback only for now — the transport has no
+//! auth until issue #11 lands, so a non-loopback bind is refused at
+//! startup, exactly like the binary lane. Port 0 picks an ephemeral
+//! port; the bound address is printed to stderr.
 //!
 //! `--binary-listen 127.0.0.1:<port>` runs the process as the binary
 //! turbo lane instead of the stdio JSON-RPC server (issue #8,
@@ -50,7 +58,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rul_mcp_host::Host;
-use rul_mcp_wasm::binary;
+use rul_mcp_wasm::{binary, http};
 use rul_mcp_wasm::{
     invalid_utf8_response, oversized_line_response, register_samples, Server,
     MAX_REQUEST_LINE_BYTES,
@@ -173,6 +181,18 @@ fn binary_listen_addr() -> Option<String> {
     None
 }
 
+fn http_listen_addr() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--http-listen" {
+            if let Some(p) = args.next() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 /// Load the guest and seed the registry (samples, or the
 /// `--registry-file` snapshot) — shared by the stdio mode and the
 /// binary-lane mode so both channels serve the same registry shape.
@@ -218,6 +238,26 @@ fn run() -> Result<(), String> {
         let bound = listener.local_addr().map_err(|e| e.to_string())?;
         eprintln!("rul-mcp-wasm binary lane listening on {bound}");
         return binary::serve(host, listener).map_err(|e| e.to_string());
+    }
+    if let Some(addr) = http_listen_addr() {
+        // Streamable HTTP mode (issue #10, ADR-008): loopback only
+        // until issue #11 adds auth — an unauthenticated EXECUTE
+        // endpoint must not be reachable off this machine.
+        let addr: std::net::SocketAddr = addr
+            .parse()
+            .map_err(|e| format!("--http-listen: invalid socket address: {e}"))?;
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "--http-listen: refusing non-loopback address {addr} (the HTTP transport has no auth until issue #11; loopback only)"
+            ));
+        }
+        let host = build_host()?;
+        let mut server = Server::new(host);
+        server.set_registration_enabled(registration_enabled());
+        let listener = std::net::TcpListener::bind(addr).map_err(|e| e.to_string())?;
+        let bound = listener.local_addr().map_err(|e| e.to_string())?;
+        eprintln!("rul-mcp-wasm http transport listening on {bound}");
+        return http::serve(server, listener).map_err(|e| e.to_string());
     }
     let host = build_host()?;
     let mut server = Server::new(host);

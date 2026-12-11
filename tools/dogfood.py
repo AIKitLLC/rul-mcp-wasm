@@ -32,6 +32,13 @@ JSON-RPC on its stdin/stdout, and checks:
      frame format independently, asserts exact-equality against
      native computation, and checks a malformed frame is rejected
      without killing the channel.
+  9. Streamable HTTP transport (issue #10 / ADR-008): an instance
+     started with `--http-listen` serves the modern era at
+     `POST /mcp`; this client drives discover -> search -> execute
+     over real HTTP (exact-equality), and checks the transport
+     rejections (missing protocol-version header, unsupported
+     version -> -32022, evil Origin -> 403, GET -> 405).
+
   8. Batch execute (issue #9): `functions.execute_batch` with a
      mixed batch (valid + unknown fn_id + bad frame + valid) returns
      per-item outcomes in request order, valid items exact against
@@ -505,6 +512,118 @@ def main():
             f"got {result}",
         )
         sock.close()
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+    # --- 9. Streamable HTTP transport (issue #10 / ADR-008): a
+    # server process in --http-listen mode, driven over real HTTP
+    # with Python's http.client (an independent client of the
+    # transport; the JSON-RPC handler is the server's shared one).
+    print("dogfood: streamable HTTP transport (--http-listen, POST /mcp)")
+    import http.client
+
+    proc = subprocess.Popen(
+        [server, "--guest", guest, "--http-listen", "127.0.0.1:0"],
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        banner = proc.stderr.readline()
+        check(
+            "http transport banner announces the bound address",
+            "http transport listening on 127.0.0.1:" in banner,
+            f"got {banner!r}",
+        )
+        port = int(banner.rsplit(":", 1)[1].strip())
+
+        def http_post(req, extra_headers=None, version="2026-07-28"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            headers = {"Content-Type": "application/json"}
+            if version is not None:
+                headers["MCP-Protocol-Version"] = version
+            headers.update(extra_headers or {})
+            conn.request("POST", "/mcp", json.dumps(req), headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode()
+            conn.close()
+            return resp.status, resp, json.loads(raw) if raw else None
+
+        status, resp, body = http_post(
+            {"jsonrpc": "2.0", "id": 1, "method": "server/discover",
+             "params": {"_meta": MODERN_META}}
+        )
+        check(
+            "http discover advertises both versions, no session id minted",
+            status == 200
+            and body["result"]["supportedVersions"] == ["2026-07-28", "2025-06-18"]
+            and resp.getheader("Mcp-Session-Id") is None,
+            f"got status={status} body={body}",
+        )
+        status, _, body = http_post(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"_meta": MODERN_META, "name": "functions.search",
+                        "arguments": {"query": "weighted dot product", "k": 3}}}
+        )
+        payload = tool_payload(body)
+        fn_id = payload["results"][0]["fn_id"]
+        check(
+            "http search finds weighted_sum at top-1",
+            status == 200 and payload["results"][0]["name"] == "weighted_sum",
+            f"got status={status} payload={payload}",
+        )
+        w_inputs = [1, 2, 3, 4, 5, 6, 7, 8, 0.5, 1.0, 1.5, 2.0, 0.5, 1.0, 1.5, 2.0]
+        status, _, body = http_post(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"_meta": MODERN_META, "name": "functions.execute",
+                        "arguments": {"fn_id": fn_id, "inputs": w_inputs}}}
+        )
+        payload = tool_payload(body)
+        expected = sum(a * b for a, b in zip(w_inputs[:8], w_inputs[8:]))
+        check(
+            "http execute weighted_sum exact-equality (native 50.0)",
+            status == 200 and payload["result"] == expected == 50.0,
+            f"got status={status} payload={payload}",
+        )
+        # Transport rejections.
+        status, _, body = http_post(
+            {"jsonrpc": "2.0", "id": 4, "method": "server/discover",
+             "params": {"_meta": MODERN_META}},
+            version=None,
+        )
+        check(
+            "http missing MCP-Protocol-Version header -> 400",
+            status == 400,
+            f"got status={status} body={body}",
+        )
+        bad_meta = dict(MODERN_META)
+        bad_meta["io.modelcontextprotocol/protocolVersion"] = "1999-01-01"
+        status, _, body = http_post(
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/list",
+             "params": {"_meta": bad_meta}},
+            version="1999-01-01",
+        )
+        check(
+            "http unsupported version -> 400 with -32022",
+            status == 400 and body["error"]["code"] == -32022,
+            f"got status={status} body={body}",
+        )
+        status, _, body = http_post(
+            {"jsonrpc": "2.0", "id": 6, "method": "server/discover",
+             "params": {"_meta": MODERN_META}},
+            extra_headers={"Origin": "https://evil.example.com"},
+        )
+        check(
+            "http non-loopback Origin -> 403",
+            status == 403,
+            f"got status={status} body={body}",
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/mcp")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        check("http GET -> 405 (POST-only)", resp.status == 405, f"got {resp.status}")
     finally:
         proc.kill()
         proc.wait(timeout=10)
