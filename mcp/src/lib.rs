@@ -1213,7 +1213,7 @@ fn tools_list(registration_enabled: bool) -> Value {
                     "name": {"type": "string", "description": "Function name (searchable)."},
                     "description": {"type": "string", "description": "What the program computes (searchable)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Search tags."},
-                    "source": {"type": "string", "description": "The .rls program source text."}
+                    "source": {"type": "string", "description": "The .rul program source text."}
                 },
                 "required": ["name", "source"]
             }
@@ -1323,7 +1323,7 @@ output $s
 
 /// One function entry of a function pack (issue #19): exactly the
 /// fields runtime registration takes — name, description, tags and
-/// the `.rls` source — so a pack function goes through the guest's
+/// the `.rul` source — so a pack function goes through the guest's
 /// same verify-once + CAP_NONE admission path as every other
 /// registration. Nothing in a pack is trusted: admission is the gate.
 #[derive(Clone, Debug, PartialEq)]

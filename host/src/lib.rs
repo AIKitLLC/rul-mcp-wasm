@@ -4,7 +4,7 @@
 //!
 //! - the WASM runtime (wasmtime, JIT) and the instantiated rul guest,
 //! - the function registry: `fn_id: u32` -> metadata (name, description,
-//!   tags, `.rls` source, expected frame length),
+//!   tags, `.rul` source, expected frame length),
 //! - **SEARCH**: a deterministic two-signal lexical ranker over name +
 //!   description + tags + source tokens — exact token match first,
 //!   lexical-hashing embedding cosine as tiebreak, exact nearest-k.
@@ -77,12 +77,15 @@ use wasmtime::{Config, Engine, Memory, Module, ResourceLimiter, Store, TypedFunc
 
 /// Embedding dimension for the lexical-hashing SEARCH index.
 pub const EMBED_DIM: usize = 128;
-/// Fuel granted to one guest register call. Fuel is set (not topped
-/// up) before every register/execute call — the same refill policy as
-/// the wasmi build. Fuel UNITS are runtime-defined and not comparable
-/// across runtimes (wasmtime ≈ 1 unit per executed instruction);
-/// 500M was re-validated against the wasmtime build by the test suite
-/// and the 1,000-function bench registration (ADR-003).
+/// Fuel granted to guest instantiation and to one guest register (or
+/// unregister) call. Fuel is set (not topped up) on the fresh store
+/// before `Instance::new` (wasmtime with `consume_fuel(true)` starts
+/// stores at 0 fuel) and reset before every register/unregister/execute
+/// call — the same refill policy as the wasmi build. Fuel UNITS are
+/// runtime-defined and not comparable across runtimes (wasmtime ≈ 1
+/// unit per executed instruction); 500M was re-validated against the
+/// wasmtime build by the test suite and the 1,000-function bench
+/// registration (ADR-003).
 pub const REGISTER_FUEL: u64 = 500_000_000;
 /// Fuel granted to one guest execute call.
 pub const EXECUTE_FUEL: u64 = 500_000_000;
@@ -154,7 +157,7 @@ impl std::error::Error for HostError {}
 
 /// One named input arena of a program (issue #12, ADR-010). Arena
 /// names are derived from the program's arena declarations in
-/// order — `arena0`, `arena1`, ... — because the `.rls` arena syntax
+/// order — `arena0`, `arena1`, ... — because the `.rul` arena syntax
 /// (`arena <idx> len=<n> lane=...`) carries an index, not a name.
 /// Frame v2 clients address columns by these names; the flat v1
 /// frame is the concatenation of the arenas in this order.
@@ -165,7 +168,7 @@ pub struct ArenaMeta {
     pub len: usize,
 }
 
-/// Parse the arena layout out of a `.rls` source: one `ArenaMeta`
+/// Parse the arena layout out of a `.rul` source: one `ArenaMeta`
 /// per `arena <idx> len=<n>` declaration, ordered by arena index.
 /// A source with no parseable arena lines yields an empty layout
 /// (the guest's verifier is the authority on program validity; this
@@ -359,7 +362,7 @@ impl Guest {
             .map_err(runtime_error)?;
         if code != 0 {
             let reason = match code {
-                1 => "assemble error (invalid .rls source)",
+                1 => "assemble error (invalid .rul source)",
                 2 => "capability rejected (program is not CAP_NONE / carries FFI)",
                 3 => "verifier rejected the program",
                 4 => "fn_id already registered in guest",
@@ -508,6 +511,9 @@ impl Host {
             },
         );
         store.limiter(|state| &mut state.limits);
+        // Fuel-metered stores start with 0 fuel; budget instantiation
+        // with REGISTER_FUEL before Instance::new so any module init
+        // work runs inside the bounded fuel envelope.
         store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
         let instance = wasmtime::Instance::new(&mut store, module, &[]).map_err(runtime_error)?;
         let memory = instance
@@ -685,8 +691,8 @@ impl Host {
     }
 
     /// Register a function: EVERY pool guest assembles +
-    /// capability-gates + verifies the `.rls` source (verify-once,
-    /// replicated — issue #16). Only when every guest has admitted
+    /// capability-gates + verifies the `.rul` source (verify-once via
+    /// `VerifiedProgram`, replicated — issue #16). Only when every guest has admitted
     /// the program does the host assign the `fn_id`, index the
     /// metadata for SEARCH and bump the registry version, all under
     /// the registry WRITE lock — so no concurrent call can observe a

@@ -64,7 +64,7 @@ pinned by `mcp/tests/examples_pack.rs`):
 - `format` must be the integer `1`; `name` must be non-empty;
   `functions` must be a non-empty array.
 - Each function needs a non-empty `name`, a `description`, and a
-  non-empty `source` (the `.rls` program text). `tags` is an
+  non-empty `source` (the `.rul` program text). `tags` is an
   optional array of strings (used by SEARCH).
 - Function names must be unique inside one pack.
 - A pack is **not trusted**: every program goes through the

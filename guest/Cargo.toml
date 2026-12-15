@@ -9,11 +9,11 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-# Vendored rul library (vendor/rul), pinned at AIKitLLC/rul fork commit
-# b5a7353cf93a54f58b8c9de93813b78d03fe97ce (branch ci/wasm-verify),
-# which includes PR #74 (commit 9e8b92a) making the rul library compile
-# for wasm32-unknown-unknown. Pristine upstream rul does NOT compile
-# for wasm32 (Tier-0 OS surface in engine.rs). The repo is
-# self-contained: no path outside this tree is referenced.
+# Vendored rul library (vendor/rul), pinned at upstream Rul v1.3.1 GA
+# (commit 1ea5e16257e304383fa7b3463037b6bde48da723, tag v1.3.1), which
+# includes upstream wasm32-unknown-unknown library support (PR #74),
+# .rul + .rl standardization, and the immutable VerifiedProgram
+# verify-once handle (PR #93/#97). The repo is self-contained: no path
+# outside this tree is referenced.
 # See vendor/PROVENANCE.md and docs/ADR-003.md.
 rul = { path = "../vendor/rul" }

@@ -25,7 +25,7 @@ natively.
 
 New here? [docs/TUTORIAL.md](docs/TUTORIAL.md) walks the whole
 path step by step — build, demo, your first hand-written pack.
-Full reasoning, the runtime tradeoff and the verify-once caveat:
+Full reasoning and the Slice-1 architecture baseline:
 [docs/ADR-001.md](docs/ADR-001.md).
 Measured dispatch/search numbers: [docs/BENCH.md](docs/BENCH.md).
 Protocol eras and the stateless upgrade (Slice 2):
@@ -56,9 +56,11 @@ Runtime swap to wasmtime + the vendored, pinned rul dependency
   (`MAX_BATCH_CALLS`); running one costs O(total frame elements).
 
 Registration goes through one admission path, host or client: the
-guest assembles the `.rls` source, rejects anything that is not
-**CAP_NONE** (or carries FFI imports), verifies it with rul's
-`verify_program` **once**, and caches it under the assigned `fn_id`.
+guest assembles the `.rul` source, rejects anything that is not
+**CAP_NONE** (or carries FFI imports), verifies and L1-tile-plans it
+**once** via `VerifiedProgram::verify`, and caches the immutable
+`Arc<VerifiedProgram>` under the assigned `fn_id` (`verify_ns == 0`
+on execute).
 The server binary pre-registers three sample functions
 (`sum_values`, `weighted_sum`, `clamp_sum`) at startup.
 
@@ -131,11 +133,12 @@ Legacy flow (initialize-first):
 ## Build & run
 
 The repo is **self-contained**: the rul library is vendored under
-`vendor/rul`, pinned at AIKitLLC/rul fork commit
-`b5a7353cf93a54f58b8c9de93813b78d03fe97ce` (branch `ci/wasm-verify`,
-includes the wasm32 library support of PR #74 — pristine upstream rul
-does not compile for wasm32; see ADR-001 §2, ADR-003 §2 and
-`vendor/PROVENANCE.md`). No checkout outside this tree is needed.
+`vendor/rul`, pinned at upstream Rul v1.3.1 GA commit
+`1ea5e16257e304383fa7b3463037b6bde48da723` (tag `v1.3.1`, including
+upstream `wasm32-unknown-unknown` library support, `.rul` + `.rl`
+standardization, and the immutable `VerifiedProgram` verify-once
+handle; see `vendor/PROVENANCE.md` and ADR-003 §2). No checkout
+outside this tree is needed.
 Prerequisite: a Rust toolchain with the `wasm32-unknown-unknown`
 target installed.
 

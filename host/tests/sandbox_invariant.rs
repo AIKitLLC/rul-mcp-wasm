@@ -33,8 +33,8 @@
 use std::path::PathBuf;
 
 use rul::bytecode::CAP_NONE;
+use rul::engine::VerifiedProgram;
 use rul::transpiler::assemble_rul;
-use rul::verifier::verify_program;
 use rul_mcp_host::{Host, HostError};
 
 const SUM_SRC: &str = "\
@@ -137,7 +137,7 @@ fn native_expectation(source: &str) -> Result<(), i32> {
     if program.capability_mask != CAP_NONE || !program.ffi_meta.is_empty() {
         return Err(2);
     }
-    if verify_program(&program).is_err() {
+    if VerifiedProgram::verify(program).is_err() {
         return Err(3);
     }
     Ok(())
