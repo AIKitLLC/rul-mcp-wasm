@@ -3,9 +3,11 @@
 //! The guest owns NO transport and NO registry metadata. It does exactly
 //! two things, both inside the WASM sandbox:
 //!
-//! 1. **Register** a rul program (`.rls` source text) under a numeric
-//!    `fn_id`: assemble -> capability gate -> `verify_program` -> cache.
-//!    Verification happens ONCE, here, at register time (verify-once).
+//! 1. **Register** a rul program (`.rul` source text) under a numeric
+//!    `fn_id`: `assemble_rul` -> capability gate ->
+//!    `VerifiedProgram::verify` -> cache as `Arc<VerifiedProgram>`.
+//!    Verification and L1-tile planning happen ONCE, here, at register
+//!    time (`verify_ns == 0` on execute).
 //! 2. **Execute** a cached program by `fn_id` over a flat little-endian
 //!    f64 frame, returning its single scalar output.
 //!
@@ -18,7 +20,7 @@
 //!   refuses the growth — deliberately NOT a trap, so no guest lock is
 //!   ever held across one (see `ALLOC_REFUSED`).
 //! - `guest_register(fn_id, len) -> i32`: scratch holds `len` bytes of
-//!   UTF-8 `.rls` source. Returns 0 on success, else:
+//!   UTF-8 `.rul` source. Returns 0 on success, else:
 //!   1 = assemble error, 2 = capability rejected (declared mask is not
 //!   `CAP_NONE`, or the program carries FFI imports), 3 = verifier
 //!   rejected the program, 4 = `fn_id` already registered.
@@ -85,9 +87,11 @@ pub extern "C" fn guest_alloc(len: u32) -> u32 {
     scratch.as_mut_ptr() as u32
 }
 
-/// Register the `.rls` source in the scratch buffer under `fn_id`.
-/// Verify-once: assembly, the CAP_NONE gate and `verify_program` all run
-/// here; execute never re-checks them at our layer.
+/// Register the `.rul` source in the scratch buffer under `fn_id`.
+/// Verify-once (Rul v1.3.1 GA): `assemble_rul`, the CAP_NONE gate, and
+/// `VerifiedProgram::verify` (including L1-tile planning) all run once
+/// here; `guest_execute` runs `VerifiedProgram::execute_tier2` with
+/// zero per-call re-verification (`verify_ns == 0`).
 #[no_mangle]
 pub extern "C" fn guest_register(fn_id: u32, len: u32) -> i32 {
     let source = {
@@ -121,13 +125,13 @@ pub extern "C" fn guest_register(fn_id: u32, len: u32) -> i32 {
 /// Trap survival (issue #3): NO guest lock is held while the program
 /// runs. A wasm trap (fuel exhaustion, memory refusal inside the
 /// engine) aborts the call without dropping Mutex guards, so holding
-/// PROGRAMS across `execute_tier2_fused` would leave it locked forever
-/// and poison the whole guest — every later register/execute would
-/// panic on the contended lock. Instead the program is CLONED out of
-/// the cache and the guard dropped before execution. The clone costs
-/// O(program size) per execute; programs are small bytecode (the frame
-/// and arena data dominate real work), and it buys a store that
-/// survives any trap the sandbox can produce.
+/// PROGRAMS across `verified.execute_tier2` would leave it locked
+/// forever and poison the whole guest — every later register/execute
+/// would panic on the contended lock. Instead the cached
+/// `Arc<VerifiedProgram>` handle is refcount-cloned (`Arc::clone`,
+/// O(1)) out of the map and the guard dropped before execution, giving
+/// a store that survives any trap the sandbox can produce without
+/// copying program bytecode.
 #[no_mangle]
 pub extern "C" fn guest_execute(fn_id: u32, len: u32) -> f64 {
     set_last_error(0);

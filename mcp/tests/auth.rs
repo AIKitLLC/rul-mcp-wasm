@@ -116,7 +116,7 @@ fn raw(
     }
 }
 
-/// A valid .rls program (same shape as the registration suite's).
+/// A valid .rul program (same shape as the registration suite's).
 const DOUBLE_SRC: &str = "\
 cap 0x0
 arena 0 len=8 lane=f64x8

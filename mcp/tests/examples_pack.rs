@@ -22,7 +22,7 @@
 
 use std::path::PathBuf;
 
-use rul::engine::{execute_tier2_fused, RuntimeValue};
+use rul::engine::{execute_tier2_fused, RuntimeValue, VerifiedProgram};
 use rul::transpiler::assemble_rul;
 use rul::verifier::verify_program;
 use rul_mcp_host::Host;
@@ -51,7 +51,9 @@ fn load_host() -> Host {
     Host::load_guest_file(&path).expect("load guest")
 }
 
-/// Native oracle: assemble + verify + Tier-2 fused execute, natively.
+/// Native oracle: assemble + verify + Tier-2 fused execute, AND
+/// `VerifiedProgram::verify` -> `execute_tier2` parity (`verify_ns == 0`),
+/// natively.
 fn native_result(source: &str, frame: &[f64]) -> f64 {
     let prog = assemble_rul(source).expect("assemble");
     verify_program(&prog).expect("verify");
@@ -64,10 +66,28 @@ fn native_result(source: &str, frame: &[f64]) -> f64 {
     }
     assert_eq!(offset, frame.len(), "frame must cover all arenas");
     let report = execute_tier2_fused(&prog, &inputs).expect("native execute");
-    match report.output {
+    let fused_val = match report.output {
         RuntimeValue::Scalar(v) => v,
         other => panic!("expected scalar output, got {other:?}"),
-    }
+    };
+    let verified = VerifiedProgram::verify(prog).expect("VerifiedProgram::verify");
+    let verified_report = verified
+        .execute_tier2(&inputs)
+        .expect("native VerifiedProgram execute_tier2");
+    assert_eq!(
+        verified_report.telemetry.verify_ns, 0,
+        "VerifiedProgram::execute_tier2 must not re-verify on execute"
+    );
+    let verified_val = match verified_report.output {
+        RuntimeValue::Scalar(v) => v,
+        other => panic!("expected scalar output from VerifiedProgram, got {other:?}"),
+    };
+    assert_eq!(
+        verified_val.to_bits(),
+        fused_val.to_bits(),
+        "VerifiedProgram::execute_tier2 diverged from execute_tier2_fused"
+    );
+    verified_val
 }
 
 /// The demo window the demo client and README use.
@@ -230,7 +250,7 @@ fn register_pack_names_the_function_the_guest_rejects() {
     // the guest admission gate rejects, and the error names it.
     let pack = parse_pack(
         r#"{"format": 1, "name": "bad-pack", "functions": [
-            {"name": "not_a_program", "description": "d", "source": "this is not rls at all\n"}
+            {"name": "not_a_program", "description": "d", "source": "this is not rul at all\n"}
         ]}"#,
     )
     .expect("structurally valid pack parses");

@@ -22,7 +22,7 @@ re-verification inside `guest_execute`.
 
 ### What was copied (and what was not)
 
-Copied from the fork checkout at the pinned commit:
+Copied from upstream rul at the pinned commit:
 
 - `src/` — the full library source tree, **except** `src/bin/`
   (the `rul` / `rul-bench` / `rul-mcp` binaries are not vendored;
@@ -47,7 +47,7 @@ provenance file, which lives OUTSIDE the crate directory.
 
 ### Refresh procedure (moving to a newer rul rev)
 
-1. Check out the desired commit in a rul fork clone; record the full
+1. Check out the desired commit in an upstream rul clone; record the full
    hash (`git rev-parse HEAD`) and branch.
 2. Delete `vendor/rul/` and re-copy exactly the set listed above
    from the new checkout; restore the trimmed `Cargo.toml` (keep the

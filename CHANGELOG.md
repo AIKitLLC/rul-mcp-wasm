@@ -19,8 +19,8 @@ prepared in-repo and awaits the owner's GO to tag and publish.
   meta-tools — `functions.search` (SEARCH) and `functions.execute`
   (EXECUTE) — where rul programs run inside a WebAssembly guest under
   wasmtime, not natively. Vendored rul pinned at
-  `b5a7353cf93a54f58b8c9de93813b78d03fe97ce` (crate 1.2.0, fork branch
-  `ci/wasm-verify`; see `vendor/PROVENANCE.md`). Architecture:
+  `1ea5e16257e304383fa7b3463037b6bde48da723` (`rul 1.3.1` GA, upstream
+  `main` / tag `v1.3.1`; see `vendor/PROVENANCE.md`). Architecture:
   ADR-001 (standalone repo), ADR-003 (wasmtime runtime swap).
 - **Dual-era protocol (Slice 2, ADR-002).** Modern stateless revision
   2026-07-28 (`server/discover`, per-request `_meta`, `serverInfo` in
@@ -66,6 +66,13 @@ prepared in-repo and awaits the owner's GO to tag and publish.
 - **Concurrent EXECUTE (issue #16, ADR-011).** Guest instance pool —
   N guests, shared registry `RwLock`, replicated admission,
   thread-safe Host API, threaded HTTP/binary transports.
+- **Rul v1.3.1 GA & true verify-once execution (issue #14, PR #23).**
+  Refreshed vendored rul to official upstream `v1.3.1` GA
+  (`1ea5e16257e304383fa7b3463037b6bde48da723`), adopted
+  `Arc<VerifiedProgram>` in `guest_register` / `guest_execute`
+  (`verify_ns == 0` on execute with O(1) handle clone for trap
+  survival), budgeted guest instantiation inside `REGISTER_FUEL`, and
+  standardized `.rul` terminology across the workspace.
 - **Gate-as-tooling.** `tools/verify.sh` (one-command gate),
   `tools/dogfood.py` (the real server driven over stdio as an MCP
   client, exact-equality vs native), `tools/bench_gate.py` (medians
@@ -74,8 +81,5 @@ prepared in-repo and awaits the owner's GO to tag and publish.
 
 ### Known limitations
 
-- Execute re-verifies the program inside rul on every call; the
-  upstream verify-once API is tracked in issue #14 and lands when
-  upstream rul ships it.
 - Prebuilt artifacts are linux/x86_64 only (the CI matrix makes other
   targets cheap to add later).
