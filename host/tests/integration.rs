@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use rul::engine::{execute_tier2_fused, RuntimeValue};
-use rul::transpiler::assemble_rls;
+use rul::transpiler::assemble_rul;
 use rul::verifier::verify_program;
 use rul_mcp_host::{Host, HostError};
 
@@ -72,7 +72,7 @@ fn load_host() -> Host {
 
 /// Native oracle: assemble + verify + Tier-2 fused execute, natively.
 fn native_result(source: &str, frame: &[f64]) -> f64 {
-    let prog = assemble_rls(source).expect("assemble");
+    let prog = assemble_rul(source).expect("assemble");
     verify_program(&prog).expect("verify");
     let mut inputs: Vec<&[f64]> = Vec::new();
     let mut offset = 0usize;

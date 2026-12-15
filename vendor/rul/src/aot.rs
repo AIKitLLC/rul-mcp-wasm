@@ -1917,10 +1917,6 @@ const HOME_CONST_U8: u8 = 7;
 const HOME_CONST_F64: u8 = 8;
 
 pub(crate) const FLAG_SCOPE_HAS_RESULT: u8 = 0x10;
-const FLAG_BRANCH_FUSE_DIRECT: u8 = 0x20;
-const FLAG_BRANCH_FUSE_INV: u8 = 0x40;
-const FLAG_FUSED_BY_NEXT1: u8 = 0x80;
-const FLAG_FUSED_BY_NEXT2: u8 = 0x08;
 
 #[inline]
 const fn encode_elem(elem: ElemType) -> u8 {
@@ -2180,9 +2176,13 @@ enum RuntimeStubKind {
     SysWrite = 12,
     SysSetsockopt = 13,
     ExitOob71 = 14,
+    BulkCopyRegU8 = 15,
+    BulkCopyConstRegU8 = 16,
+    BulkEqRegU8 = 17,
+    BulkEqConstRegU8 = 18,
 }
 
-const RUNTIME_STUB_COUNT: usize = 15;
+const RUNTIME_STUB_COUNT: usize = 19;
 
 struct AotPatchLists {
     call_patches: Vec<(usize, usize)>,
@@ -2191,6 +2191,7 @@ struct AotPatchLists {
     worker_trampoline_patches: Vec<usize>,
     stub_patches: Vec<(usize, RuntimeStubKind)>,
     got_patches: Vec<(usize, u16)>,
+    shared_pool_patches: Vec<usize>,
 }
 
 fn emit_call_runtime_stub(out: &mut Vec<u8>, patches: &mut AotPatchLists, kind: RuntimeStubKind) {
@@ -2324,6 +2325,9 @@ pub(crate) struct ScUnitScratch {
     needs_path_scratch: bool,
     needs_vfd_table: bool,
     pub(crate) nodes: Vec<ScNodeInfo>,
+    pub(crate) fused_branch_cmp: Vec<u32>,
+    pub(crate) fused_branch_not: Vec<u32>,
+    pub(crate) fused_into_branch: Vec<u32>,
     pub(crate) barrier_positions: Vec<u32>,
     pub(crate) has_any_loop: bool,
     local_get_head: [u32; 64],
@@ -2348,6 +2352,9 @@ impl ScUnitScratch {
             needs_path_scratch: flags.needs_path_scratch,
             needs_vfd_table: flags.needs_vfd_table,
             nodes: Vec::new(),
+            fused_branch_cmp: Vec::new(),
+            fused_branch_not: Vec::new(),
+            fused_into_branch: Vec::new(),
             barrier_positions: Vec::new(),
             has_any_loop: false,
             local_get_head: [u32::MAX; 64],
@@ -2375,6 +2382,12 @@ impl ScUnitScratch {
     fn reset_for_unit(&mut self, len: usize) {
         self.nodes.clear();
         self.nodes.resize(len, ScNodeInfo::DEFAULT);
+        self.fused_branch_cmp.clear();
+        self.fused_branch_cmp.resize(len, u32::MAX);
+        self.fused_branch_not.clear();
+        self.fused_branch_not.resize(len, u32::MAX);
+        self.fused_into_branch.clear();
+        self.fused_into_branch.resize(len, u32::MAX);
         self.barrier_positions.clear();
         self.has_any_loop = false;
         self.local_get_head = [u32::MAX; 64];
@@ -2489,35 +2502,33 @@ impl ScUnitScratch {
 
     #[inline]
     pub(crate) fn is_branch_fused(&self, branch_idx: usize) -> Option<(usize, bool)> {
-        let flags = self.nodes.get(branch_idx)?.elem_flags;
-        if (flags & FLAG_BRANCH_FUSE_DIRECT) != 0 {
-            let c = branch_idx.checked_sub(1)?;
-            if self.nodes.get(c)?.use_count() == 1 {
-                return Some((c, false));
-            }
-        } else if (flags & FLAG_BRANCH_FUSE_INV) != 0 {
-            let c = branch_idx.checked_sub(2)?;
-            if self.nodes.get(c)?.use_count() == 1
-                && self.nodes.get(c.saturating_add(1))?.use_count() == 1
-            {
-                return Some((c, true));
+        let c_raw = *self.fused_branch_cmp.get(branch_idx)?;
+        if c_raw == u32::MAX {
+            return None;
+        }
+        let c_idx = c_raw as usize;
+        if self.nodes.get(c_idx)?.use_count() != 1 {
+            return None;
+        }
+        let not_raw = *self.fused_branch_not.get(branch_idx)?;
+        if not_raw == u32::MAX {
+            Some((c_idx, false))
+        } else {
+            let not_idx = not_raw as usize;
+            if self.nodes.get(not_idx)?.use_count() == 1 {
+                Some((c_idx, true))
+            } else {
+                None
             }
         }
-        None
     }
 
     #[inline]
     pub(crate) fn is_node_fused_out(&self, idx: usize) -> bool {
-        let Some(info) = self.nodes.get(idx) else {
+        let Some(&b_raw) = self.fused_into_branch.get(idx) else {
             return false;
         };
-        if (info.elem_flags & FLAG_FUSED_BY_NEXT1) != 0 {
-            self.is_branch_fused(idx.saturating_add(1)).is_some()
-        } else if (info.elem_flags & FLAG_FUSED_BY_NEXT2) != 0 {
-            self.is_branch_fused(idx.saturating_add(2)).is_some()
-        } else {
-            false
-        }
+        b_raw != u32::MAX && self.is_branch_fused(b_raw as usize).is_some()
     }
 }
 
@@ -3218,6 +3229,991 @@ fn emit_move_home_to_home(code: &mut Vec<u8>, dst: ScHome, src: ScHome, spill_ba
                 }
             }
         }
+    }
+}
+
+/// Loop-invariant scalar `I64` operand resolved at `Opcode::Loop` entry for bulk `u8x1` lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BulkLoopVal {
+    /// Zero offset (index is the induction variable `i` directly).
+    Zero,
+    /// Constant `I64` literal.
+    ConstI64(i64),
+    /// Value held in local slot `slot` (`!= i_slot`).
+    Local(usize),
+    /// Value of an SSA node defined strictly before the `Loop` header.
+    PreNode(usize),
+}
+
+/// Source byte storage for a recognized bulk `u8x1` copy or equality loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BulkByteSrc {
+    /// Growable `U8` region slot `0..64`.
+    Region(usize),
+    /// Read-only `const_data` segment `seg_id`.
+    ConstData(usize),
+}
+
+/// Recognized canonical bounded `u8x1` bulk loop kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BulkU8LoopKind {
+    /// Byte copy: `dst[dst_base + i] = src[src_base + i]` for `i in i_init..limit`.
+    Copy {
+        src: BulkByteSrc,
+        src_base: BulkLoopVal,
+        dst_slot: usize,
+        dst_base: BulkLoopVal,
+    },
+    /// Byte equality scan: `if src_a[a_base + i] != src_b[b_base + i] { <exit> }` for `i in i_init..limit`.
+    Eq {
+        src_a: BulkByteSrc,
+        a_base: BulkLoopVal,
+        src_b: BulkByteSrc,
+        b_base: BulkLoopVal,
+    },
+}
+
+/// Metadata extracted in $O(1)$ per loop for a canonical `u8x1` bulk copy or equality loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BulkU8LoopInfo {
+    /// Local slot holding the `I64` loop induction counter `i`.
+    pub(crate) i_slot: usize,
+    /// Exclusive upper bound `limit` (`i < limit`).
+    pub(crate) limit: BulkLoopVal,
+    /// Optional static `LoopBound` (`bound_hi`) attached to the `Loop` header.
+    pub(crate) loop_bound: Option<u32>,
+    /// Recognized copy or equality kernel.
+    pub(crate) kind: BulkU8LoopKind,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "O(1) canonical bulk u8x1 loop idiom detector shared by x86_64 and AArch64 AOT backends"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive structural matcher for canonical copy and equality u8x1 loop idioms"
+)]
+pub(crate) fn detect_bulk_u8_loop(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    program: &RulProgram,
+    tables: &AotDispatchTables,
+    cur_sig: Option<FuncSigInfo>,
+    loop_idx: usize,
+    end_idx: usize,
+) -> Option<BulkU8LoopInfo> {
+    // Strictly O(1) per loop: canonical copy/eq loops are tiny (<= 40 nodes).
+    if end_idx <= loop_idx.saturating_add(5) || end_idx.saturating_sub(loop_idx) > 40 {
+        return None;
+    }
+    let loop_frame = unit_nodes.get(loop_idx)?;
+    let loop_bound = if loop_frame.proof_idx > 0 {
+        let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+        let (proof_base, window_len) = cur_sig
+            .and_then(|s| {
+                tables
+                    .func_proof_windows
+                    .get(usize::from(s.func_id))
+                    .copied()
+            })
+            .unwrap_or((0, proof_count.min(255)));
+        let proof_table_idx = resolve_func_proof_table_index(
+            proof_base,
+            window_len,
+            proof_count,
+            loop_frame.proof_idx,
+        )?;
+        let proof = program.proofs.get(proof_table_idx)?;
+        Some(proof.bound_hi)
+    } else {
+        None
+    };
+
+    // Tail must end with `LocalSet(i_slot, next)` followed by `Br(0)` right before `End`.
+    let br_frame = unit_nodes.get(end_idx - 1)?;
+    if br_frame.opcode != Opcode::Br || br_frame.in_a != 0 {
+        return None;
+    }
+    let lset_idx = end_idx - 2;
+    let lset_frame = unit_nodes.get(lset_idx)?;
+    if lset_frame.opcode != Opcode::LocalSet {
+        return None;
+    }
+    let i_slot = lset_frame.in_a as usize;
+    if i_slot >= 64 {
+        return None;
+    }
+    let next_idx = lset_frame.in_b as usize;
+
+    let is_loop_var = |node_idx: usize| -> bool {
+        node_idx > loop_idx
+            && node_idx < lset_idx
+            && unit_nodes.get(node_idx).is_some_and(|f| {
+                f.opcode == Opcode::LocalGet
+                    && (f.in_a as usize) == i_slot
+                    && scratch.node_elem(node_idx) == ElemType::I64
+            })
+    };
+
+    let resolve_bulk_val = |node_idx: usize| -> Option<BulkLoopVal> {
+        let f = unit_nodes.get(node_idx)?;
+        if scratch.node_elem(node_idx) != ElemType::I64 {
+            return None;
+        }
+        if f.opcode == Opcode::ConstI64 {
+            return Some(BulkLoopVal::ConstI64(f.decode_const_i64()));
+        }
+        if node_idx < loop_idx {
+            return Some(BulkLoopVal::PreNode(node_idx));
+        }
+        if node_idx < lset_idx && f.opcode == Opcode::LocalGet {
+            let slot = f.in_a as usize;
+            if slot < 64 && slot != i_slot {
+                return Some(BulkLoopVal::Local(slot));
+            }
+        }
+        None
+    };
+
+    let resolve_idx_base = |idx_node: usize| -> Option<BulkLoopVal> {
+        if is_loop_var(idx_node) {
+            return Some(BulkLoopVal::Zero);
+        }
+        if idx_node > loop_idx && idx_node < lset_idx {
+            let f = unit_nodes.get(idx_node)?;
+            if f.opcode == Opcode::Add && scratch.node_elem(idx_node) == ElemType::I64 {
+                let a = f.in_a as usize;
+                let b = f.in_b as usize;
+                if is_loop_var(a) {
+                    return resolve_bulk_val(b);
+                }
+                if is_loop_var(b) {
+                    return resolve_bulk_val(a);
+                }
+            }
+        }
+        None
+    };
+
+    // Header: pure `LocalGet`/`ConstI64` -> `CmpLt(i, limit)` -> `MaskNot(cmp)` -> `BrIf(not, 1)`.
+    let mut p = loop_idx + 1;
+    while p < lset_idx {
+        let op = unit_nodes.get(p)?.opcode;
+        if matches!(op, Opcode::LocalGet | Opcode::ConstI64) {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    let cmp_idx = p;
+    let cmp_f = unit_nodes.get(cmp_idx)?;
+    if cmp_f.opcode != Opcode::CmpLt
+        || !is_loop_var(cmp_f.in_a as usize)
+        || scratch.node_elem(cmp_f.in_a as usize) != ElemType::I64
+    {
+        return None;
+    }
+    let limit = resolve_bulk_val(cmp_f.in_b as usize)?;
+
+    p = cmp_idx + 1;
+    while p < lset_idx {
+        let op = unit_nodes.get(p)?.opcode;
+        if matches!(op, Opcode::LocalGet | Opcode::ConstI64) {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    let not_idx = p;
+    let not_f = unit_nodes.get(not_idx)?;
+    if not_f.opcode != Opcode::MaskNot || (not_f.in_a as usize) != cmp_idx {
+        return None;
+    }
+
+    p = not_idx + 1;
+    while p < lset_idx {
+        let op = unit_nodes.get(p)?.opcode;
+        if matches!(op, Opcode::LocalGet | Opcode::ConstI64) {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    let brif_idx = p;
+    let brif_f = unit_nodes.get(brif_idx)?;
+    if brif_f.opcode != Opcode::BrIf || (brif_f.in_a as usize) != not_idx || brif_f.in_b != 1 {
+        return None;
+    }
+
+    // Verify increment `next_idx = Add(i, 1)` (or `Add(1, i)`).
+    if next_idx <= brif_idx || next_idx >= lset_idx {
+        return None;
+    }
+    let next_f = unit_nodes.get(next_idx)?;
+    if next_f.opcode != Opcode::Add || scratch.node_elem(next_idx) != ElemType::I64 {
+        return None;
+    }
+    let is_const_one = |nid: usize| -> bool {
+        unit_nodes
+            .get(nid)
+            .is_some_and(|f| f.opcode == Opcode::ConstI64 && f.decode_const_i64() == 1)
+    };
+    let inc_ok = (is_loop_var(next_f.in_a as usize) && is_const_one(next_f.in_b as usize))
+        || (is_loop_var(next_f.in_b as usize) && is_const_one(next_f.in_a as usize));
+    if !inc_ok {
+        return None;
+    }
+
+    // Classify body `(brif_idx + 1)..lset_idx` into either Copy or Eq idiom.
+    let mut load1: Option<(usize, BulkByteSrc, BulkLoopVal)> = None;
+    let mut load2: Option<(usize, BulkByteSrc, BulkLoopVal)> = None;
+    let mut store: Option<(usize, BulkLoopVal, usize)> = None;
+    let mut cmp_eq_node: Option<(usize, usize, usize)> = None;
+    let mut mask_not_eq: Option<(usize, usize)> = None;
+    let mut if_span: Option<(usize, usize, usize)> = None; // (if_idx, cond_idx, if_end_idx)
+
+    let mut cur = brif_idx + 1;
+    while cur < lset_idx {
+        let f = unit_nodes.get(cur)?;
+        match f.opcode {
+            Opcode::LocalGet | Opcode::ConstI64 | Opcode::Add => {
+                cur += 1;
+            }
+            Opcode::ConstDataLoad => {
+                if f.type_lane.elem != ElemType::U8 {
+                    return None;
+                }
+                let seg_id = f.in_a as usize;
+                let _ = tables.const_segs.get(seg_id)?;
+                let base = resolve_idx_base(f.in_b as usize)?;
+                let entry = (cur, BulkByteSrc::ConstData(seg_id), base);
+                if load1.is_none() {
+                    load1 = Some(entry);
+                } else if load2.is_none() {
+                    load2 = Some(entry);
+                } else {
+                    return None;
+                }
+                cur += 1;
+            }
+            Opcode::RegionLoad => {
+                let slot = f.in_a as usize;
+                let decl = regions.get(slot).and_then(|d| *d)?;
+                if decl.elem != ElemType::U8 {
+                    return None;
+                }
+                let base = resolve_idx_base(f.in_b as usize)?;
+                let entry = (cur, BulkByteSrc::Region(slot), base);
+                if load1.is_none() {
+                    load1 = Some(entry);
+                } else if load2.is_none() {
+                    load2 = Some(entry);
+                } else {
+                    return None;
+                }
+                cur += 1;
+            }
+            Opcode::RegionStore => {
+                if store.is_some() {
+                    return None;
+                }
+                let slot = f.in_a as usize;
+                let decl = regions.get(slot).and_then(|d| *d)?;
+                if decl.elem != ElemType::U8 {
+                    return None;
+                }
+                let (idx_node, val_node) = f.decode_u16_pair();
+                let dst_base = resolve_idx_base(idx_node as usize)?;
+                store = Some((slot, dst_base, val_node as usize));
+                cur += 1;
+            }
+            Opcode::CmpEq => {
+                if cmp_eq_node.is_some() {
+                    return None;
+                }
+                cmp_eq_node = Some((cur, f.in_a as usize, f.in_b as usize));
+                cur += 1;
+            }
+            Opcode::MaskNot => {
+                if mask_not_eq.is_some() {
+                    return None;
+                }
+                mask_not_eq = Some((cur, f.in_a as usize));
+                cur += 1;
+            }
+            Opcode::If => {
+                if if_span.is_some() {
+                    return None;
+                }
+                let if_info = scratch.nodes.get(cur)?;
+                if (if_info.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0 {
+                    return None;
+                }
+                let if_end = if_info.aux as usize;
+                if if_end <= cur || if_end >= lset_idx {
+                    return None;
+                }
+                // Reject empty `If` or `If` with a top-level `Else` branch so equality path has
+                // zero side effects, and require the `If` body to unconditionally exit the
+                // enclosing `Loop`/`Block` on first mismatch (preserving exact `LoopBound` trap
+                // parity when falling back to the scalar loop from a mismatching chunk).
+                if if_end <= cur + 1 {
+                    return None;
+                }
+                let mut inner_depth = 1usize;
+                for k in (cur + 1)..if_end {
+                    let kf = unit_nodes.get(k)?;
+                    match kf.opcode {
+                        Opcode::Block | Opcode::Loop | Opcode::If => {
+                            inner_depth = inner_depth.saturating_add(1);
+                        }
+                        Opcode::End => {
+                            if inner_depth == 0 {
+                                return None;
+                            }
+                            inner_depth = inner_depth.saturating_sub(1);
+                        }
+                        Opcode::Else if inner_depth == 1 => return None,
+                        Opcode::Br => {
+                            let d = kf.in_a as usize;
+                            // Reject branches targeting this `If` (`inner_depth - 1`) or the
+                            // enclosing `Loop` (`inner_depth`) that would continue iterating.
+                            if d == inner_depth.saturating_sub(1) || d == inner_depth {
+                                return None;
+                            }
+                        }
+                        Opcode::BrIf => {
+                            let d = kf.in_b as usize;
+                            if d == inner_depth.saturating_sub(1) || d == inner_depth {
+                                return None;
+                            }
+                        }
+                        Opcode::BrTable => return None,
+                        _ => {}
+                    }
+                }
+                if inner_depth != 1 {
+                    return None;
+                }
+                let last_if_body = unit_nodes.get(if_end - 1)?;
+                let unconditionally_exits_loop = match last_if_body.opcode {
+                    Opcode::Return | Opcode::SysExit => true,
+                    Opcode::Br => last_if_body.in_a >= 2,
+                    _ => false,
+                };
+                if !unconditionally_exits_loop {
+                    return None;
+                }
+                if_span = Some((cur, f.in_a as usize, if_end));
+                cur = if_end + 1;
+            }
+            _ => return None,
+        }
+    }
+
+    // Match Pattern A: Copy (`load1 -> RegionStore`).
+    if let (Some((ld_idx, src, src_base)), None, Some((dst_slot, dst_base, val_node))) =
+        (load1, load2, store)
+    {
+        if cmp_eq_node.is_none() && mask_not_eq.is_none() && if_span.is_none() && val_node == ld_idx
+        {
+            return Some(BulkU8LoopInfo {
+                i_slot,
+                limit,
+                loop_bound,
+                kind: BulkU8LoopKind::Copy {
+                    src,
+                    src_base,
+                    dst_slot,
+                    dst_base,
+                },
+            });
+        }
+    }
+
+    // Match Pattern B: Byte equality (`load1`, `load2`, `CmpEq`, `MaskNot`, `If(!eq) { ... }`).
+    if let (
+        Some((ld_a, src_a, a_base)),
+        Some((ld_b, src_b, b_base)),
+        None,
+        Some((eq_idx, eq_a, eq_b)),
+        Some((neq_idx, neq_in)),
+        Some((_if_idx, if_cond, _if_end)),
+    ) = (load1, load2, store, cmp_eq_node, mask_not_eq, if_span)
+    {
+        let operands_match = (eq_a == ld_a && eq_b == ld_b) || (eq_a == ld_b && eq_b == ld_a);
+        if operands_match && neq_in == eq_idx && if_cond == neq_idx {
+            return Some(BulkU8LoopInfo {
+                i_slot,
+                limit,
+                loop_bound,
+                kind: BulkU8LoopKind::Eq {
+                    src_a,
+                    a_base,
+                    src_b,
+                    b_base,
+                },
+            });
+        }
+    }
+
+    None
+}
+
+fn sc_load_bulk_val_rax(
+    out: &mut Vec<u8>,
+    val: BulkLoopVal,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    spill_base_slot: u32,
+) {
+    match val {
+        BulkLoopVal::Zero => {
+            emit_mov_gpr_imm64(out, REG_RAX, 0);
+        }
+        BulkLoopVal::ConstI64(c) => {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "two's-complement 64-bit constant bit pattern"
+            )]
+            emit_mov_gpr_imm64(out, REG_RAX, c as u64);
+        }
+        BulkLoopVal::Local(slot) => {
+            match local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused) {
+                ScLocalHome::Gpr(r) => emit_mov_gpr_gpr(out, REG_RAX, r),
+                ScLocalHome::Slot(disp) => emit_load_gpr_rbp(out, REG_RAX, disp),
+                ScLocalHome::Xmm(x) => emit_movq_gpr_xmm(out, REG_RAX, x),
+                ScLocalHome::Unused => emit_mov_gpr_imm64(out, REG_RAX, 0),
+            }
+        }
+        BulkLoopVal::PreNode(v) => {
+            let home = scratch.get_home(v, unit_nodes);
+            emit_load_home_into_gpr(out, REG_RAX, home, spill_base_slot);
+        }
+    }
+}
+
+fn sc_store_rax_into_local(out: &mut Vec<u8>, lh: ScLocalHome) {
+    match lh {
+        ScLocalHome::Gpr(r) => emit_mov_gpr_gpr(out, r, REG_RAX),
+        ScLocalHome::Slot(disp) => emit_store_rbp_gpr(out, disp, REG_RAX),
+        ScLocalHome::Xmm(x) => emit_movq_xmm_gpr(out, x, REG_RAX),
+        ScLocalHome::Unused => {}
+    }
+}
+
+fn patch_rel8(out: &mut [u8], disp_pos: usize, target_pos: usize) -> Result<(), AotError> {
+    let next_ip = disp_pos.saturating_add(1);
+    let diff = isize::try_from(target_pos)
+        .ok()
+        .and_then(|t| isize::try_from(next_ip).ok().map(|n| t - n))
+        .and_then(|d| i8::try_from(d).ok())
+        .ok_or(AotError::UnsupportedGraph("rel8 branch out of range"))?;
+    if let Some(slot) = out.get_mut(disp_pos) {
+        #[expect(clippy::cast_sign_loss, reason = "two's-complement rel8 displacement")]
+        {
+            *slot = diff as u8;
+        }
+    }
+    Ok(())
+}
+
+/// Shared out-of-line `x86_64` SSE2 32B/8B/1B bulk `u8x1` copy helper stub.
+///
+/// Self-contained: handles 0-trips (`CF=1`), normal non-overlapping 32B SSE2 + 8B + 1B copy
+/// (`CF=0, rax=limit`), same-slot forward-overlapping 1B copy (`CF=0, rax=limit`), and exact
+/// `Tier 0` trap priority (`71` OOB vs `70` `LoopBound`), allowing callers to omit the scalar loop.
+///
+/// Calling convention (caller saves `{rsi, rdi, rcx, rdx}` and wrapper pushes `dst_len`, `dst_ptr`):
+/// - Inputs: `rdi = i_init`, `rcx = limit`, `rsi = base_a`, `rdx = base_b`, `r10 = src_base_ptr`,
+///   `r11 = src_len`, `rax = bound_hi` (`u64::MAX` when unbounded), `[rsp + 8] = dst_base_ptr`,
+///   `[rsp + 16] = dst_len`.
+/// - Returns: `CF = 0, rax = limit` if copy completed; `CF = 1` if 0 trips (`i_init >= limit`).
+fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
+    // 1. i_init >= limit -> 0 trips, return CF=1 immediately.
+    out.extend_from_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
+    out.extend_from_slice(&[0x7C, 0x02]); // jl +2 (has_trips)
+    out.extend_from_slice(&[0xF9, 0xC3]); // stc; ret
+
+    // 2. a_start = base_a.wrapping_add(i_init), b_start = base_b.wrapping_add(i_init),
+    //    trips = (limit as u64).wrapping_sub(i_init as u64) (>= 1), rdi = limit.
+    out.extend_from_slice(&[0x48, 0x01, 0xFE]); // add rsi, rdi (a_start)
+    out.extend_from_slice(&[0x48, 0x01, 0xFA]); // add rdx, rdi (b_start)
+    out.extend_from_slice(&[0x48, 0x29, 0xF9]); // sub rcx, rdi (trips >= 1)
+    out.extend_from_slice(&[0x48, 0x01, 0xCF]); // add rdi, rcx (limit)
+
+    // 3. r11 = first_oob_a = (a_start < src_len unsigned) ? (src_len - a_start) : 0;
+    //    then rsi = src_ptr = a_start + src_base_ptr (freeing r10).
+    out.extend_from_slice(&[0x49, 0x29, 0xF3]); // sub r11, rsi
+    out.extend_from_slice(&[0x73, 0x03]); // jnc +3
+    out.extend_from_slice(&[0x45, 0x31, 0xDB]); // xor r11d, r11d
+    out.extend_from_slice(&[0x4C, 0x01, 0xD6]); // add rsi, r10 (src_ptr)
+
+    // 4. r10 = first_oob_b = (b_start < dst_len unsigned) ? (dst_len - b_start) : 0;
+    //    r11 = first_oob = min(first_oob_a, first_oob_b).
+    out.extend_from_slice(&[0x4C, 0x8B, 0x54, 0x24, 0x10]); // mov r10, [rsp + 16] (dst_len)
+    out.extend_from_slice(&[0x49, 0x29, 0xD2]); // sub r10, rdx
+    out.extend_from_slice(&[0x73, 0x03]); // jnc +3
+    out.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    out.extend_from_slice(&[0x4D, 0x39, 0xDA]); // cmp r10, r11
+    out.extend_from_slice(&[0x4D, 0x0F, 0x42, 0xDA]); // cmovb r11, r10 (first_oob)
+
+    // 5. Exact Tier 0 trap priority:
+    //    - If first_oob < trips: trap 70 if bound_hi < first_oob, else trap 71 (OOB checked before Br 0 fuel).
+    //    - Else if trips > bound_hi: trap 70.
+    out.extend_from_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx (first_oob vs trips)
+    out.extend_from_slice(&[0x73, 0x00]); // jae no_oob
+    let no_oob_patch = out.len() - 1;
+    out.extend_from_slice(&[0x4C, 0x39, 0xD8]); // cmp rax, r11 (bound_hi vs first_oob)
+    out.extend_from_slice(&[0x72, 0x00]); // jb trap_bound_70
+    let jb_trap70_patch = out.len() - 1;
+    emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+    let no_oob_pos = out.len();
+    patch_rel8(out, no_oob_patch, no_oob_pos)?;
+    out.extend_from_slice(&[0x48, 0x39, 0xC1]); // cmp rcx, rax (trips vs bound_hi)
+    out.extend_from_slice(&[0x76, 0x00]); // jbe bounds_ok
+    let bounds_ok_patch = out.len() - 1;
+    let trap70_pos = out.len();
+    patch_rel8(out, jb_trap70_patch, trap70_pos)?;
+    emit_sys_exit(out, AOT_EXIT_CONTRACT_FAILED as u32);
+    let bounds_ok_pos = out.len();
+    patch_rel8(out, bounds_ok_patch, bounds_ok_pos)?;
+
+    // 6. rax = limit, rdi = dst_ptr = [rsp + 8] + b_start.
+    emit_mov_gpr_gpr(out, REG_RAX, REG_RDI);
+    out.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x08]); // mov rdi, [rsp + 8]
+    out.extend_from_slice(&[0x48, 0x01, 0xD7]); // add rdi, rdx
+
+    // 7. Universal forward-overlap guard (`dst_ptr > src_ptr && src_ptr + trips > dst_ptr`):
+    //    redirect straight to the 1-byte forward copy loop (`loop1`) so overlapping shifts match Tier 0.
+    out.extend_from_slice(&[0x48, 0x39, 0xF7]); // cmp rdi, rsi
+    out.extend_from_slice(&[0x76, 0x00]); // jbe fast_copy
+    let no_overlap_patch = out.len() - 1;
+    out.extend_from_slice(&[0x4C, 0x8D, 0x1C, 0x0E]); // lea r11, [rsi + rcx]
+    out.extend_from_slice(&[0x49, 0x39, 0xFB]); // cmp r11, rdi
+    out.extend_from_slice(&[0x77, 0x00]); // ja loop1 (forward overlap -> byte-by-byte)
+    let overlap_to_loop1_patch = out.len() - 1;
+    let fast_copy_pos = out.len();
+    patch_rel8(out, no_overlap_patch, fast_copy_pos)?;
+
+    // 8. 32-byte unrolled SSE2 copy loop (`xmm0`/`xmm1` are reserved scratch registers).
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+    out.extend_from_slice(&[0x72, 0x00]); // jb skip32
+    let skip32_patch = out.len() - 1;
+    let loop32_pos = out.len();
+    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
+    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x4E, 0x10]); // movdqu xmm1, [rsi + 16]
+    out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x07]); // movdqu [rdi], xmm0
+    out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x4F, 0x10]); // movdqu [rdi + 16], xmm1
+    out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+    out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
+    out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+    out.extend_from_slice(&[0x73, 0x00]); // jae loop32
+    let back32_patch = out.len() - 1;
+    patch_rel8(out, back32_patch, loop32_pos)?;
+    let skip32_pos = out.len();
+    patch_rel8(out, skip32_patch, skip32_pos)?;
+
+    // 9. 8-byte word copy loop.
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
+    out.extend_from_slice(&[0x72, 0x00]); // jb skip8
+    let skip8_patch = out.len() - 1;
+    let loop8_pos = out.len();
+    out.extend_from_slice(&[0x4C, 0x8B, 0x1E]); // mov r11, [rsi]
+    out.extend_from_slice(&[0x4C, 0x89, 0x1F]); // mov [rdi], r11
+    out.extend_from_slice(&[0x48, 0x83, 0xC6, 8]); // add rsi, 8
+    out.extend_from_slice(&[0x48, 0x83, 0xC7, 8]); // add rdi, 8
+    out.extend_from_slice(&[0x48, 0x83, 0xE9, 8]); // sub rcx, 8
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
+    out.extend_from_slice(&[0x73, 0x00]); // jae loop8
+    let back8_patch = out.len() - 1;
+    patch_rel8(out, back8_patch, loop8_pos)?;
+    let skip8_pos = out.len();
+    patch_rel8(out, skip8_patch, skip8_pos)?;
+
+    // 10. 1-byte tail / forward-overlap loop.
+    out.extend_from_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    out.extend_from_slice(&[0x74, 0x00]); // jz done
+    let skip1_patch = out.len() - 1;
+    let loop1_pos = out.len();
+    patch_rel8(out, overlap_to_loop1_patch, loop1_pos)?;
+    out.extend_from_slice(&[0x44, 0x0F, 0xB6, 0x1E]); // movzx r11d, byte ptr [rsi]
+    out.extend_from_slice(&[0x44, 0x88, 0x1F]); // mov byte ptr [rdi], r11b
+    out.extend_from_slice(&[0x48, 0xFF, 0xC6]); // inc rsi
+    out.extend_from_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+    out.extend_from_slice(&[0x48, 0xFF, 0xC9]); // dec rcx
+    out.extend_from_slice(&[0x75, 0x00]); // jnz loop1
+    let back1_patch = out.len() - 1;
+    patch_rel8(out, back1_patch, loop1_pos)?;
+    let done_pos = out.len();
+    patch_rel8(out, skip1_patch, done_pos)?;
+
+    // Success: CF=0, rax=limit.
+    out.extend_from_slice(&[0xF8, 0xC3]); // clc; ret
+    Ok(())
+}
+
+/// Shared out-of-line `x86_64` 8B/1B bulk `u8x1` equality helper stub (`RuntimeStubKind::BulkEqU8`).
+///
+/// Same input convention as [`emit_sc_bulk_copy_u8_stub`].
+/// - Returns: `CF=0, ZF=1, rax=limit` if all bytes equal; `CF=0, ZF=0, rax=chunk_start` on mismatch;
+///   `CF=1` on guard/0-trip fallback (caller leaves `local[i]` untouched and enters scalar loop).
+fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
+    let mut fail_patches: Vec<usize> = Vec::new();
+    let mut mismatch_patches: Vec<usize> = Vec::new();
+    let emit_jcc8 = |buf: &mut Vec<u8>, cc: u8, list: &mut Vec<usize>| {
+        buf.extend_from_slice(&[cc, 0x00]);
+        list.push(buf.len() - 1);
+    };
+
+    // 1. i_init >= limit -> fallback.
+    out.extend_from_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
+    emit_jcc8(out, 0x7D, &mut fail_patches); // jge fail
+
+    // 2. a_start = base_a + i_init >= 0; b_start = base_b + i_init >= 0.
+    out.extend_from_slice(&[0x48, 0x01, 0xFE]); // add rsi, rdi
+    emit_jcc8(out, 0x70, &mut fail_patches); // jo fail
+    out.extend_from_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
+    emit_jcc8(out, 0x78, &mut fail_patches); // js fail
+    out.extend_from_slice(&[0x48, 0x01, 0xFA]); // add rdx, rdi
+    emit_jcc8(out, 0x70, &mut fail_patches); // jo fail
+    out.extend_from_slice(&[0x48, 0x85, 0xD2]); // test rdx, rdx
+    emit_jcc8(out, 0x78, &mut fail_patches); // js fail
+
+    // 3. trips = limit - i_init; check LoopBound; save limit in rax (rdi remains i_init).
+    out.extend_from_slice(&[0x48, 0x29, 0xF9]); // sub rcx, rdi
+    emit_jcc8(out, 0x70, &mut fail_patches); // jo fail
+    out.extend_from_slice(&[0x48, 0x39, 0xC1]); // cmp rcx, rax
+    emit_jcc8(out, 0x77, &mut fail_patches); // ja fail
+    out.extend_from_slice(&[0x48, 0x8D, 0x04, 0x0F]); // lea rax, [rdi + rcx] (limit)
+
+    // 4. Bounds check [a_start .. a_start + trips) <= len_a, then rsi = ptr_a.
+    out.extend_from_slice(&[0x48, 0x01, 0xCE]); // add rsi, rcx
+    emit_jcc8(out, 0x72, &mut fail_patches); // jc fail
+    out.extend_from_slice(&[0x4C, 0x39, 0xDE]); // cmp rsi, r11
+    emit_jcc8(out, 0x77, &mut fail_patches); // ja fail
+    out.extend_from_slice(&[0x48, 0x29, 0xCE]); // sub rsi, rcx
+    out.extend_from_slice(&[0x4C, 0x01, 0xD6]); // add rsi, r10 (ptr_a)
+
+    // 5. Bounds check [b_start .. b_start + trips) <= len_b, then rdi = ptr_b, rdx = i_cur (= i_init).
+    out.extend_from_slice(&[0x49, 0x89, 0xD3]); // mov r11, rdx
+    out.extend_from_slice(&[0x49, 0x01, 0xCB]); // add r11, rcx
+    emit_jcc8(out, 0x72, &mut fail_patches); // jc fail
+    out.extend_from_slice(&[0x4C, 0x3B, 0x5C, 0x24, 0x10]); // cmp r11, [rsp + 16]
+    out.extend_from_slice(&[0x76, 0x02]); // jbe ok (+2 skips stc; ret)
+
+    // Guard fallback placed inline right after guards so all guard branches fit 2-byte rel8!
+    let fail_pos = out.len();
+    for p in fail_patches {
+        patch_rel8(out, p, fail_pos)?;
+    }
+    out.extend_from_slice(&[0xF9, 0xC3]); // stc; ret
+
+    out.extend_from_slice(&[0x48, 0x87, 0xFA]); // xchg rdi, rdx (rdx = i_init, rdi = b_start)
+    out.extend_from_slice(&[0x48, 0x03, 0x7C, 0x24, 0x08]); // add rdi, [rsp + 8] (ptr_b)
+
+    // 6. 8-byte word compare loop.
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
+    out.extend_from_slice(&[0x72, 0x00]); // jb skip8
+    let skip8_patch = out.len() - 1;
+    let loop8_pos = out.len();
+    out.extend_from_slice(&[0x4C, 0x8B, 0x1E]); // mov r11, [rsi]
+    out.extend_from_slice(&[0x4C, 0x3B, 0x1F]); // cmp r11, [rdi]
+    emit_jcc8(out, 0x75, &mut mismatch_patches); // jne mismatch
+    out.extend_from_slice(&[0x48, 0x83, 0xC6, 8]); // add rsi, 8
+    out.extend_from_slice(&[0x48, 0x83, 0xC7, 8]); // add rdi, 8
+    out.extend_from_slice(&[0x48, 0x83, 0xC2, 8]); // add rdx, 8
+    out.extend_from_slice(&[0x48, 0x83, 0xE9, 8]); // sub rcx, 8
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
+    out.extend_from_slice(&[0x73, 0x00]); // jae loop8
+    let back8_patch = out.len() - 1;
+    patch_rel8(out, back8_patch, loop8_pos)?;
+    let skip8_pos = out.len();
+    patch_rel8(out, skip8_patch, skip8_pos)?;
+
+    // 7. 1-byte tail compare loop.
+    out.extend_from_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    out.extend_from_slice(&[0x74, 0x00]); // jz all_eq
+    let skip1_patch = out.len() - 1;
+    let loop1_pos = out.len();
+    out.extend_from_slice(&[0x44, 0x0F, 0xB6, 0x1E]); // movzx r11d, byte ptr [rsi]
+    out.extend_from_slice(&[0x44, 0x3A, 0x1F]); // cmp r11b, byte ptr [rdi]
+    emit_jcc8(out, 0x75, &mut mismatch_patches); // jne mismatch
+    out.extend_from_slice(&[0x48, 0xFF, 0xC6]); // inc rsi
+    out.extend_from_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+    out.extend_from_slice(&[0x48, 0xFF, 0xC2]); // inc rdx
+    out.extend_from_slice(&[0x48, 0xFF, 0xC9]); // dec rcx
+    out.extend_from_slice(&[0x75, 0x00]); // jnz loop1
+    let back1_patch = out.len() - 1;
+    patch_rel8(out, back1_patch, loop1_pos)?;
+    let all_eq_pos = out.len();
+    patch_rel8(out, skip1_patch, all_eq_pos)?;
+
+    // All equal: CF=0, ZF=1, rax=limit.
+    out.extend_from_slice(&[0x45, 0x31, 0xDB, 0xC3]); // xor r11d, r11d; ret
+
+    // Mismatch: CF=0, ZF=0, rax=rdx (chunk start).
+    let mismatch_pos = out.len();
+    for p in mismatch_patches {
+        patch_rel8(out, p, mismatch_pos)?;
+    }
+    emit_mov_gpr_gpr(out, REG_RAX, REG_RDX);
+    out.extend_from_slice(&[0x48, 0x85, 0xE4, 0xC3]); // test rsp, rsp; ret
+    Ok(())
+}
+
+/// Wrapper stub for `Region(slot_a)` <-> `Region(slot_b)` bulk copy/eq (`r11d = slot_a | (slot_b << 16)`).
+///
+/// Saves/restores `r10`, loads `(ptr_a, len_a)` and `(ptr_b, len_b)` from `[r15 + slot*32]`, and
+/// calls the shared core stub at `core_off`.
+fn emit_sc_bulk_reg_reg_wrapper(out: &mut Vec<u8>, core_off: usize) -> Result<(), AotError> {
+    out.extend_from_slice(&[0x41, 0x52]); // push r10
+    out.extend_from_slice(&[0x45, 0x89, 0xDA]); // mov r10d, r11d
+    out.extend_from_slice(&[0x41, 0xC1, 0xEA, 0x10]); // shr r10d, 16 (slot_b)
+    out.extend_from_slice(&[0x49, 0xC1, 0xE2, 0x05]); // shl r10, 5
+    out.extend_from_slice(&[0x4D, 0x01, 0xFA]); // add r10, r15 (&region[slot_b])
+    out.extend_from_slice(&[0x41, 0xFF, 0x72, 0x08]); // push qword ptr [r10 + 8] (len_b)
+    out.extend_from_slice(&[0x41, 0xFF, 0x32]); // push qword ptr [r10 + 0] (ptr_b)
+    out.extend_from_slice(&[0x45, 0x0F, 0xB7, 0xDB]); // movzx r11d, r11w (slot_a)
+    out.extend_from_slice(&[0x49, 0xC1, 0xE3, 0x05]); // shl r11, 5
+    out.extend_from_slice(&[0x4D, 0x01, 0xFB]); // add r11, r15 (&region[slot_a])
+    out.extend_from_slice(&[0x4D, 0x8B, 0x13]); // mov r10, [r11 + 0] (ptr_a)
+    out.extend_from_slice(&[0x4D, 0x8B, 0x5B, 0x08]); // mov r11, [r11 + 8] (len_a)
+    out.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]); // call core_off
+    let call_patch = out.len() - 4;
+    patch_rel32(out, call_patch, core_off)?;
+    out.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x10]); // lea rsp, [rsp + 16] (preserves CF/ZF)
+    out.extend_from_slice(&[0x41, 0x5A, 0xC3]); // pop r10; ret
+    Ok(())
+}
+
+/// Wrapper stub for `ConstData` <-> `Region(slot_b)` bulk copy/eq (`r11d = slot_b`,
+/// caller pushed `len_a`, `ptr_a` so on entry `[rsp + 8] = ptr_a`, `[rsp + 16] = len_a`).
+fn emit_sc_bulk_const_reg_wrapper(out: &mut Vec<u8>, core_off: usize) -> Result<(), AotError> {
+    out.extend_from_slice(&[0x41, 0x52]); // push r10
+    out.extend_from_slice(&[0x49, 0xC1, 0xE3, 0x05]); // shl r11, 5
+    out.extend_from_slice(&[0x4D, 0x01, 0xFB]); // add r11, r15 (&region[slot_b])
+    out.extend_from_slice(&[0x41, 0xFF, 0x73, 0x08]); // push qword ptr [r11 + 8] (len_b)
+    out.extend_from_slice(&[0x41, 0xFF, 0x33]); // push qword ptr [r11 + 0] (ptr_b)
+    out.extend_from_slice(&[0x4C, 0x8B, 0x54, 0x24, 0x20]); // mov r10, [rsp + 32] (ptr_a)
+    out.extend_from_slice(&[0x4C, 0x8B, 0x5C, 0x24, 0x28]); // mov r11, [rsp + 40] (len_a)
+    out.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]); // call core_off
+    let call_patch = out.len() - 4;
+    patch_rel32(out, call_patch, core_off)?;
+    out.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x10]); // lea rsp, [rsp + 16] (preserves CF/ZF)
+    out.extend_from_slice(&[0x41, 0x5A, 0xC3]); // pop r10; ret
+    Ok(())
+}
+
+/// Emits a compact `x86_64` call to the shared out-of-line bulk `u8x1` copy/eq stub right before
+/// the original scalar `Loop`. Never clobbers allocated registers (including `r10`), and any trap
+/// (`LoopBound` / `OOB`), overflow, forward same-slot overlap, or equality mismatch falls through
+/// cleanly into the scalar loop for bit-exact `Tier 0` parity.
+///
+/// Returns `(block_exit_patches, replaced_scalar_loop)` where `replaced_scalar_loop == true`
+/// for self-contained `Copy` loops so the caller can skip emitting the redundant scalar loop body.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "x86_64 bulk u8x1 fast-path emitter needs code buffer, tables, homes, and patch list"
+)]
+fn emit_sc_bulk_u8_loop(
+    out: &mut Vec<u8>,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    tables: &AotDispatchTables,
+    spill_base_slot: u32,
+    patches: &mut AotPatchLists,
+    info: BulkU8LoopInfo,
+) -> Result<(Vec<usize>, bool), AotError> {
+    let i_lh = local_home
+        .get(info.i_slot)
+        .copied()
+        .unwrap_or(ScLocalHome::Unused);
+    if !matches!(i_lh, ScLocalHome::Gpr(_) | ScLocalHome::Slot(_)) {
+        return Ok((Vec::new(), false));
+    }
+
+    let (mut base_a, mut base_b, mut src_a_kind, mut src_b_kind, is_copy) = match info.kind {
+        BulkU8LoopKind::Copy {
+            src,
+            src_base,
+            dst_slot,
+            dst_base,
+        } => (src_base, dst_base, src, BulkByteSrc::Region(dst_slot), true),
+        BulkU8LoopKind::Eq {
+            src_a,
+            a_base,
+            src_b,
+            b_base,
+        } => {
+            if matches!(info.limit, BulkLoopVal::ConstI64(c) if c < 8) {
+                return Ok((Vec::new(), false));
+            }
+            (a_base, b_base, src_a, src_b, false)
+        }
+    };
+
+    // For symmetric `Eq`, normalize `(Region, ConstData)` to `(ConstData, Region)`.
+    if !is_copy
+        && matches!(src_a_kind, BulkByteSrc::Region(_))
+        && matches!(src_b_kind, BulkByteSrc::ConstData(_))
+    {
+        std::mem::swap(&mut src_a_kind, &mut src_b_kind);
+        std::mem::swap(&mut base_a, &mut base_b);
+    }
+
+    // Both operands being ConstData in an Eq loop is rare; let scalar loop handle it.
+    if matches!(src_a_kind, BulkByteSrc::ConstData(_))
+        && matches!(src_b_kind, BulkByteSrc::ConstData(_))
+    {
+        return Ok((Vec::new(), false));
+    }
+
+    // Save 4 working GPRs (keeps RSP 16-byte aligned; RBP-relative spill slots unaffected).
+    emit_push_gpr(out, REG_RSI);
+    emit_push_gpr(out, REG_RDI);
+    emit_push_gpr(out, REG_RCX);
+    emit_push_gpr(out, REG_RDX);
+
+    // Load all 4 operands via RAX before modifying any saved working GPR.
+    sc_load_bulk_val_rax(
+        out,
+        BulkLoopVal::Local(info.i_slot),
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    emit_push_gpr(out, REG_RAX);
+    sc_load_bulk_val_rax(
+        out,
+        info.limit,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    emit_push_gpr(out, REG_RAX);
+    sc_load_bulk_val_rax(
+        out,
+        base_a,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    emit_push_gpr(out, REG_RAX);
+    sc_load_bulk_val_rax(
+        out,
+        base_b,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    emit_push_gpr(out, REG_RAX);
+
+    // Pop into working registers: RDX = base_b, RSI = base_a, RCX = limit, RDI = i_init.
+    emit_pop_gpr(out, REG_RDX);
+    emit_pop_gpr(out, REG_RSI);
+    emit_pop_gpr(out, REG_RCX);
+    emit_pop_gpr(out, REG_RDI);
+
+    let emit_bound_rax = |buf: &mut Vec<u8>, bound: Option<u32>| {
+        if let Some(b) = bound {
+            emit_mov_gpr_imm64(buf, REG_RAX, u64::from(b));
+        } else {
+            buf.extend_from_slice(&[0x48, 0x83, 0xC8, 0xFF]); // or rax, -1 (u64::MAX in 4 bytes)
+        }
+    };
+
+    let pushed_const_args = match (src_a_kind, src_b_kind) {
+        (BulkByteSrc::Region(slot_a), BulkByteSrc::Region(slot_b)) => {
+            let packed = u64::from(
+                u32::try_from(slot_a).unwrap_or(0) | (u32::try_from(slot_b).unwrap_or(0) << 16),
+            );
+            emit_mov_gpr_imm64(out, REG_R11, packed);
+            emit_bound_rax(out, info.loop_bound);
+            emit_call_runtime_stub(
+                out,
+                patches,
+                if is_copy {
+                    RuntimeStubKind::BulkCopyRegU8
+                } else {
+                    RuntimeStubKind::BulkEqRegU8
+                },
+            );
+            false
+        }
+        (BulkByteSrc::ConstData(seg_id), BulkByteSrc::Region(slot_b)) => {
+            let seg = tables
+                .const_segs
+                .get(seg_id)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+            if let Ok(imm8) = i8::try_from(seg.len) {
+                #[expect(clippy::cast_sign_loss, reason = "imm8 encoding for x86_64 push")]
+                out.extend_from_slice(&[0x6A, imm8 as u8]);
+            } else if let Ok(imm32) = i32::try_from(seg.len) {
+                out.push(0x68);
+                out.extend_from_slice(&imm32.to_le_bytes());
+            } else {
+                emit_mov_gpr_imm64(out, REG_RAX, u64::from(seg.len));
+                emit_push_gpr(out, REG_RAX);
+            }
+            out.extend_from_slice(&[0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00]); // lea rax, [rip+disp32]
+            patches.rodata_patches.push((out.len() - 4, seg.offset));
+            emit_push_gpr(out, REG_RAX);
+            emit_mov_gpr_imm64(out, REG_R11, slot_b as u64);
+            emit_bound_rax(out, info.loop_bound);
+            emit_call_runtime_stub(
+                out,
+                patches,
+                if is_copy {
+                    RuntimeStubKind::BulkCopyConstRegU8
+                } else {
+                    RuntimeStubKind::BulkEqConstRegU8
+                },
+            );
+            true
+        }
+        _ => return Ok((Vec::new(), false)),
+    };
+
+    // Pop stack arguments (if any) + restore saved GPRs without modifying RFLAGS (`lea`/`pop` preserve CF/ZF).
+    if pushed_const_args {
+        out.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x10]); // lea rsp, [rsp + 16]
+    }
+    emit_pop_gpr(out, REG_RDX);
+    emit_pop_gpr(out, REG_RCX);
+    emit_pop_gpr(out, REG_RDI);
+    emit_pop_gpr(out, REG_RSI);
+
+    let mut block_exit_patches: Vec<usize> = Vec::new();
+    if is_copy {
+        // Self-contained Copy: CF=1 means 0 trips (leave local[i] untouched and exit Block);
+        // CF=0 means all bytes copied (store local[i] = rax = limit and exit Block).
+        out.extend_from_slice(&[0x0F, 0x82, 0x00, 0x00, 0x00, 0x00]); // jc block_end
+        block_exit_patches.push(out.len() - 4);
+        sc_store_rax_into_local(out, i_lh);
+        out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp block_end
+        block_exit_patches.push(out.len() - 4);
+        Ok((block_exit_patches, true))
+    } else {
+        // Eq: CF=1 falls through untouched to scalar loop; CF=0 updates local[i] and exits Block if ZF=1.
+        out.extend_from_slice(&[0x72, 0x00]); // jc rel8 scalar_loop
+        let jc_pos = out.len() - 1;
+        sc_store_rax_into_local(out, i_lh); // `mov`/`movq` preserves ZF!
+        out.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz block_end
+        block_exit_patches.push(out.len() - 4);
+        let scalar_entry_pos = out.len();
+        patch_rel8(out, jc_pos, scalar_entry_pos)?;
+        Ok((block_exit_patches, false))
     }
 }
 
@@ -10087,6 +11083,10 @@ pub(crate) fn sc_analyze_unit(
     let mut local_score: [u64; 64] = [0; 64];
     let mut has_x87 = false;
     let mut pending_call_args: Option<(u32, u32)> = None;
+    // Most recent node index that breaks basic-block branch fusion (control flow, LocalSet,
+    // barrier, or potentially trapping instruction). A comparison at `c_idx` can fuse into
+    // `If`/`BrIf` at `idx` in O(1) whenever `last_branch_fuse_blocker.is_none_or(|b| b < c_idx)`.
+    let mut last_branch_fuse_blocker: Option<usize> = None;
 
     if let Some(sig) = cur_sig {
         for i in 0..usize::from(sig.arity) {
@@ -10298,9 +11298,12 @@ pub(crate) fn sc_analyze_unit(
             }
             Opcode::If | Opcode::BrIf => {
                 record_use(scratch, a_idx, idx);
-                // Detect adjacent integer `Cmp*` or `MaskNot(Cmp*)` fusion candidate.
-                let mut cand: Option<(usize, bool)> = None;
-                if a_idx.saturating_add(1) == idx {
+                // Detect same-basic-block integer `Cmp*` or `MaskNot(Cmp*)` fusion candidate
+                // separated only by pure non-barrier scalar nodes (O(1) via `last_branch_fuse_blocker`).
+                let mut cand: Option<(usize, Option<usize>)> = None;
+                let a_uc_ok = scratch.nodes.get(a_idx).is_some_and(|n| n.use_count() == 1)
+                    && scratch.fused_into_branch.get(a_idx).copied() == Some(u32::MAX);
+                if a_idx < idx && a_uc_ok {
                     if let Some(cf) = unit_nodes.get(a_idx) {
                         let is_int_cmp = matches!(
                             cf.opcode,
@@ -10309,11 +11312,20 @@ pub(crate) fn sc_analyze_unit(
                             scratch.nodes.get(cf.in_a as usize).map(|n| n.elem()),
                             Some(ElemType::I64 | ElemType::U8)
                         );
-                        if is_int_cmp {
-                            cand = Some((a_idx, false));
-                        } else if cf.opcode == Opcode::MaskNot && a_idx > 0 {
+                        if is_int_cmp
+                            && last_branch_fuse_blocker.is_none_or(|b| b < a_idx)
+                            && !scratch.spans_barrier(a_idx, idx)
+                        {
+                            cand = Some((a_idx, None));
+                        } else if cf.opcode == Opcode::MaskNot {
                             let c_idx = cf.in_a as usize;
-                            if c_idx.saturating_add(1) == a_idx {
+                            let c_uc_ok = c_idx < a_idx
+                                && scratch.nodes.get(c_idx).is_some_and(|n| n.use_count() == 1)
+                                && scratch.fused_into_branch.get(c_idx).copied() == Some(u32::MAX);
+                            if c_uc_ok
+                                && last_branch_fuse_blocker.is_none_or(|b| b < c_idx)
+                                && !scratch.spans_barrier(c_idx, idx)
+                            {
                                 if let Some(cf2) = unit_nodes.get(c_idx) {
                                     let is_int_cmp2 = matches!(
                                         cf2.opcode,
@@ -10326,31 +11338,28 @@ pub(crate) fn sc_analyze_unit(
                                         Some(ElemType::I64 | ElemType::U8)
                                     );
                                     if is_int_cmp2 {
-                                        cand = Some((c_idx, true));
+                                        cand = Some((c_idx, Some(a_idx)));
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if let Some((c_idx, inverted)) = cand {
-                    if let Some(info) = scratch.nodes.get_mut(idx) {
-                        info.elem_flags |= if inverted {
-                            FLAG_BRANCH_FUSE_INV
-                        } else {
-                            FLAG_BRANCH_FUSE_DIRECT
-                        };
+                if let Some((c_idx, not_opt)) = cand {
+                    let c_u32 = u32::try_from(c_idx).unwrap_or(u32::MAX);
+                    if let Some(slot) = scratch.fused_branch_cmp.get_mut(idx) {
+                        *slot = c_u32;
                     }
-                    if let Some(info) = scratch.nodes.get_mut(c_idx) {
-                        info.elem_flags |= if inverted {
-                            FLAG_FUSED_BY_NEXT2
-                        } else {
-                            FLAG_FUSED_BY_NEXT1
-                        };
+                    if let Some(slot) = scratch.fused_into_branch.get_mut(c_idx) {
+                        *slot = idx_u32;
                     }
-                    if inverted {
-                        if let Some(info) = scratch.nodes.get_mut(c_idx.saturating_add(1)) {
-                            info.elem_flags |= FLAG_FUSED_BY_NEXT1;
+                    if let Some(not_idx) = not_opt {
+                        let not_u32 = u32::try_from(not_idx).unwrap_or(u32::MAX);
+                        if let Some(slot) = scratch.fused_branch_not.get_mut(idx) {
+                            *slot = not_u32;
+                        }
+                        if let Some(slot) = scratch.fused_into_branch.get_mut(not_idx) {
+                            *slot = idx_u32;
                         }
                     }
                     // Extend operand lifetimes of `c_idx` to `idx` so they remain live at the branch.
@@ -10624,6 +11633,43 @@ pub(crate) fn sc_analyze_unit(
                     "columnar opcode in scalar structured control-flow AOT",
                 ));
             }
+        }
+        let is_pure_non_barrier = match frame.opcode {
+            Opcode::ConstI64
+            | Opcode::ConstF64
+            | Opcode::LocalGet
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Min
+            | Opcode::Max
+            | Opcode::Fma
+            | Opcode::Abs
+            | Opcode::Sqrt
+            | Opcode::Floor
+            | Opcode::Ceil
+            | Opcode::CmpGt
+            | Opcode::CmpLt
+            | Opcode::CmpEq
+            | Opcode::CmpLtU
+            | Opcode::MaskAnd
+            | Opcode::MaskOr
+            | Opcode::MaskNot
+            | Opcode::SelectZero
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::ShrU
+            | Opcode::ShrS => true,
+            Opcode::Div => scratch.node_elem(idx) == ElemType::F64,
+            Opcode::Cast => {
+                scratch.node_elem(idx) == ElemType::F64 || scratch.node_elem(a_idx) != ElemType::F64
+            }
+            _ => false,
+        };
+        if !is_pure_non_barrier {
+            last_branch_fuse_blocker = Some(idx);
         }
     }
 
@@ -12299,7 +13345,11 @@ fn sc_emit_unit(
         };
 
         let mut next_barrier_cursor = 0usize;
+        let mut skip_until_idx = 0usize;
         for (idx, frame) in unit_nodes.iter().enumerate().skip(start_idx) {
+            if idx < skip_until_idx {
+                continue;
+            }
             let a_idx = frame.in_a as usize;
             let b_idx = frame.in_b as usize;
             let home_a = if a_idx < idx {
@@ -13135,6 +14185,37 @@ fn sc_emit_unit(
                 }
                 Opcode::Loop => {
                     let end_idx = scratch.nodes.get(idx).map_or(0, |n| n.aux as usize);
+                    let enclosing_block_no_result = scratch.ctrl_stack.last().is_some_and(|f| {
+                        matches!(
+                            f.kind,
+                            AotCtrlKind::Block { end_node_idx }
+                                if unit_nodes.get(end_node_idx).is_some_and(|ef| ef.in_b == 0)
+                        )
+                    });
+                    if enclosing_block_no_result {
+                        if let Some(bulk_info) = detect_bulk_u8_loop(
+                            unit_nodes, scratch, regions, program, tables, cur_sig, idx, end_idx,
+                        ) {
+                            let (block_exit_patches, replaced_scalar) = emit_sc_bulk_u8_loop(
+                                out,
+                                unit_nodes,
+                                scratch,
+                                &local_home,
+                                tables,
+                                spill_base_slot,
+                                patches,
+                                bulk_info,
+                            )?;
+                            if let Some(enclosing) = scratch.ctrl_stack.last_mut() {
+                                enclosing.end_patches.extend_from_slice(&block_exit_patches);
+                            }
+                            if replaced_scalar {
+                                alloc.expire_at(end_idx, scratch);
+                                skip_until_idx = end_idx.saturating_add(1);
+                                continue;
+                            }
+                        }
+                    }
                     let bounded = if frame.proof_idx > 0 {
                         let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
                         let (proof_base, window_len) = cur_sig
@@ -14768,8 +15849,10 @@ fn emit_x86_64_scalar_control_flow(
         code.resize(code_offset, 0);
     }
     if is_windows && shared_lib {
-        // Minimal 6-byte `DllMain`: `mov eax, 1; ret` at RVA 0x1000 (`AddressOfEntryPoint`).
-        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+        // `DllMain(hinstDLL, fdwReason, lpvReserved)` at RVA 0x1000 (`AddressOfEntryPoint`):
+        // drains the shared `(meta, guarded_stack)` context pool on `DLL_PROCESS_DETACH` (`0`)
+        // with `lpvReserved == NULL` (`FreeLibrary`) via `VirtualFree`.
+        emit_win64_shared_dll_main(&mut code)?;
     }
 
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
@@ -14985,6 +16068,7 @@ fn emit_x86_64_scalar_control_flow(
         worker_trampoline_patches: Vec::new(),
         stub_patches: Vec::new(),
         got_patches: Vec::new(),
+        shared_pool_patches: Vec::new(),
     };
     thread_local! {
         static SC_SCRATCH_TLS: std::cell::RefCell<Option<ScUnitScratch>> =
@@ -15019,12 +16103,29 @@ fn emit_x86_64_scalar_control_flow(
         .ok_or(AotError::UnsupportedGraph("missing scratch pool"))?;
     let mut any_avx2_vectorized = false;
     let mut export_stub_spans: Vec<(usize, usize)> = Vec::new();
+    let mut shared_pool_fini_off: Option<usize> = None;
 
     if func_mode {
         if let Some(exports) = export_meta {
             let stack_total_bytes = u64::from(MAX_STACK_UNITS)
                 .saturating_mul(8)
                 .saturating_add(4096);
+            // 0. Emit shared lock-free `(meta, guarded_stack)` context pool acquire helper
+            //    and (on Linux `ET_DYN`) `DT_FINI` unload teardown routine.
+            while (code.len() & 15) != 0 {
+                code.push(0x90);
+            }
+            let pool_acquire_off = code.len();
+            emit_sc_shared_ctx_pool_acquire(&mut code, &mut patches)?;
+            if !is_windows {
+                while (code.len() & 15) != 0 {
+                    code.push(0x90);
+                }
+                let fini_off = code.len();
+                emit_sc_shared_ctx_pool_fini(&mut code, stack_total_bytes, &mut patches)?;
+                shared_pool_fini_off = Some(fini_off);
+            }
+
             // 1. Emit shared trap landing pad & cleanup epilogue.
             while (code.len() & 15) != 0 {
                 code.push(0x90);
@@ -15046,12 +16147,14 @@ fn emit_x86_64_scalar_control_flow(
                 let stub_start = code.len();
                 emit_sc_shared_export_stub(
                     &mut code,
+                    program,
                     exp,
                     &regions,
                     &tables,
                     flags.needs_path_scratch,
                     flags.needs_vfd_table,
                     stack_total_bytes,
+                    pool_acquire_off,
                     trap_landing_off,
                     epilogue_off,
                     &mut patches,
@@ -15315,121 +16418,6 @@ fn emit_x86_64_scalar_control_flow(
                 patch_rel32(&mut code, patch_pos, tramp_off)?;
             }
         }
-
-        // 7. Emit shared out-of-line runtime helper stubs (only those actually referenced) and patch calls.
-        if !patches.stub_patches.is_empty() {
-            let mut used = [false; RUNTIME_STUB_COUNT];
-            for &(_, kind) in &patches.stub_patches {
-                if let Some(u) = used.get_mut(kind as usize) {
-                    *u = true;
-                }
-            }
-            let mut stub_offsets: [Option<usize>; RUNTIME_STUB_COUNT] = [None; RUNTIME_STUB_COUNT];
-            let all_kinds = [
-                RuntimeStubKind::SysClose,
-                RuntimeStubKind::SysEpollCtl,
-                RuntimeStubKind::ChanSendRegion,
-                RuntimeStubKind::ChanTrySendRegion,
-                RuntimeStubKind::ChanRecvRegion,
-                RuntimeStubKind::ChanTryRecvRegion,
-                RuntimeStubKind::ChanBindEventfd,
-                RuntimeStubKind::ChanClose,
-                RuntimeStubKind::RegionNew,
-                RuntimeStubKind::RegionGrow,
-                RuntimeStubKind::RegionFree,
-                RuntimeStubKind::SysRead,
-                RuntimeStubKind::SysWrite,
-                RuntimeStubKind::SysSetsockopt,
-                RuntimeStubKind::ExitOob71,
-            ];
-            for kind in all_kinds {
-                if !used.get(kind as usize).copied().unwrap_or(false) {
-                    continue;
-                }
-                while (code.len() & 15) != 0 {
-                    code.push(0x90);
-                }
-                let off = code.len();
-                if let Some(slot) = stub_offsets.get_mut(kind as usize) {
-                    *slot = Some(off);
-                }
-                match kind {
-                    RuntimeStubKind::SysClose => {
-                        emit_sc_sys_close_body(
-                            &mut code,
-                            flags.needs_vfd_table,
-                            flags.has_chan_bind_eventfd,
-                            &tables.chans,
-                        )?;
-                        code.push(0xC3);
-                    }
-                    RuntimeStubKind::SysEpollCtl => {
-                        emit_sc_sys_epoll_ctl_body(&mut code, flags.needs_vfd_table)?;
-                        code.push(0xC3);
-                    }
-                    RuntimeStubKind::ChanSendRegion => {
-                        emit_sc_chan_send_region_stub(&mut code, true, shared_lib)?;
-                    }
-                    RuntimeStubKind::ChanTrySendRegion => {
-                        emit_sc_chan_send_region_stub(&mut code, false, shared_lib)?;
-                    }
-                    RuntimeStubKind::ChanRecvRegion => {
-                        emit_sc_chan_recv_region_stub(&mut code, true, shared_lib)?;
-                    }
-                    RuntimeStubKind::ChanTryRecvRegion => {
-                        emit_sc_chan_recv_region_stub(&mut code, false, shared_lib)?;
-                    }
-                    RuntimeStubKind::ChanBindEventfd => {
-                        emit_sc_chan_bind_eventfd_stub(&mut code, flags.needs_vfd_table)?;
-                    }
-                    RuntimeStubKind::ChanClose => {
-                        emit_sc_chan_close_stub(&mut code)?;
-                    }
-                    RuntimeStubKind::RegionNew => {
-                        emit_sc_region_new_stub(&mut code, shared_lib)?;
-                    }
-                    RuntimeStubKind::RegionGrow => {
-                        emit_sc_region_grow_stub(&mut code, shared_lib)?;
-                    }
-                    RuntimeStubKind::RegionFree => {
-                        emit_sc_region_free_stub(&mut code, shared_lib)?;
-                    }
-                    RuntimeStubKind::SysRead => {
-                        emit_sc_sys_read_body(
-                            &mut code,
-                            program.capability_mask,
-                            flags.needs_vfd_table,
-                            None,
-                        )?;
-                        code.push(0xC3);
-                    }
-                    RuntimeStubKind::SysWrite => {
-                        emit_sc_sys_write_body(
-                            &mut code,
-                            program.capability_mask,
-                            flags.needs_vfd_table,
-                            None,
-                        )?;
-                        code.push(0xC3);
-                    }
-                    RuntimeStubKind::SysSetsockopt => {
-                        emit_sc_sys_setsockopt_body(&mut code, flags.needs_vfd_table)?;
-                        code.push(0xC3);
-                    }
-                    RuntimeStubKind::ExitOob71 => {
-                        emit_sys_exit(&mut code, AOT_EXIT_GATHER_OOB as u32);
-                    }
-                }
-            }
-            for (patch_pos, kind) in patches.stub_patches {
-                let target_off = stub_offsets
-                    .get(kind as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or(AotError::UnsupportedGraph("unresolved runtime stub"))?;
-                patch_rel32(&mut code, patch_pos, target_off)?;
-            }
-        }
     } else {
         sc_emit_unit(
             &mut code,
@@ -15445,6 +16433,181 @@ fn emit_x86_64_scalar_control_flow(
             &mut patches,
             scratch,
         )?;
+    }
+
+    // 7. Emit shared out-of-line runtime helper stubs (only those actually referenced) and patch calls.
+    if !patches.stub_patches.is_empty() {
+        let mut used = [false; RUNTIME_STUB_COUNT];
+        for &(_, kind) in &patches.stub_patches {
+            if let Some(u) = used.get_mut(kind as usize) {
+                *u = true;
+            }
+        }
+        let mut stub_offsets: [Option<usize>; RUNTIME_STUB_COUNT] = [None; RUNTIME_STUB_COUNT];
+        let bulk_copy_core_off = if used
+            .get(RuntimeStubKind::BulkCopyRegU8 as usize)
+            .copied()
+            .unwrap_or(false)
+            || used
+                .get(RuntimeStubKind::BulkCopyConstRegU8 as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            while (code.len() & 15) != 0 {
+                code.push(0x90);
+            }
+            let off = code.len();
+            emit_sc_bulk_copy_u8_stub(&mut code)?;
+            Some(off)
+        } else {
+            None
+        };
+        let bulk_eq_core_off = if used
+            .get(RuntimeStubKind::BulkEqRegU8 as usize)
+            .copied()
+            .unwrap_or(false)
+            || used
+                .get(RuntimeStubKind::BulkEqConstRegU8 as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            while (code.len() & 15) != 0 {
+                code.push(0x90);
+            }
+            let off = code.len();
+            emit_sc_bulk_eq_u8_stub(&mut code)?;
+            Some(off)
+        } else {
+            None
+        };
+        let all_kinds = [
+            RuntimeStubKind::SysClose,
+            RuntimeStubKind::SysEpollCtl,
+            RuntimeStubKind::ChanSendRegion,
+            RuntimeStubKind::ChanTrySendRegion,
+            RuntimeStubKind::ChanRecvRegion,
+            RuntimeStubKind::ChanTryRecvRegion,
+            RuntimeStubKind::ChanBindEventfd,
+            RuntimeStubKind::ChanClose,
+            RuntimeStubKind::RegionNew,
+            RuntimeStubKind::RegionGrow,
+            RuntimeStubKind::RegionFree,
+            RuntimeStubKind::SysRead,
+            RuntimeStubKind::SysWrite,
+            RuntimeStubKind::SysSetsockopt,
+            RuntimeStubKind::ExitOob71,
+            RuntimeStubKind::BulkCopyRegU8,
+            RuntimeStubKind::BulkCopyConstRegU8,
+            RuntimeStubKind::BulkEqRegU8,
+            RuntimeStubKind::BulkEqConstRegU8,
+        ];
+        for kind in all_kinds {
+            if !used.get(kind as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            while (code.len() & 15) != 0 {
+                code.push(0x90);
+            }
+            let off = code.len();
+            if let Some(slot) = stub_offsets.get_mut(kind as usize) {
+                *slot = Some(off);
+            }
+            match kind {
+                RuntimeStubKind::SysClose => {
+                    emit_sc_sys_close_body(
+                        &mut code,
+                        flags.needs_vfd_table,
+                        flags.has_chan_bind_eventfd,
+                        &tables.chans,
+                    )?;
+                    code.push(0xC3);
+                }
+                RuntimeStubKind::SysEpollCtl => {
+                    emit_sc_sys_epoll_ctl_body(&mut code, flags.needs_vfd_table)?;
+                    code.push(0xC3);
+                }
+                RuntimeStubKind::ChanSendRegion => {
+                    emit_sc_chan_send_region_stub(&mut code, true, shared_lib)?;
+                }
+                RuntimeStubKind::ChanTrySendRegion => {
+                    emit_sc_chan_send_region_stub(&mut code, false, shared_lib)?;
+                }
+                RuntimeStubKind::ChanRecvRegion => {
+                    emit_sc_chan_recv_region_stub(&mut code, true, shared_lib)?;
+                }
+                RuntimeStubKind::ChanTryRecvRegion => {
+                    emit_sc_chan_recv_region_stub(&mut code, false, shared_lib)?;
+                }
+                RuntimeStubKind::ChanBindEventfd => {
+                    emit_sc_chan_bind_eventfd_stub(&mut code, flags.needs_vfd_table)?;
+                }
+                RuntimeStubKind::ChanClose => {
+                    emit_sc_chan_close_stub(&mut code)?;
+                }
+                RuntimeStubKind::RegionNew => {
+                    emit_sc_region_new_stub(&mut code, shared_lib)?;
+                }
+                RuntimeStubKind::RegionGrow => {
+                    emit_sc_region_grow_stub(&mut code, shared_lib)?;
+                }
+                RuntimeStubKind::RegionFree => {
+                    emit_sc_region_free_stub(&mut code, shared_lib)?;
+                }
+                RuntimeStubKind::SysRead => {
+                    emit_sc_sys_read_body(
+                        &mut code,
+                        program.capability_mask,
+                        flags.needs_vfd_table,
+                        None,
+                    )?;
+                    code.push(0xC3);
+                }
+                RuntimeStubKind::SysWrite => {
+                    emit_sc_sys_write_body(
+                        &mut code,
+                        program.capability_mask,
+                        flags.needs_vfd_table,
+                        None,
+                    )?;
+                    code.push(0xC3);
+                }
+                RuntimeStubKind::SysSetsockopt => {
+                    emit_sc_sys_setsockopt_body(&mut code, flags.needs_vfd_table)?;
+                    code.push(0xC3);
+                }
+                RuntimeStubKind::ExitOob71 => {
+                    emit_sys_exit(&mut code, AOT_EXIT_GATHER_OOB as u32);
+                }
+                RuntimeStubKind::BulkCopyRegU8 => {
+                    let core = bulk_copy_core_off
+                        .ok_or(AotError::UnsupportedGraph("missing BulkCopy core stub"))?;
+                    emit_sc_bulk_reg_reg_wrapper(&mut code, core)?;
+                }
+                RuntimeStubKind::BulkCopyConstRegU8 => {
+                    let core = bulk_copy_core_off
+                        .ok_or(AotError::UnsupportedGraph("missing BulkCopy core stub"))?;
+                    emit_sc_bulk_const_reg_wrapper(&mut code, core)?;
+                }
+                RuntimeStubKind::BulkEqRegU8 => {
+                    let core = bulk_eq_core_off
+                        .ok_or(AotError::UnsupportedGraph("missing BulkEq core stub"))?;
+                    emit_sc_bulk_reg_reg_wrapper(&mut code, core)?;
+                }
+                RuntimeStubKind::BulkEqConstRegU8 => {
+                    let core = bulk_eq_core_off
+                        .ok_or(AotError::UnsupportedGraph("missing BulkEq core stub"))?;
+                    emit_sc_bulk_const_reg_wrapper(&mut code, core)?;
+                }
+            }
+        }
+        for (patch_pos, kind) in patches.stub_patches {
+            let target_off = stub_offsets
+                .get(kind as usize)
+                .copied()
+                .flatten()
+                .ok_or(AotError::UnsupportedGraph("unresolved runtime stub"))?;
+            patch_rel32(&mut code, patch_pos, target_off)?;
+        }
     }
 
     if is_windows {
@@ -15513,6 +16676,8 @@ fn emit_x86_64_scalar_control_flow(
                 text_end_offset,
                 rodata_segment,
                 &patches.got_patches,
+                &patches.shared_pool_patches,
+                shared_pool_fini_off,
                 &export_stub_spans,
             )?;
         } else {
@@ -19710,6 +20875,11 @@ fn win64_record_iat(pos: usize, kind: crate::aot_windows::WinImportKind) {
     WIN64_IAT_PATCHES.with(|v| v.borrow_mut().push((pos, kind)));
 }
 
+#[inline]
+fn win64_record_data(pos: usize, kind: crate::aot_windows::WinDataKind) {
+    WIN64_DATA_PATCHES.with(|v| v.borrow_mut().push((pos, kind)));
+}
+
 /// Saves the Windows x64 TEB `NT_TIB.StackBase` (`gs:[0x08]`) and `NT_TIB.StackLimit` (`gs:[0x10]`)
 /// into `[r15 + SC_WIN_TEB_STACK_BASE_OFF / LIMIT_OFF]`. Clobbers `rax`.
 fn emit_win64_save_teb_stack_bounds(code: &mut Vec<u8>) {
@@ -20523,12 +21693,18 @@ fn prepare_shared_lib_elf64_prefix(
 }
 
 /// Finalizes a position-independent `ET_DYN` `ELF64` shared library on `x86_64` (`base_vaddr = 0`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ELF64 ET_DYN finalization wires dynamic tables, GOT patches, shared context pool .bss, DT_FINI, and exports"
+)]
 fn finalize_shared_lib_elf64(
     elf: &mut Vec<u8>,
     prep: &DynamicElfPrep,
     text_end_offset: usize,
     rodata_segment: Option<(u64, u64)>,
     got_patches: &[(usize, u16)],
+    shared_pool_patches: &[usize],
+    fini_off: Option<usize>,
     export_stub_spans: &[(usize, usize)],
 ) -> Result<(), AotError> {
     // 1. Patch `.dynsym` entries M+1..=M+E with `st_value` (0-based vaddr) and `st_size`.
@@ -20547,7 +21723,8 @@ fn finalize_shared_lib_elf64(
         sz_dst.copy_from_slice(&(stub_len as u64).to_le_bytes());
     }
 
-    // 2. Append 4 KiB-aligned RW `.dynamic` + `.got` segment (`base_vaddr = 0`).
+    // 2. Append 4 KiB-aligned RW `.dynamic` + `.got` segment (`base_vaddr = 0`) with zero-file-bloat
+    //    64-byte-aligned 4096-byte `.bss` tail for the lock-free `(meta, guarded_stack)` context pool.
     let rw_file_offset = usize::try_from(align_up_4096(elf.len() as u64))
         .map_err(|_e| AotError::UnsupportedGraph("shared RW segment offset overflow"))?;
     elf.resize(rw_file_offset, 0);
@@ -20562,6 +21739,9 @@ fn finalize_shared_lib_elf64(
     push_elf64_dyn(elf, 6, prep.dynsym_off as u64); // DT_SYMTAB
     push_elf64_dyn(elf, 10, prep.dynstr_sz as u64); // DT_STRSZ
     push_elf64_dyn(elf, 11, 24); // DT_SYMENT
+    if let Some(fini) = fini_off {
+        push_elf64_dyn(elf, 13, fini as u64); // DT_FINI
+    }
     if prep.rela_count > 0 {
         push_elf64_dyn(elf, 7, prep.rela_off as u64); // DT_RELA
         push_elf64_dyn(elf, 8, (prep.rela_count.saturating_mul(24)) as u64); // DT_RELASZ
@@ -20576,7 +21756,11 @@ fn finalize_shared_lib_elf64(
         got_file_offset.saturating_add(prep.rela_count.saturating_mul(8)),
         0,
     );
-    let rw_total_bytes = elf.len().saturating_sub(rw_file_offset);
+    let rw_filesz = elf.len().saturating_sub(rw_file_offset);
+    let pool_rel_off = (rw_filesz.saturating_add(crate::aot_windows::SHARED_CTX_POOL_STRIDE - 1))
+        & !(crate::aot_windows::SHARED_CTX_POOL_STRIDE - 1);
+    let pool_vaddr = rw_vaddr.saturating_add(pool_rel_off as u64);
+    let rw_memsz = pool_rel_off.saturating_add(crate::aot_windows::SHARED_CTX_POOL_BYTES);
 
     // 3. Patch `.rela.dyn` `r_offset` entries (0-based vaddr).
     for k in 0..prep.rela_count {
@@ -20588,7 +21772,7 @@ fn finalize_shared_lib_elf64(
         dst.copy_from_slice(&slot_vaddr.to_le_bytes());
     }
 
-    // 4. Patch all `call qword ptr [rip + disp32]` sites in `.text`.
+    // 4. Patch all `call qword ptr [rip + disp32]` GOT sites and `lea reg, [rip + pool]` sites in `.text`.
     for &(patch_pos, ffi_id) in got_patches {
         let idx = usize::from(ffi_id);
         if idx >= prep.rela_count {
@@ -20596,6 +21780,11 @@ fn finalize_shared_lib_elf64(
         }
         let target_pos = got_file_offset.saturating_add(idx.saturating_mul(8));
         patch_rel32(elf, patch_pos, target_pos)?;
+    }
+    let pool_target_pos = usize::try_from(pool_vaddr)
+        .map_err(|_e| AotError::UnsupportedGraph("shared context pool vaddr overflow"))?;
+    for &patch_pos in shared_pool_patches {
+        patch_rel32(elf, patch_pos, pool_target_pos)?;
     }
 
     // 5. Append `.shstrtab` and 7-entry ELF64 Section Header Table for `-l` linking & `readelf`.
@@ -20679,7 +21868,7 @@ fn finalize_shared_lib_elf64(
             },
         );
     }
-    // PT_LOAD RW (.dynamic + .got)
+    // PT_LOAD RW (.dynamic + .got + .bss shared context pool)
     push_elf64_phdr(
         &mut hdr,
         Elf64PhdrSpec {
@@ -20687,8 +21876,8 @@ fn finalize_shared_lib_elf64(
             p_flags: 6,
             p_offset: rw_file_offset as u64,
             p_vaddr: rw_vaddr,
-            p_filesz: rw_total_bytes as u64,
-            p_memsz: rw_total_bytes as u64,
+            p_filesz: rw_filesz as u64,
+            p_memsz: rw_memsz as u64,
             p_align: 0x1000,
         },
     );
@@ -20750,6 +21939,227 @@ fn emit_store_rsp_xmm(code: &mut Vec<u8>, disp: i32, xmm: u8) {
     code.push(0x80 | ((xmm & 7) << 3) | 4);
     code.push(0x24);
     code.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// Emits the Win64 `DllMain(hinstDLL [rcx], fdwReason [edx], lpvReserved [r8])` entry point at
+/// `.text` offset `0` (`RVA 0x1000`). On `DLL_PROCESS_DETACH` (`edx == 0`) with `lpvReserved == NULL`
+/// (`r8 == 0`, i.e. dynamic `FreeLibrary`), atomically drains all 64 slots of `WinDataKind::SharedCtxPool`
+/// and releases every cached `(stack_base, meta_base)` mapping via `VirtualFree(..., 0, MEM_RELEASE)`.
+fn emit_win64_shared_dll_main(code: &mut Vec<u8>) -> Result<(), AotError> {
+    // Early-return `TRUE (1)` before pushing any registers whenever `fdwReason != DLL_PROCESS_DETACH (0)`
+    // or `lpvReserved != NULL` (process-exit detach).
+    // test edx, edx; jz +6; mov eax, 1; ret
+    code.extend_from_slice(&[0x85, 0xD2, 0x74, 0x06, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+    // test r8, r8; jz +6; mov eax, 1; ret
+    code.extend_from_slice(&[
+        0x4D, 0x85, 0xC0, 0x74, 0x06, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
+    ]);
+
+    // Save non-volatile `rbx`, `r14`, `r15`.
+    code.extend_from_slice(&[0x53, 0x41, 0x56, 0x41, 0x57]);
+    // lea r14, [rip + SharedCtxPool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x35, 0, 0, 0, 0]);
+    win64_record_data(
+        code.len() - 4,
+        crate::aot_windows::WinDataKind::SharedCtxPool,
+    );
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx (slot = 0)
+
+    let slot_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x8B, 0x06]); // mov rax, [r14] (load-before-RMW)
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz next_slot
+    let skip_1 = code.len() - 4;
+    code.extend_from_slice(&[0x45, 0x31, 0xFF]); // xor r15d, r15d
+    code.extend_from_slice(&[0x4D, 0x87, 0x3E]); // xchg [r14], r15
+    code.extend_from_slice(&[0x4D, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // test r15, r15; jz next_slot
+    let skip_2 = code.len() - 4;
+
+    // Free guarded stack if mapped (`[r15 + SC_STACK_BASE_OFF] != 0`).
+    emit_load_reg_r15(code, REG_RCX, SC_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test rcx, rcx; jz skip_stack
+    let skip_stack = code.len() - 4;
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (dwSize = 0)
+    code.extend_from_slice(&[0x41, 0xB8]); // mov r8d, MEM_RELEASE
+    code.extend_from_slice(&crate::aot_windows::WIN_MEM_RELEASE.to_le_bytes());
+    win64_call_iat(code, crate::aot_windows::WinImportKind::VirtualFree);
+    let skip_stack_pos = code.len();
+    patch_rel32(code, skip_stack, skip_stack_pos)?;
+
+    // Free `r15` metadata buffer (`VirtualFree(r15, 0, MEM_RELEASE)`).
+    code.extend_from_slice(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+    code.extend_from_slice(&[0x41, 0xB8]); // mov r8d, MEM_RELEASE
+    code.extend_from_slice(&crate::aot_windows::WIN_MEM_RELEASE.to_le_bytes());
+    win64_call_iat(code, crate::aot_windows::WinImportKind::VirtualFree);
+
+    let next_slot = code.len();
+    patch_rel32(code, skip_1, next_slot)?;
+    patch_rel32(code, skip_2, next_slot)?;
+    code.extend_from_slice(&[
+        0x49,
+        0x83,
+        0xC6,
+        crate::aot_windows::SHARED_CTX_POOL_STRIDE as u8,
+    ]); // add r14, 64
+    code.extend_from_slice(&[0xFF, 0xC3]); // inc ebx
+    code.extend_from_slice(&[
+        0x83,
+        0xFB,
+        crate::aot_windows::SHARED_CTX_POOL_SLOTS as u8,
+        0x0F,
+        0x82,
+        0,
+        0,
+        0,
+        0,
+    ]); // cmp ebx, 64; jb slot_loop
+    let loop_back = code.len() - 4;
+    patch_rel32(code, loop_back, slot_loop)?;
+
+    code.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x5B]); // pop r15; pop r14; pop rbx
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
+    Ok(())
+}
+
+/// Emits the shared `x86_64` lock-free `(meta, guarded_stack)` context pool acquire helper
+/// (used by both `X86_64Linux` `.so` and `X86_64Windows` `.dll`).
+///
+/// Probes up to 64 cache-line-padded slots starting at `((rsp >> 12) ^ (rsp >> 21)) & 63` using
+/// load-before-`xchg`. On hit, zeroes `[meta .. meta + meta_bytes)` in user space while preserving
+/// `[meta + SC_STACK_BASE_OFF]` and `[meta + SC_META_BYTES_OFF]` and returns `rax = meta`. On miss,
+/// returns `rax = 0`.
+fn emit_sc_shared_ctx_pool_acquire(
+    code: &mut Vec<u8>,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
+    // lea r8, [rip + pool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x05, 0, 0, 0, 0]);
+    if is_win64_target() {
+        win64_record_data(
+            code.len() - 4,
+            crate::aot_windows::WinDataKind::SharedCtxPool,
+        );
+    } else {
+        patches.shared_pool_patches.push(code.len() - 4);
+    }
+    // ecx = ((rsp >> 12) ^ (rsp >> 21)) & 63; edx = 64
+    code.extend_from_slice(&[0x48, 0x89, 0xE1]); // mov rcx, rsp
+    code.extend_from_slice(&[0x48, 0xC1, 0xE9, 12]); // shr rcx, 12
+    code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+    code.extend_from_slice(&[0x48, 0xC1, 0xE8, 21]); // shr rax, 21
+    code.extend_from_slice(&[0x31, 0xC1]); // xor ecx, eax
+    code.extend_from_slice(&[0x83, 0xE1, 0x3F]); // and ecx, 63
+    code.extend_from_slice(&[
+        0xBA,
+        crate::aot_windows::SHARED_CTX_POOL_SLOTS as u8,
+        0,
+        0,
+        0,
+    ]); // mov edx, 64
+
+    let probe_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x89, 0xC9]); // mov r9, rcx
+    code.extend_from_slice(&[0x49, 0xC1, 0xE1, 6]); // shl r9, 6 (slot * 64)
+    code.extend_from_slice(&[0x4B, 0x8B, 0x04, 0x08]); // mov rax, [r8 + r9] (load-before-RMW)
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz next_slot
+    let empty_slot = code.len() - 4;
+    code.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    code.extend_from_slice(&[0x4F, 0x87, 0x14, 0x08]); // xchg [r8 + r9], r10
+    code.extend_from_slice(&[0x4D, 0x85, 0xD2, 0x0F, 0x85, 0, 0, 0, 0]); // test r10, r10; jnz got_ctx
+    let hit_patch = code.len() - 4;
+
+    let next_slot = code.len();
+    patch_rel32(code, empty_slot, next_slot)?;
+    code.extend_from_slice(&[0xFF, 0xC1, 0x83, 0xE1, 0x3F]); // inc ecx; and ecx, 63
+    code.extend_from_slice(&[0xFF, 0xCA, 0x0F, 0x85, 0, 0, 0, 0]); // dec edx; jnz probe_loop
+    let probe_back = code.len() - 4;
+    patch_rel32(code, probe_back, probe_loop)?;
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (pool miss)
+
+    let got_ctx = code.len();
+    patch_rel32(code, hit_patch, got_ctx)?;
+    // Preserve `SC_STACK_BASE_OFF` in `r8` and `SC_META_BYTES_OFF` in `r9`.
+    code.extend_from_slice(&[0x4D, 0x8B, 0x82]); // mov r8, [r10 + SC_STACK_BASE_OFF]
+    code.extend_from_slice(&SC_STACK_BASE_OFF.to_le_bytes());
+    code.extend_from_slice(&[0x4D, 0x8B, 0x8A]); // mov r9, [r10 + SC_META_BYTES_OFF]
+    code.extend_from_slice(&SC_META_BYTES_OFF.to_le_bytes());
+    // Zero `[r10 .. r10 + r9)` in user space via `rep stosq`.
+    code.extend_from_slice(&[0x4C, 0x89, 0xD7]); // mov rdi, r10
+    code.extend_from_slice(&[0x4C, 0x89, 0xC9]); // mov rcx, r9
+    code.extend_from_slice(&[0x48, 0xC1, 0xE9, 3]); // shr rcx, 3
+    code.extend_from_slice(&[0x31, 0xC0, 0xFC, 0xF3, 0x48, 0xAB]); // xor eax, eax; cld; rep stosq
+                                                                   // Restore preserved `SC_STACK_BASE_OFF` and `SC_META_BYTES_OFF`.
+    code.extend_from_slice(&[0x4D, 0x89, 0x82]); // mov [r10 + SC_STACK_BASE_OFF], r8
+    code.extend_from_slice(&SC_STACK_BASE_OFF.to_le_bytes());
+    code.extend_from_slice(&[0x4D, 0x89, 0x8A]); // mov [r10 + SC_META_BYTES_OFF], r9
+    code.extend_from_slice(&SC_META_BYTES_OFF.to_le_bytes());
+    code.extend_from_slice(&[0x4C, 0x89, 0xD0, 0xC3]); // mov rax, r10; ret
+    Ok(())
+}
+
+/// Emits the Linux `x86_64` `DT_FINI` (`13`) destructor that atomically drains all 64 slots of the
+/// shared context pool and `SYS_munmap`s every cached `(stack_base, meta_base)` mapping on `dlclose`.
+fn emit_sc_shared_ctx_pool_fini(
+    code: &mut Vec<u8>,
+    stack_total_bytes: u64,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
+    // Save System V callee-saved `rbx`, `r14`, `r15`.
+    code.extend_from_slice(&[0x53, 0x41, 0x56, 0x41, 0x57]);
+    // lea r14, [rip + pool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x35, 0, 0, 0, 0]);
+    patches.shared_pool_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx (slot = 0)
+
+    let slot_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x8B, 0x06]); // mov rax, [r14] (load-before-RMW)
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz next_slot
+    let skip_1 = code.len() - 4;
+    code.extend_from_slice(&[0x45, 0x31, 0xFF]); // xor r15d, r15d
+    code.extend_from_slice(&[0x4D, 0x87, 0x3E]); // xchg [r14], r15
+    code.extend_from_slice(&[0x4D, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // test r15, r15; jz next_slot
+    let skip_2 = code.len() - 4;
+
+    // Unmap guarded stack if non-zero.
+    emit_load_reg_r15(code, REG_RDI, SC_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // test rdi, rdi; jz skip_stack
+    let skip_stack = code.len() - 4;
+    emit_movabs_reg(code, REG_RSI, stack_total_bytes);
+    emit_sc_sys_munmap(code);
+    let skip_stack_pos = code.len();
+    patch_rel32(code, skip_stack, skip_stack_pos)?;
+
+    // Unmap `r15` metadata buffer.
+    code.extend_from_slice(&[0x4C, 0x89, 0xFF]); // mov rdi, r15
+    emit_load_reg_r15(code, REG_RSI, SC_META_BYTES_OFF);
+    emit_sc_sys_munmap(code);
+
+    let next_slot = code.len();
+    patch_rel32(code, skip_1, next_slot)?;
+    patch_rel32(code, skip_2, next_slot)?;
+    code.extend_from_slice(&[
+        0x49,
+        0x83,
+        0xC6,
+        crate::aot_windows::SHARED_CTX_POOL_STRIDE as u8,
+    ]); // add r14, 64
+    code.extend_from_slice(&[0xFF, 0xC3]); // inc ebx
+    code.extend_from_slice(&[
+        0x83,
+        0xFB,
+        crate::aot_windows::SHARED_CTX_POOL_SLOTS as u8,
+        0x0F,
+        0x82,
+        0,
+        0,
+        0,
+        0,
+    ]); // cmp ebx, 64; jb slot_loop
+    let loop_back = code.len() - 4;
+    patch_rel32(code, loop_back, slot_loop)?;
+
+    code.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x5B, 0xC3]); // pop r15; pop r14; pop rbx; ret
+    Ok(())
 }
 
 /// Emits the shared trap landing pad (`edi = trap_code`, clears `rdx = 0`) followed immediately by
@@ -21055,7 +22465,73 @@ fn emit_sc_shared_trap_and_epilogue(
         patch_rel32(code, skip_chan, skip_chan_pos)?;
     }
 
-    // 4. Unmap private guarded stack if mapped (`[r15 + SC_STACK_BASE_OFF] != 0`).
+    // 4. Return `(r15, guarded_stack)` to the lock-free context pool whenever `status != 74` and
+    //    `[r15 + SC_STACK_BASE_OFF] != 0`; fall back to `munmap`/`VirtualFree` when full or OOM.
+    code.extend_from_slice(&[
+        0x41,
+        0x83,
+        0xFC,
+        AOT_EXIT_REGION_OOM as u8,
+        0x0F,
+        0x84,
+        0,
+        0,
+        0,
+        0,
+    ]); // cmp r12d, 74; je fallback_unmap
+    let fallback_oom = code.len() - 4;
+    emit_load_reg_r15(code, REG_RAX, SC_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz fallback_unmap
+    let fallback_no_stack = code.len() - 4;
+
+    // lea r8, [rip + pool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x05, 0, 0, 0, 0]);
+    if is_win64_target() {
+        win64_record_data(
+            code.len() - 4,
+            crate::aot_windows::WinDataKind::SharedCtxPool,
+        );
+    } else {
+        patches.shared_pool_patches.push(code.len() - 4);
+    }
+    // ecx = ((rsp >> 12) ^ (rsp >> 21)) & 63; edx = 64
+    code.extend_from_slice(&[0x48, 0x89, 0xE1]); // mov rcx, rsp
+    code.extend_from_slice(&[0x48, 0xC1, 0xE9, 12]); // shr rcx, 12
+    code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+    code.extend_from_slice(&[0x48, 0xC1, 0xE8, 21]); // shr rax, 21
+    code.extend_from_slice(&[0x31, 0xC1]); // xor ecx, eax
+    code.extend_from_slice(&[0x83, 0xE1, 0x3F]); // and ecx, 63
+    code.extend_from_slice(&[
+        0xBA,
+        crate::aot_windows::SHARED_CTX_POOL_SLOTS as u8,
+        0,
+        0,
+        0,
+    ]); // mov edx, 64
+
+    let rel_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x89, 0xC9]); // mov r9, rcx
+    code.extend_from_slice(&[0x49, 0xC1, 0xE1, 6]); // shl r9, 6
+    code.extend_from_slice(&[0x4B, 0x8B, 0x04, 0x08]); // mov rax, [r8 + r9] (load-before-CAS)
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz rel_next
+    let occupied_slot = code.len() - 4;
+    // rax is 0; attempt CAS `0 -> r15` into `[r8 + r9]`.
+    code.extend_from_slice(&[0xF0, 0x4F, 0x0F, 0xB1, 0x3C, 0x08]); // lock cmpxchg [r8 + r9], r15
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz pooled_done
+    let pooled_done_patch = code.len() - 4;
+
+    let rel_next = code.len();
+    patch_rel32(code, occupied_slot, rel_next)?;
+    code.extend_from_slice(&[0xFF, 0xC1, 0x83, 0xE1, 0x3F]); // inc ecx; and ecx, 63
+    code.extend_from_slice(&[0xFF, 0xCA, 0x0F, 0x85, 0, 0, 0, 0]); // dec edx; jnz rel_loop
+    let rel_back = code.len() - 4;
+    patch_rel32(code, rel_back, rel_loop)?;
+
+    // Fallback unmap path: unmap private guarded stack if mapped (`[r15 + SC_STACK_BASE_OFF] != 0`)
+    // and unmap `r15` metadata page(s) (`[r15 + SC_META_BYTES_OFF]`).
+    let fallback_pos = code.len();
+    patch_rel32(code, fallback_oom, fallback_pos)?;
+    patch_rel32(code, fallback_no_stack, fallback_pos)?;
     emit_load_reg_r15(code, REG_RDI, SC_STACK_BASE_OFF);
     code.extend_from_slice(&[0x48, 0x85, 0xFF]); // test rdi, rdi
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz skip_stack
@@ -21069,6 +22545,9 @@ fn emit_sc_shared_trap_and_epilogue(
     code.extend_from_slice(&[0x4C, 0x89, 0xFF]); // mov rdi, r15
     emit_load_reg_r15(code, REG_RSI, SC_META_BYTES_OFF);
     emit_sc_sys_munmap(code);
+
+    let pooled_done_pos = code.len();
+    patch_rel32(code, pooled_done_patch, pooled_done_pos)?;
 
     // 6. Populate `rul_abi_result_t`, restore host stack/regs, `ret`.
     if is_win64_target() {
@@ -21095,6 +22574,38 @@ fn emit_sc_shared_trap_and_epilogue(
     Ok(epilogue_off)
 }
 
+/// Returns the verified bitmask of region slots whose `FuncRegionEffect` precondition is `Owned`
+/// at entry to `func_id`. When `func_id` declares no `FuncRegionEffect` proofs, returns `u64::MAX`
+/// (matching the verifier's default of all declared regions owned).
+pub(crate) fn compute_export_pre_owned_mask(program: &RulProgram, func_id: u16) -> u64 {
+    let mut has_any = false;
+    let mut pre_owned: u64 = 0;
+    for proof in &program.proofs {
+        if proof.rule_kind != ProofRuleKind::FuncRegionEffect {
+            continue;
+        }
+        let Some(eff) = proof.decode_func_region_effect() else {
+            continue;
+        };
+        if eff.func_id != func_id {
+            continue;
+        }
+        has_any = true;
+        if let Some(slot) = eff.slot {
+            if eff.pre == crate::bytecode::RegionState::Owned
+                && usize::from(slot) < MAX_REGION_SLOTS
+            {
+                pre_owned |= 1u64 << slot;
+            }
+        }
+    }
+    if has_any {
+        pre_owned
+    } else {
+        u64::MAX
+    }
+}
+
 /// Emits one position-independent System V AMD64 C-ABI export stub for `exp`.
 #[expect(
     clippy::too_many_arguments,
@@ -21103,12 +22614,14 @@ fn emit_sc_shared_trap_and_epilogue(
 )]
 fn emit_sc_shared_export_stub(
     code: &mut Vec<u8>,
+    program: &RulProgram,
     exp: &ExportSymbol,
     regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
     tables: &AotDispatchTables,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
     stack_total_bytes: u64,
+    pool_acquire_off: usize,
     trap_landing_off: usize,
     epilogue_off: usize,
     patches: &mut AotPatchLists,
@@ -21349,7 +22862,14 @@ fn emit_sc_shared_export_stub(
         }
     }
 
-    // 4. Map isolated `r15` metadata page(s) (before `r15` is valid, OOM returns 74 directly on host stack!).
+    // 4. Acquire a cached `(r15, guarded_stack)` context from the lock-free pool, or on miss
+    //    map isolated `r15` metadata page(s) (OOM before `r15` is valid returns 74 on host stack).
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call shared_ctx_pool_acquire
+    let acq_call_patch = code.len() - 4;
+    patch_rel32(code, acq_call_patch, pool_acquire_off)?;
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz pool_hit
+    let pool_hit_patch = code.len() - 4;
+
     let r15_len: u32 = if is_windows {
         if needs_vfd_table {
             crate::aot_windows::WIN_META_BYTES_VFD
@@ -21392,6 +22912,15 @@ fn emit_sc_shared_export_stub(
     code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
     emit_movabs_reg(code, REG_RAX, u64::from(r15_len));
     emit_store_r15_reg(code, REG_RAX, SC_META_BYTES_OFF);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp have_meta
+    let miss_done_patch = code.len() - 4;
+
+    let pool_hit_pos = code.len();
+    patch_rel32(code, pool_hit_patch, pool_hit_pos)?;
+    code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
+    let have_meta_pos = code.len();
+    patch_rel32(code, miss_done_patch, have_meta_pos)?;
+
     code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
     emit_store_r15_reg(code, REG_RAX, SC_LANDING_SP_OFF);
     if is_windows {
@@ -21415,7 +22944,11 @@ fn emit_sc_shared_export_stub(
         emit_store_r15_reg(code, REG_RAX, SC_VFD_BASE_OFF);
     }
 
-    // 5. Map private guarded execution stack (`8 * MAX_STACK_UNITS + 4096`) + bottom guard page.
+    // 5. Map private guarded execution stack (`8 * MAX_STACK_UNITS + 4096`) + bottom guard page
+    //    (skipped completely on pool hit when `[r15 + SC_STACK_BASE_OFF] != 0`).
+    emit_load_reg_r15(code, REG_RAX, SC_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz have_stack
+    let have_stack_patch = code.len() - 4;
     emit_movabs_reg(code, REG_RSI, stack_total_bytes);
     emit_sc_sys_mmap_anon(code);
     emit_store_r15_reg(code, REG_RAX, SC_STACK_BASE_OFF);
@@ -21434,13 +22967,18 @@ fn emit_sc_shared_export_stub(
         code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
         emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
     }
+    let have_stack_pos = code.len();
+    patch_rel32(code, have_stack_patch, have_stack_pos)?;
 
-    // 6. Pre-map unbound `Plain` regions with `min_len > 0` (e.g. linked stdlib internal buffers) and channel arena.
+    // 6. Pre-map unbound `Plain` regions with `min_len > 0` that are actually in `exp.func_id`'s
+    //    verified `pre_owned` footprint (avoiding unnecessary `mmap`/`munmap` on exports that do
+    //    not touch sibling stdlib buffers) and optional channel arena.
+    let exp_pre_owned_mask = compute_export_pre_owned_mask(program, exp.func_id);
     for (slot, decl_opt) in regions.iter().enumerate() {
         let Some(decl) = *decl_opt else {
             continue;
         };
-        if ((pinned_mask >> slot) & 1) != 0 {
+        if ((pinned_mask >> slot) & 1) != 0 || ((exp_pre_owned_mask >> slot) & 1) == 0 {
             continue;
         }
         if decl.role == RegionRole::Plain && decl.min_len > 0 {

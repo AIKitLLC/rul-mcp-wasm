@@ -1,14 +1,14 @@
-//! Structured, machine-actionable JSON diagnostics and `.rls` repair hints across all Rul static stages.
+//! Structured, machine-actionable JSON diagnostics and `.rul` repair hints across all Rul static stages.
 //!
 //! Covers 100% of variants across:
 //! - Stage `"format"`   : [`RulFormatError`] (`RUL-E001`..=`RUL-E013`)
-//! - Stage `"assemble"` : [`RlsError`] & [`TranspileError`] (`RUL-E014`..=`RUL-E018`)
+//! - Stage `"assemble"` : [`RulError`] & [`TranspileError`] (`RUL-E014`..=`RUL-E018`)
 //! - Stage `"verify"`   : [`VerifyErrorKind`] (`RUL-E019`..=`RUL-E064`)
 //! - Stage `"link"`     : [`LinkError`] (`RUL-E065`..=`RUL-E088`)
 //!
 //! All five compiler error enums are matched exhaustively with zero wildcard (`_ =>`) catch-all arms
 //! so any newly introduced compiler error variant is forced at compile time to declare a stable
-//! `RUL-E*` error code and actionable `.rls` repair hint.
+//! `RUL-E*` error code and actionable `.rul` repair hint.
 //!
 //! Rich program/symbol context (`func_id`, `opcode`, region/FFI names, exact next `proof` index) is
 //! computed lazily on the cold error path so successful $O(N)$ verification pays zero overhead.
@@ -23,7 +23,7 @@ use crate::bytecode::{
     CAP_FS_WRITE, CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_STORAGE_DMA, CAP_TASK,
 };
 use crate::linker::LinkError;
-use crate::transpiler::{RlsError, TranspileError};
+use crate::transpiler::{RulError, TranspileError};
 use crate::verifier::{ValueShape, VerifyDiagnostic, VerifyErrorKind};
 
 /// Total number of dense `RUL-E001`..=`RUL-E093` diagnostic codes across all four static stages.
@@ -37,7 +37,7 @@ pub struct StructuredDiagnostic {
     pub stage: &'static str,
     /// Stable dense error code (`"RUL-E001"`..=`"RUL-E093"`).
     pub code: &'static str,
-    /// Optional 1-based `.rls` source line (populated during `"assemble"` stage).
+    /// Optional 1-based `.rul` source line (populated during `"assemble"` stage).
     pub line: Option<usize>,
     /// Optional offending 128-bit [`NodeFrame`] index.
     pub node_idx: Option<u32>,
@@ -53,7 +53,7 @@ pub struct StructuredDiagnostic {
     pub actual: Option<String>,
     /// Actionable repair instruction tailored for AI agents and developers.
     pub repair_hint: String,
-    /// Concrete `.rls` repair snippet illustrating the fix.
+    /// Concrete `.rul` repair snippet illustrating the fix.
     pub example_fix: String,
 }
 
@@ -165,7 +165,7 @@ fn write_opt_str(out: &mut String, val: Option<&str>) {
     }
 }
 
-/// Formats a Rul hardware capability bitmask into canonical `.rls` symbolic flag syntax
+/// Formats a Rul hardware capability bitmask into canonical `.rul` symbolic flag syntax
 /// (e.g. `"STDIO|DIVERGE"`, `"FFI"`, `"NET|TASK"`, or `"NONE"`).
 #[must_use]
 pub fn format_cap_mask_symbolic(mask: u64) -> String {
@@ -200,7 +200,7 @@ pub fn format_cap_mask_symbolic(mask: u64) -> String {
     parts.join("|")
 }
 
-const fn elem_rls_name(elem: ElemType) -> &'static str {
+const fn elem_rul_name(elem: ElemType) -> &'static str {
     match elem {
         ElemType::F64 => "f64",
         ElemType::I64 => "i64",
@@ -209,7 +209,7 @@ const fn elem_rls_name(elem: ElemType) -> &'static str {
     }
 }
 
-const fn scalar_lane_rls(elem: ElemType) -> &'static str {
+const fn scalar_lane_rul(elem: ElemType) -> &'static str {
     match elem {
         ElemType::F64 => "f64x1",
         ElemType::I64 => "i64x1",
@@ -218,7 +218,7 @@ const fn scalar_lane_rls(elem: ElemType) -> &'static str {
     }
 }
 
-const fn link_kind_rls(kind: LinkSymbolKind) -> &'static str {
+const fn link_kind_rul(kind: LinkSymbolKind) -> &'static str {
     match kind {
         LinkSymbolKind::Func => "func",
         LinkSymbolKind::Region => "region",
@@ -226,7 +226,7 @@ const fn link_kind_rls(kind: LinkSymbolKind) -> &'static str {
     }
 }
 
-const fn region_role_rls(role: RegionRole) -> &'static str {
+const fn region_role_rul(role: RegionRole) -> &'static str {
     match role {
         RegionRole::Plain => "plain",
         RegionRole::Input => "input",
@@ -234,7 +234,7 @@ const fn region_role_rls(role: RegionRole) -> &'static str {
     }
 }
 
-const fn ffi_param_rls(kind: FfiParamKind) -> &'static str {
+const fn ffi_param_rul(kind: FfiParamKind) -> &'static str {
     match kind {
         FfiParamKind::I64 => "i64",
         FfiParamKind::F64 => "f64",
@@ -244,7 +244,7 @@ const fn ffi_param_rls(kind: FfiParamKind) -> &'static str {
     }
 }
 
-const fn ffi_buf_mode_rls(mode: FfiBufMode) -> &'static str {
+const fn ffi_buf_mode_rul(mode: FfiBufMode) -> &'static str {
     match mode {
         FfiBufMode::PtrRo => "ptr_ro",
         FfiBufMode::PtrNul => "ptr_nul",
@@ -303,47 +303,47 @@ pub fn diagnose_format_error(err: &RulFormatError) -> StructuredDiagnostic {
             "RUL-E001",
             Some("8-byte header magic RUL\\x00\\x01\\x00\\x00\\x00".to_owned()),
             Some("non-Rul binary header".to_owned()),
-            "Input file is not a valid .rl binary. If this is symbolic text IR, use the `.rls` extension or re-assemble with `rul build`.".to_owned(),
-            "rul check src/main.rls".to_owned(),
+            "Input file is not a valid .rl binary. If this is symbolic text IR, use the `.rul` extension or re-assemble with `rul build`.".to_owned(),
+            "rul check src/main.rul".to_owned(),
         ),
         RulFormatError::TruncatedSection(sec) => (
             "RUL-E002",
             Some(format!("complete .rl section '{sec}'")),
             Some(format!("truncated section '{sec}'")),
             format!(
-                "Binary .rl image ended prematurely inside section '{sec}'. Re-assemble from canonical .rls source."
+                "Binary .rl image ended prematurely inside section '{sec}'. Re-assemble from canonical .rul source."
             ),
-            "rul build src/main.rls".to_owned(),
+            "rul build src/main.rul".to_owned(),
         ),
         RulFormatError::SectionTooLarge => (
             "RUL-E003",
             Some("section item count within bounded .rl limits".to_owned()),
             Some("section count exceeds MAX_SECTION_ITEMS / bounded limit".to_owned()),
             "Reduce arena, proof, node, or metadata section size within bounded .rl header limits, or split into linked modules.".to_owned(),
-            "rul link mod_a.rls mod_b.rls -o app.rl".to_owned(),
+            "rul link mod_a.rul mod_b.rul -o app.rl".to_owned(),
         ),
         RulFormatError::LengthMismatch { expected, actual } => (
             "RUL-E004",
             Some(format!("{expected} bytes")),
             Some(format!("{actual} bytes")),
             format!(
-                "Binary .rl byte length ({actual}) does not match header section table ({expected}). Regenerate the .rl file from .rls."
+                "Binary .rl byte length ({actual}) does not match header section table ({expected}). Regenerate the .rl file from .rul."
             ),
-            "rul build src/main.rls".to_owned(),
+            "rul build src/main.rul".to_owned(),
         ),
         RulFormatError::HashMismatch { expected, actual } => (
             "RUL-E005",
             Some(format!("{expected:#018x}")),
             Some(format!("{actual:#018x}")),
             "Content-addressed graph hash in the .rl header does not match payload frames. Re-pack the binary via `RulProgram::to_rl_bytes()` or `rul build`.".to_owned(),
-            "rul build src/main.rls".to_owned(),
+            "rul build src/main.rul".to_owned(),
         ),
         RulFormatError::UnknownOpcode(op) => (
             "RUL-E006",
             Some("valid Rul ISA opcode byte".to_owned()),
             Some(format!("{op:#04x}")),
             format!(
-                "Byte {op:#04x} is not a recognized Rul ISA opcode. Decompile/rebuild from valid .rls mnemonics."
+                "Byte {op:#04x} is not a recognized Rul ISA opcode. Decompile/rebuild from valid .rul mnemonics."
             ),
             "node $n0 = ConstI64 i64x1 const_i64=0".to_owned(),
         ),
@@ -352,7 +352,7 @@ pub fn diagnose_format_error(err: &RulFormatError) -> StructuredDiagnostic {
             Some("valid TypeLane encoding (f64x1/f64x8/i64x1/u8x1/maskx1/maskx8)".to_owned()),
             Some(format!("{tl:#04x}")),
             format!(
-                "Invalid TypeLane byte {tl:#04x}. Use a valid symbolic lane annotation in .rls such as `f64x1`, `f64x8`, `i64x1`, `u8x1`, `maskx1`, or `maskx8`."
+                "Invalid TypeLane byte {tl:#04x}. Use a valid symbolic lane annotation in .rul such as `f64x1`, `f64x8`, `i64x1`, `u8x1`, `maskx1`, or `maskx8`."
             ),
             "node $n0 = ConstI64 i64x1 const_i64=0".to_owned(),
         ),
@@ -361,7 +361,7 @@ pub fn diagnose_format_error(err: &RulFormatError) -> StructuredDiagnostic {
             Some("valid ScheduleHint encoding (pol=l1|simd|multicore)".to_owned()),
             Some(format!("{sh:#04x}")),
             format!(
-                "Invalid ScheduleHint byte {sh:#04x}. Specify `pol=l1`, `pol=simd`, or `pol=multicore` in .rls."
+                "Invalid ScheduleHint byte {sh:#04x}. Specify `pol=l1`, `pol=simd`, or `pol=multicore` in .rul."
             ),
             "node $n0 = ConstF64 f64x1 fg=0 pol=l1 const=1.0".to_owned(),
         ),
@@ -388,7 +388,7 @@ pub fn diagnose_format_error(err: &RulFormatError) -> StructuredDiagnostic {
             Some("all-zero reserved header bytes [52..64]".to_owned()),
             Some("non-zero reserved header bytes".to_owned()),
             "Reserved header bytes [52..64] must be zero. Re-serialize the program via `RulProgram::to_rl_bytes()`.".to_owned(),
-            "rul build src/main.rls".to_owned(),
+            "rul build src/main.rul".to_owned(),
         ),
         RulFormatError::InvalidLinkMetadata(reason) => (
             "RUL-E012",
@@ -435,7 +435,7 @@ pub fn diagnose_format_error(err: &RulFormatError) -> StructuredDiagnostic {
 }
 
 // ============================================================================
-// Stage 2: Symbolic Assembly Diagnostics (`RlsError` & `TranspileError`: RUL-E014..=RUL-E018)
+// Stage 2: Symbolic Assembly Diagnostics (`RulError` & `TranspileError`: RUL-E014..=RUL-E018)
 // ============================================================================
 
 /// Maps a [`TranspileError`] to a [`StructuredDiagnostic`] (`RUL-E016`..=`RUL-E018`).
@@ -468,7 +468,7 @@ pub fn diagnose_transpile_error(err: &TranspileError) -> StructuredDiagnostic {
             expected: Some(format!("unique symbolic node name (not reusing '{sym}')")),
             actual: Some(format!("duplicate symbol '{sym}'")),
             repair_hint: format!(
-                "Rename the second `{sym}` binding to a unique SSA name (every `node $name` in `.rls` must be distinct)."
+                "Rename the second `{sym}` binding to a unique SSA name (every `node $name` in `.rul` must be distinct)."
             ),
             example_fix: format!("node {sym}_2 = ConstI64 i64x1 const_i64=0"),
         },
@@ -491,7 +491,7 @@ pub fn diagnose_transpile_error(err: &TranspileError) -> StructuredDiagnostic {
     }
 }
 
-fn suggest_rls_line_parse_hint(message: &str) -> (Option<String>, Option<String>, String, String) {
+fn suggest_rul_line_parse_hint(message: &str) -> (Option<String>, Option<String>, String, String) {
     if message.contains("unknown opcode") {
         let actual = extract_single_quoted(message).map(str::to_owned);
         let suggestion = actual
@@ -539,21 +539,21 @@ fn suggest_rls_line_parse_hint(message: &str) -> (Option<String>, Option<String>
         (
             Some("output $<node_label>".to_owned()),
             Some(message.to_owned()),
-            "End the `.rls` program with a valid `output $<node>` directive naming an existing node.".to_owned(),
+            "End the `.rul` program with a valid `output $<node>` directive naming an existing node.".to_owned(),
             "output $n0".to_owned(),
         )
     } else if message.contains("unknown directive") {
         (
-            Some("valid .rls directive (cap, arena, proof, data, br_table, call_table, export, import, ffi, node, output)".to_owned()),
+            Some("valid .rul directive (cap, arena, proof, data, br_table, call_table, export, import, ffi, node, output)".to_owned()),
             Some(message.to_owned()),
-            "Start each non-comment line with a valid `.rls` directive (`cap`, `arena`, `proof`, `data`, `export`, `import`, `ffi`, `node`, `output`).".to_owned(),
+            "Start each non-comment line with a valid `.rul` directive (`cap`, `arena`, `proof`, `data`, `export`, `import`, `ffi`, `node`, `output`).".to_owned(),
             "node $n0 = ConstI64 i64x1 const_i64=0".to_owned(),
         )
     } else {
         (
-            Some("valid .rls directive or `node $<name> = <Opcode> <lane> ...`".to_owned()),
+            Some("valid .rul directive or `node $<name> = <Opcode> <lane> ...`".to_owned()),
             Some(message.to_owned()),
-            format!("Fix the `.rls` syntax error on this line: {message}."),
+            format!("Fix the `.rul` syntax error on this line: {message}."),
             "node $n0 = ConstI64 i64x1 const_i64=0".to_owned(),
         )
     }
@@ -660,13 +660,13 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev.get(n).copied().unwrap_or(usize::MAX)
 }
 
-/// Maps an [`RlsError`] from [`crate::transpiler::assemble_rls`] to a [`StructuredDiagnostic`]
+/// Maps an [`RulError`] from [`crate::transpiler::assemble_rul`] to a [`StructuredDiagnostic`]
 /// (`RUL-E014`..=`RUL-E018`).
 #[must_use]
-pub fn diagnose_rls_error(err: &RlsError) -> StructuredDiagnostic {
+pub fn diagnose_rul_error(err: &RulError) -> StructuredDiagnostic {
     match err {
-        RlsError::LineParse { line, message } => {
-            let (expected, actual, repair_hint, example_fix) = suggest_rls_line_parse_hint(message);
+        RulError::LineParse { line, message } => {
+            let (expected, actual, repair_hint, example_fix) = suggest_rul_line_parse_hint(message);
             StructuredDiagnostic {
                 stage: "assemble",
                 code: "RUL-E014",
@@ -681,8 +681,8 @@ pub fn diagnose_rls_error(err: &RlsError) -> StructuredDiagnostic {
                 example_fix,
             }
         }
-        RlsError::Symbol(transpile_err) => diagnose_transpile_error(transpile_err),
-        RlsError::EmptyProgram => StructuredDiagnostic {
+        RulError::Symbol(transpile_err) => diagnose_transpile_error(transpile_err),
+        RulError::EmptyProgram => StructuredDiagnostic {
             stage: "assemble",
             code: "RUL-E015",
             line: None,
@@ -755,7 +755,7 @@ impl<'a> VerifyContext<'a> {
                     if let Some((elem, _role)) =
                         ProofEntry::decode_region_decl_witness(proof.witness_node)
                     {
-                        return scalar_lane_rls(elem);
+                        return scalar_lane_rul(elem);
                     }
                 }
             }
@@ -920,7 +920,7 @@ fn find_enclosing_func(program: &RulProgram, target_idx: u32) -> (Option<u16>, O
 }
 
 /// Maps a [`VerifyDiagnostic`] with full [`RulProgram`] context (enclosing `func_id`, `opcode`,
-/// region/FFI symbol names, and copy-pasteable `.rls` fixes) to a [`StructuredDiagnostic`]
+/// region/FFI symbol names, and copy-pasteable `.rul` fixes) to a [`StructuredDiagnostic`]
 /// (`RUL-E019`..=`RUL-E064`).
 #[must_use]
 pub fn diagnose_verify_error(
@@ -1041,9 +1041,9 @@ fn build_control_flow_guidance(
         let callee_id = ctx.frame.map_or(0, |f| f.in_a);
         if let Some(sig) = ctx.lookup_func_sig(callee_id) {
             let params_s: Vec<&str> = (0..usize::from(sig.arity))
-                .filter_map(|i| sig.params.get(i).copied().map(elem_rls_name))
+                .filter_map(|i| sig.params.get(i).copied().map(elem_rul_name))
                 .collect();
-            let ret_lane = scalar_lane_rls(sig.ret_elem.unwrap_or(ElemType::I64));
+            let ret_lane = scalar_lane_rul(sig.ret_elem.unwrap_or(ElemType::I64));
             let example_fix = match sig.arity {
                 0 => format!("node $res = Call {ret_lane} a={callee_id} b=none c=none"),
                 1 => format!("node $res = Call {ret_lane} a={callee_id} b=$arg0 c=none"),
@@ -1126,7 +1126,7 @@ fn build_control_flow_guidance(
             format!(
                 "Executable verification requires a 0-arity entry function ({reason}). If this is a linkable library module, verify with `rul check --module` or MCP `mode=\"module\"`."
             ),
-            "rul check --module lib.rls".to_owned(),
+            "rul check --module lib.rul".to_owned(),
         );
     }
 
@@ -1148,8 +1148,8 @@ fn build_ffi_use_guidance(
             if let Some((slot, actual_mode, expected_param, arg_idx, sym)) =
                 ctx.find_ffi_mode_mismatch(node_idx, frame)
             {
-                let exp_s = ffi_param_rls(expected_param);
-                let act_s = ffi_buf_mode_rls(actual_mode);
+                let exp_s = ffi_param_rul(expected_param);
+                let act_s = ffi_buf_mode_rul(actual_mode);
                 return (
                     Some(format!("FfiBuf mode '{exp_s}' for param #{arg_idx} of '{sym}'")),
                     Some(format!("FfiBuf mode '{act_s}' on region slot {slot}")),
@@ -1173,7 +1173,7 @@ fn build_ffi_use_guidance(
             let (ffi_id, _) = frame.decode_in_a_u16_pair();
             if let Some((_, imp)) = ctx.lookup_ffi_import(ffi_id) {
                 let params_s: Vec<&str> = (0..usize::from(imp.arity))
-                    .filter_map(|i| imp.params.get(i).copied().map(ffi_param_rls))
+                    .filter_map(|i| imp.params.get(i).copied().map(ffi_param_rul))
                     .collect();
                 let ret_lane = match imp.ret {
                     crate::bytecode::FfiRetKind::F64 => "f64x1",
@@ -1298,7 +1298,7 @@ fn diagnose_verify_with_ctx(
             Some(format!("declared arena id {arena_id}")),
             Some(format!("undeclared arena id {arena_id}")),
             format!(
-                "Declare `arena {arena_id}` in the `.rls` header before referencing it with `ArenaInput` or `ArenaMutate`."
+                "Declare `arena {arena_id}` in the `.rul` header before referencing it with `ArenaInput` or `ArenaMutate`."
             ),
             format!("arena {arena_id} len=1024 lane=f64x8 mut=false align=64 ver=1"),
         ),
@@ -1367,13 +1367,13 @@ fn diagnose_verify_with_ctx(
             )
         }
         VerifyErrorKind::ElementTypeMismatch { expected, actual } => {
-            let exp_lane = scalar_lane_rls(*expected);
-            let exp_name = elem_rls_name(*expected);
-            let act_name = elem_rls_name(*actual);
+            let exp_lane = scalar_lane_rul(*expected);
+            let exp_name = elem_rul_name(*expected);
+            let act_name = elem_rul_name(*actual);
             (
                 "RUL-E027",
                 Some(format!("{expected:?} ({exp_lane})")),
-                Some(format!("{actual:?} ({})", scalar_lane_rls(*actual))),
+                Some(format!("{actual:?} ({})", scalar_lane_rul(*actual))),
                 format!(
                     "Element type mismatch: expected `{exp_name}` ({exp_lane}) but found `{act_name}`. Insert `Cast {exp_lane}` to convert the operand, or change this node's lane to `{exp_lane}`."
                 ),
@@ -1512,15 +1512,15 @@ fn diagnose_verify_with_ctx(
             expected,
             actual,
         } => {
-            let exp_lane = scalar_lane_rls(*expected);
+            let exp_lane = scalar_lane_rul(*expected);
             (
                 "RUL-E036",
                 Some(format!("local slot {slot} type {expected:?} ({exp_lane})")),
                 Some(format!("{actual:?}")),
                 format!(
                     "Local slot {slot} was established as `{}` ({exp_lane}), not `{}`. Cast the value with `Cast {exp_lane}` or store it in a fresh local slot.",
-                    elem_rls_name(*expected),
-                    elem_rls_name(*actual)
+                    elem_rul_name(*expected),
+                    elem_rul_name(*actual)
                 ),
                 format!("node $c = Cast {exp_lane} a=$val b=0\nnode $s = LocalSet {exp_lane} a={slot} b=$c"),
             )
@@ -1766,7 +1766,7 @@ fn diagnose_verify_with_ctx(
             local_id,
             name,
         } => {
-            let kind_s = link_kind_rls(*kind);
+            let kind_s = link_kind_rul(*kind);
             (
                 "RUL-E056",
                 Some(format!("resolved {kind_s} symbol '{name}' (or module-mode verification)")),
@@ -1774,13 +1774,13 @@ fn diagnose_verify_with_ctx(
                 format!(
                     "Symbol `{name}` (`import {kind_s} {name} {local_id}`) is an unresolved module import. Verify as a library with `rul check --module <file>` (or MCP `mode=\"module\"`), or link it against an exporting module with `rul link`."
                 ),
-                format!("rul check --module <file.rls>  # or link with: export {kind_s} {name} 0"),
+                format!("rul check --module <file.rul>  # or link with: export {kind_s} {name} 0"),
             )
         }
         VerifyErrorKind::InvalidLinkMetadata { reason } => {
             if reason.contains("duplicate export") {
                 if let Some((kind, dup_name, first_id, second_id)) = ctx.find_duplicate_export() {
-                    let kind_s = link_kind_rls(kind);
+                    let kind_s = link_kind_rul(kind);
                     (
                         "RUL-E057",
                         Some("unique export symbol names within module".to_owned()),
@@ -1955,10 +1955,10 @@ pub fn diagnose_link_error_with_modules(
     ) = match err {
         LinkError::EmptyInput => (
             "RUL-E065",
-            Some("at least one input .rl or .rls module".to_owned()),
+            Some("at least one input .rul or .rl module".to_owned()),
             Some("0 input modules".to_owned()),
-            "Pass one or more `.rls`/`.rl` modules followed by `-o <out.rl>` to `rul link`.".to_owned(),
-            "rul link stdlib/string.rls src/main.rls -o build/app.rl".to_owned(),
+            "Pass one or more `.rul`/`.rl` modules followed by `-o <out.rl>` to `rul link`.".to_owned(),
+            "rul link stdlib/string.rul src/main.rul -o build/app.rl".to_owned(),
         ),
         LinkError::ModuleVerifyFailed {
             module_index,
@@ -2071,7 +2071,7 @@ pub fn diagnose_link_error_with_modules(
             first_module,
             second_module,
         } => {
-            let kind_s = link_kind_rls(*kind);
+            let kind_s = link_kind_rul(*kind);
             (
                 "RUL-E073",
                 Some(format!("unique export {kind_s} '{name}' across linked modules")),
@@ -2089,7 +2089,7 @@ pub fn diagnose_link_error_with_modules(
             kind,
             name,
         } => {
-            let kind_s = link_kind_rls(*kind);
+            let kind_s = link_kind_rul(*kind);
             (
                 "RUL-E074",
                 Some(format!("export {kind_s} '{name}' provided by one of the linked modules")),
@@ -2189,7 +2189,7 @@ pub fn diagnose_link_error_with_modules(
             "export chan shared.ch 0".to_owned(),
         ),
         LinkError::ConflictingIoRegion { role } => {
-            let role_s = region_role_rls(*role);
+            let role_s = region_role_rul(*role);
             (
                 "RUL-E083",
                 Some(format!("at most one distinct '{role_s}' I/O region across linked modules")),
@@ -2205,7 +2205,7 @@ pub fn diagnose_link_error_with_modules(
             Some(format!("at most {max} total functions across linked modules")),
             Some(format!("{needed} functions required")),
             format!("Total linked function count ({needed}) exceeds {max}. Remove unused functions or split binaries."),
-            "rul link core.rls entry.rls -o app.rl".to_owned(),
+            "rul link core.rul entry.rul -o app.rl".to_owned(),
         ),
         LinkError::ProofIndexOverflow { needed, max } => (
             "RUL-E085",
@@ -2228,7 +2228,7 @@ pub fn diagnose_link_error_with_modules(
             Some("linked image within bounded section limits".to_owned()),
             Some((*reason).to_owned()),
             format!("Linked binary exceeded a bounded resource limit ({reason}). Reduce constant data, nodes, or table sizes."),
-            "rul link mod_a.rls mod_b.rls -o app.rl".to_owned(),
+            "rul link mod_a.rul mod_b.rul -o app.rl".to_owned(),
         ),
         LinkError::LinkedVerifyFailed(diagnostic) => {
             let inner = diagnose_verify_error_detached(diagnostic);

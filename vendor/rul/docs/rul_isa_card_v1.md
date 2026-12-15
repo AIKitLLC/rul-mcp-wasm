@@ -1,6 +1,6 @@
-# Rul (`.rls`) v1.0 Complete ISA Reference Card
+# Rul (`.rul`) v1.0 Complete ISA Reference Card
 
-Every Rul program is a flat, single-pass forward SSA graph of fixed 128-bit (16-byte) `NodeFrame` instructions (`RL_MAGIC = "RUL\0\x01\0\0\0"`, **105 frozen opcodes `0x01..=0x92`**, **13 frozen `ProofRuleKind`s `1..=13`**). Every operand node reference (`$label`) MUST point to a strictly earlier node, or a function-relative node inside `Func`..`End`. Output valid `.rls` text without prose when synthesizing programs.
+Every Rul program is a flat, single-pass forward SSA graph of fixed 128-bit (16-byte) `NodeFrame` instructions (`RL_MAGIC = "RUL\0\x01\0\0\0"`, **105 frozen opcodes `0x01..=0x92`**, **13 frozen `ProofRuleKind`s `1..=13`**). Every operand node reference (`$label`) MUST point to a strictly earlier node, or a function-relative node inside `Func`..`End`. Output valid `.rul` text without prose when synthesizing programs.
 
 ---
 
@@ -67,6 +67,25 @@ output $<label>
 - **Schedule Hints**: `fg=<0..63>` (fusion group), `pol=l1` (`AutoL1Tile`), `pol=simd` (`SimdStream`), `pol=multicore` (`MultiCore`), `pol=gpu` (`GpuDispatch`).
 - **Linear Tokens**: `tok=pure`, `tok=read(arena_id, ver)`, `tok=consume(arena_id, ver)` (version starts at `1`, `ArenaMutate` consumes `ver` and advances to `ver + 1`).
 - **Final Directive**: `output $<label>` MUST be last and point to a non-void scalar node (or the entry `Func` node in a multi-function program).
+
+### 1.5 Compact `.rul` Shorthand Syntax (Single-Pass `O(N)` Desugaring)
+
+`assemble_rul` accepts 100% backward-compatible Compact `.rul` shorthand alongside canonical `.rul`, expanding deterministically in one forward `O(N)` pass into bit-identical `.rl` v1.0/v1.1 binaries (emit via `rul decompile --compact <file.rl>` or `rul_decompile_and_inspect` with `compact: true` / `format: "compact_rul"`):
+
+1. **Defaults, Optional `node` Prefix, Positional Operands & Bare Statements**:
+   - `default fg=<u8> pol=<l1|simd|scalar|multicore|gpudma>` sets the module-wide default `ScheduleHint` (default `fg=1 pol=simd`; `pol=scalar` aliases `pol=simd`).
+   - Omit `node` and `a=`/`b=`/`c=`/`d=` keys: `$x = Add $a $b`, `$b = RegionLoad u8x1 0 $i`, `_ = RegionStore u8x1 0 $i $b`, or bare void/effect lines (`Block`, `Loop proof=1`, `If $cond`, `Else`, `End`, `Return 0`, `Br 0`, `BrIf $done 1`, `RegionEndLease u8x1 0`).
+   - Default `type_lane` when omitted: `maskx1` for `CmpGt | CmpLt | CmpLtU | CmpEq | MaskAnd | MaskOr | MaskNot`, `f64x1` for `ConstF64`, and `i64x1` for all other opcodes.
+2. **Inline Immediates & `%slot` / `%name` Locals**:
+   - `local %buf_len = 0` binds a function-scoped alias `%buf_len -> slot 0` (reset at each `Func` boundary; numeric `%0..%63` require no declaration).
+   - Integer immediates (`0`, `-1`, `0xFF`, `const`, `K.off`/`K.len`) and `%slot`/`%name` in value-operand positions (e.g. `$y = Add %0 1`, `$m = CmpLt %i 256`, `Return 0`) expand strictly left-to-right into preceding `ConstI64` / `LocalGet` frames (never emitted for immediate non-SSA fields like slot, seg, depth, or func IDs).
+   - `%0 = $val`, `%buf_len = 42`, or `%0 = Add %0 1` emits `LocalSet`.
+3. **Multi-Argument `Call` Shorthand & Symbolic Function Targets**:
+   - `$r = Call my_mod::fn($a, $b, 64)`, `Call 3($a)`, or `_ = Call app::helper()` resolves `export func`/`import func` names (or numeric IDs), evaluates arguments left-to-right, and auto-emits `CallArg` for 3–4 arguments. Symbolic function names also resolve in `Func`, `func_sig`, `func_region_effect`, `call_table`, and `c_export`.
+4. **Named `data seg` Auto-Layout**:
+   - `data seg <id_or_$sym> { K_METHOD = "method"; K_CRLF = hex "0d0a" }` (single- or multi-line) packs bytes sequentially into one `ConstDataSeg` and binds `<NAME>.off` and `<NAME>.len` in `const_symbols`.
+5. **Batched `func_region_effect`**:
+   - `proof auto rule=func_region_effect func=<id_or_sym> slots=0,1,3,14 pre=owned post=owned` and `func_region_effect func=<id_or_sym> slots=0..=3,7 pre=owned post=owned` expand in order into sequential `ProofEntry` rows.
 
 ---
 
@@ -224,7 +243,7 @@ Worker `Func`s MUST have `func_region_effect` touching NO `Input`/`Output` regio
 
 ## 7. Modular Linking (`import` / `export` & `rul_link_modules`)
 
-Multi-module programs split reusable functions, regions, and channels into separately verified `.rls`/`.rl` units (`verify_module`) and combine them deterministically via `rul link` or MCP `rul_link_modules`:
+Multi-module programs split reusable functions, regions, and channels into separately verified `.rul`/`.rl` units (`verify_module`) and combine them deterministically via `rul link` or MCP `rul_link_modules`:
 
 - **Directives** (in header section):
   - `export func <name> <local_fid>` / `import func <name> <local_fid>`
@@ -233,18 +252,20 @@ Multi-module programs split reusable functions, regions, and channels into separ
 - **Imported stubs**: Imported functions still declare `proof <k> rule=func_sig` (and `func_region_effect` matching the exporter) in the importing module, but have NO `Func`..`End` body in the importer.
 - **Ordering & Entry**: Order modules **library-first, entry-last**. When `entry` is omitted, the last module's final local `Func` is the 0-arity entry function; pass `entry: "<export_name>"` to select any exported 0-arity function.
 - **Capability Ceiling (Zero Escalation)**: Every input module must satisfy `(module.cap & !final_cap) == 0`. Default `final_cap` is the entry module's `cap`; pass `cap: "STDIO|DIVERGE"` (or hex) to set an explicit ceiling.
-- **Built-in Stdlib (11 Embedded Modules)**: Pass `stdlib: ["vec"]`, `["string"]`, `["hashmap"]`, `["io"]`, `["http"]`, `["sqlite"]`, `["slab"]`, `["json_tape"]`, `["http_client"]`, `["ws_frame"]`, or `["tls"]` to `rul_link_modules` to prepend embedded zero-new-opcode standard library modules automatically in memory (no repository checkout required). `stdlib/slab.rls` (`CAP_NONE`, zero loops, `Plain` `lo=0` regions) provides generational 64-bit `GenHandle` record management (`slab::{init,alloc,free,offset,live_count,get_u8,set_u8,get_i64,set_i64}`) composing directly with `.rls` `record` byte offsets; `stdlib/json_tape.rls` (`CAP_NONE`, bounded `LoopBound`) indexes RFC 8259 JSON into a flat 64-bit structural tape with $O(1)$ subtree-skip key/element lookup and UTF-16 surrogate-pair unescaping; `stdlib/http_client.rls` (`CAP_NONE`, bounded `LoopBound`) provides injection-safe HTTP/1.1 request/WebSocket-upgrade serialization and streaming `Transfer-Encoding: chunked` response parsing; `stdlib/ws_frame.rls` (`CAP_NONE`, bounded `LoopBound`) implements RFC 6455 WebSocket framing & 32-bit XOR masking; and `stdlib/tls.rls` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`) wraps OpenSSL 3 Memory BIOs (`libssl.so.3` + `libcrypto.so.3`, cross-mapped across Linux, macOS, and Windows). Query `rul_isa_reference(stdlib_module="<name>", include_source=false)` for ready-to-paste `.rls` caller import header templates.
-- **Zero-Token-Copy `.rl` Binary Handoff (MCP)**: Large stdlib links (e.g., `vec` + `string` = `> 2,000` nodes / `> 160 KB` `.rls`) can exceed inline MCP tool-output buffers if returned as text. Prefer binary `.rl` handoff:
-  1. `rul_link_modules(..., include_linked_rls: false, output_rl_path: "/tmp/app.rl")`
-  2. `rul_test_differential(rl_path: "/tmp/app.rl", stdin_utf8: ..., args: ...)` (also accepts `rl_hex <= 512 KiB` or `rls_source`; exactly one input source required)
-  3. `rul_compile_standalone(rl_path: "/tmp/app.rl", output_path: "/tmp/app.elf")` (likewise `rul_trace` and `rul_autotune_schedule` accept `rls_source` XOR `rl_path` XOR `rl_hex`, surfacing `RUL-E001..RUL-E013` on malformed `.rl` bytes).
+- **Built-in Stdlib (16 Embedded Modules)**: Pass `stdlib: ["vec"]`, `["string"]`, `["str_buf"]`, `["hashmap"]`, `["io"]`, `["http"]`, `["sqlite"]`, `["sqlite_stmt"]`, `["slab"]`, `["json_tape"]`, `["http_client"]`, `["ws_frame"]`, `["tls"]`, `["hex"]`, `["base64"]`, or `["sha256"]` to `rul_link_modules` to prepend embedded zero-new-opcode standard library modules automatically in memory (no repository checkout required). `stdlib/slab.rul` (`CAP_NONE`, zero loops, `Plain` `lo=0` regions) provides generational 64-bit `GenHandle` record management (`slab::{init,alloc,free,offset,live_count,get_u8,set_u8,get_i64,set_i64}`) composing directly with `.rul` `record` byte offsets; `stdlib/json_tape.rul` (`CAP_NONE`, bounded `LoopBound`) indexes RFC 8259 JSON into a flat 64-bit structural tape with $O(1)$ subtree-skip key/element lookup and UTF-16 surrogate-pair unescaping; `stdlib/http_client.rul` (`CAP_NONE`, 2-level bounded `LoopBound`, up to 64 MiB bodies with `httpc::set_max_body`) provides injection-safe HTTP/1.1 request/WebSocket-upgrade serialization and streaming `Transfer-Encoding: chunked` response parsing; `stdlib/ws_frame.rul` (`CAP_NONE`, 2-level bounded `LoopBound`, up to 64 MiB payloads with `ws::set_max_payload`) implements RFC 6455 WebSocket framing & 32-bit XOR masking; `stdlib/hex.rul`, `stdlib/base64.rul`, and `stdlib/sha256.rul` (`CAP_NONE`, 2-level bounded `LoopBound`, `Plain` `lo=0` regions) provide zero-syscall RFC 4648 Hex, Base64/Base64URL, and FIPS 180-4 SHA-256 / RFC 2104 HMAC-SHA256 codecs; `stdlib/sqlite_stmt.rul` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`, 1 MiB SQL / 64 MiB auto-growing result buffer) wraps parameterized SQLite3 statements; and `stdlib/tls.rul` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`) wraps OpenSSL 3 Memory BIOs (`libssl.so.3` + `libcrypto.so.3`, cross-mapped across Linux, macOS, and Windows). Query `rul_isa_reference(stdlib_module="<name>", include_source=false)` for ready-to-paste `.rul` caller import header templates.
+- **Zero-Token-Copy File-Path & `.rl` Binary Handoff (MCP)**: Large `.rul` projects and stdlib links (e.g., `vec` + `string` = `> 2,000` nodes / `> 160 KB` `.rul`) can waste thousands of JSON-RPC tokens if passed inline. Prefer file-path inputs (`rul_path` <= 16 MiB, `module_paths` up to `256` modules with 64 MiB aggregate cap, deterministic order `stdlib -> module_paths -> modules`) and `.rl` binary handoff:
+  1. `rul_assemble_and_verify(rul_path: "app.rul", output_rl_path: "/tmp/app.rl", perf_hints: true, format: "json")` (or `rul_diagnose_and_repair_hint(rul_path: "app.rul")` — returns compact `line_snippet` context on parse/verify errors)
+  2. `rul_link_modules(stdlib: [...], module_paths: ["lib.rul", "main.rul"], include_linked_rul: false, output_rl_path: "/tmp/app.rl")`
+  3. `rul_lint_and_optimize(rul_path: "app.rul", output_rl_path: "/tmp/app.opt.rl", output_rul_path: "/tmp/app.compact.rul")` — sub-2 ms $O(N)$ static advisor covering `dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, and `compact_rul_format`, with optional peephole optimization + Compact `.rul` (`emit_compact_rul: true`) rewrite
+  4. `rul_test_differential(rl_path: "/tmp/app.rl", stdin_utf8: ..., args: ...)` (also accepts `rul_path`, `rul_source`, or `rl_hex <= 512 KiB`; strictly mutually exclusive — exactly one input source required)
+  5. `rul_compile_standalone(rl_path: "/tmp/app.rl", output_path: "/tmp/app.elf")` (likewise `rul_trace`, `rul_autotune_schedule`, and `rul_decompile_and_inspect` accept `rul_path` XOR `rul_source` XOR `rl_path` XOR `rl_hex`, surfacing `RUL-E001..RUL-E013` on malformed `.rl` bytes).
 
 ---
 
-## 8. Worked `.rls` Examples (Tiers A–E & Modular Linking)
+## 8. Worked `.rul` Examples (Tiers A–E & Modular Linking)
 
 ### Example A (Tier A — Columnar SIMD): Sum `x > 5.0`
-```rls
+```rul
 cap 0x0
 arena 0 len=8 lane=f64x8
 node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
@@ -257,7 +278,7 @@ output $o
 ```
 
 ### Example B (Tier B — Structured Core): Sum Bytes in `u8:input`
-```rls
+```rul
 cap 0x0
 proof 1 rule=loop_bound target=0 lo=0 hi=1024 witness=0
 proof 2 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
@@ -287,7 +308,7 @@ output $res
 ```
 
 ### Example C (Tier C — `BrTable` Dense Switch)
-```rls
+```rul
 cap 0x0
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
 br_table 0 default=2 targets=0,1
@@ -317,7 +338,7 @@ output $res
 ```
 
 ### Example D (Tier D — `CAP_STDIO` CLI Arguments & `SysExit`)
-```rls
+```rul
 cap STDIO
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
 node $n64 = ConstI64 i64x1 const_i64=64
@@ -331,7 +352,7 @@ output $z
 ```
 
 ### Example E (Tier E — `CAP_FFI` `libcrypto.so.3` `SHA256`)
-```rls
+```rul
 cap FFI
 ffi 0 lib="libcrypto.so.3" sym="SHA256" params=ptr_ro,i64,ptr_mut ret=void
 proof 1 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
@@ -349,7 +370,7 @@ output $rc
 
 ### Example F (Modular Linking — Entry Module Importing `math::add1`)
 Library module (`modules[0]`):
-```rls
+```rul
 cap NONE
 export func math::add1 0
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -362,7 +383,7 @@ node $e0 = End i64x1 a=$y b=1
 output $f0
 ```
 Entry module (`modules[1]`):
-```rls
+```rul
 cap NONE
 import func math::add1 0
 export func app::main 1
@@ -379,7 +400,7 @@ output $f1
 Link with `rul_link_modules` (`modules: [lib, entry], entry: "app::main"`) to produce a verified executable returning `42`.
 
 ### Example G (`v1.1` Section 5d `RLFX` v1 — C-ABI Shared Library `.so` + `.h`)
-```rls
+```rul
 cap NONE
 c_export 0 func=0 sym="rul_scale_sum" params=buf_ro(0),buf_mut(1),i64 ret=i64
 proof 1 rule=region_decl target=0 lo=0 hi=4096 witness=i64:plain
@@ -388,5 +409,41 @@ proof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64
 proof 4 rule=func_region_effect func=0 slot=0 pre=leased post=leased
 proof 5 rule=func_region_effect func=0 slot=1 pre=owned post=owned
 ```
-Build with `rul check --shared lib.rls`, `rul link --shared stdlib/vec.rls lib.rls -o build/lib.rl`, and `rul build --shared --header build/lib.h -o build/libdemo.so build/lib.rl` (or MCP `rul_link_modules(shared: true)` + `rul_compile_standalone(shared: true, header_path: "...")`). Every exported function returns `rul_abi_result_t { int32_t status; uint32_t reserved; uint64_t bits; }` where `0` = OK, `-1..-4` = fail-closed C-ABI slice validation error, and `70..76` = fail-closed Rul ISA trap isolated at the landing pad (zero host-process termination).
+Build with `rul check --shared lib.rul`, `rul link --shared stdlib/vec.rul lib.rul -o build/lib.rl`, and `rul build --shared --header build/lib.h -o build/libdemo.so build/lib.rl` (or MCP `rul_link_modules(shared: true)` + `rul_compile_standalone(shared: true, header_path: "...")`). Every exported function returns `rul_abi_result_t { int32_t status; uint32_t reserved; uint64_t bits; }` where `0` = OK, `-1..-4` = fail-closed C-ABI slice validation error, and `70..76` = fail-closed Rul ISA trap isolated at the landing pad (zero host-process termination).
+
+### Example H (Compact `.rul` Shorthand — Multi-Func with Auto-Layout `data seg` & Batched Effects)
+```rul
+cap NONE
+default fg=1 pol=simd
+export func app::sum3 0
+export func app::main 1
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=64 witness=u8:plain
+proof 3 rule=func_sig target=app::sum3 lo=3 hi=i64,i64,i64 witness=i64
+proof 4 rule=func_sig target=app::main lo=0 hi=0 witness=i64
+func_region_effect func=app::sum3 slots=0..=1 pre=owned post=owned
+func_region_effect func=app::main slots=0,1 pre=owned post=owned
+data seg 0 {
+  K_TAG = "RUL"
+  K_CRLF = hex "0d0a"
+}
+
+Func app::sum3
+local %a = 0
+local %b = 1
+local %c = 2
+$ab = Add %a %b
+$res = Add $ab %c
+End $res
+
+$entry = Func app::main
+RegionNew u8x1 0 16
+$v10 = Cast u8x1 10
+RegionStore u8x1 0 0 $v10
+$b0 = RegionLoad u8x1 0 0
+$b0i = Cast $b0
+$sum = Call app::sum3($b0i, K_TAG.len, K_CRLF.off)
+End $sum
+output $entry
+```
 
