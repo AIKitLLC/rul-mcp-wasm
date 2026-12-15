@@ -14,7 +14,7 @@ use crate::bytecode::{Opcode, ProofRuleKind};
 use crate::mcp::{escape_json_string, RulMcpServer};
 use crate::mcp_catalog::documented_opcode_count;
 use crate::suite10::load_rl_file;
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_module, verify_program};
 
 static MCP_RC2_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -395,11 +395,11 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "initialize instructions missing core workflow guidance: {instructions}"
     );
 
-    // 2. `tools/list` advertises all 11 tools with valid RFC 8259 JSON schemas.
+    // 2. `tools/list` advertises all 12 tools with valid RFC 8259 JSON schemas.
     let tools_raw = server.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let tools_val = parse_json(&tools_raw)?;
     let tools = tools_val.field("result")?.field("tools")?.as_arr()?;
-    assert_eq!(tools.len(), 11, "expected 11 MCP tools");
+    assert_eq!(tools.len(), 12, "expected 12 MCP tools");
     let tool_names: Vec<&str> = tools
         .iter()
         .map(|t| t.field("name").and_then(JsonVal::as_str))
@@ -410,6 +410,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "rul_diagnose_and_repair_hint",
         "rul_link_modules",
         "rul_decompile_and_inspect",
+        "rul_lint_and_optimize",
         "rul_test_differential",
         "rul_autotune_schedule",
         "rul_compile_standalone",
@@ -452,19 +453,24 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "public MCP schema must not expose git_bin"
     );
 
-    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 11 stdlib modules.
+    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 16 stdlib modules.
     let expected_stdlib_enum = [
         "vec",
         "string",
+        "str_buf",
         "hashmap",
         "io",
         "http",
         "sqlite",
+        "sqlite_stmt",
         "slab",
         "json_tape",
         "http_client",
         "ws_frame",
         "tls",
+        "hex",
+        "base64",
+        "sha256",
     ];
     let isa_tool = tools
         .iter()
@@ -482,7 +488,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     assert_eq!(
         isa_stdlib_enum.as_slice(),
         &expected_stdlib_enum,
-        "rul_isa_reference stdlib_module.enum must include all 11 stdlib modules"
+        "rul_isa_reference stdlib_module.enum must include all 13 stdlib modules"
     );
 
     let link_tool = tools
@@ -502,7 +508,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     assert_eq!(
         link_stdlib_enum.as_slice(),
         &expected_stdlib_enum,
-        "rul_link_modules stdlib.items.enum must include all 11 stdlib modules"
+        "rul_link_modules stdlib.items.enum must include all 13 stdlib modules"
     );
 
     // 3. `resources/list` & `resources/templates/list`.
@@ -511,8 +517,8 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     let resources = rlist.field("result")?.field("resources")?.as_arr()?;
     assert_eq!(
         resources.len(),
-        14,
-        "expected 3 spec/catalog + 11 stdlib resources"
+        19,
+        "expected 3 spec/catalog + 16 stdlib resources"
     );
 
     let rtpl_raw =
@@ -627,19 +633,24 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         assert!(text.contains(needle), "resource {uri} missing '{needle}'");
     }
 
-    // 6. All 11 embedded `rul://stdlib/*` sources assemble & verify_module!
+    // 6. All 16 embedded `rul://stdlib/*` sources assemble & verify_module!
     for name in [
         "vec",
         "string",
+        "str_buf",
         "hashmap",
         "io",
         "http",
         "sqlite",
+        "sqlite_stmt",
         "slab",
         "json_tape",
         "http_client",
         "ws_frame",
         "tls",
+        "hex",
+        "base64",
+        "sha256",
     ] {
         let uri = format!("rul://stdlib/{name}");
         let req = format!(
@@ -654,8 +665,8 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
             .ok_or_else(|| format!("missing content for {uri}"))?;
         assert_eq!(entry.field("mimeType")?.as_str()?, "text/plain");
         let src = entry.field("text")?.as_str()?;
-        let prog = assemble_rls(src)
-            .map_err(|e| format!("embedded stdlib '{name}' failed assemble_rls: {e}"))?;
+        let prog = assemble_rul(src)
+            .map_err(|e| format!("embedded stdlib '{name}' failed assemble_rul: {e}"))?;
         let _ = verify_module(&prog)
             .map_err(|d| format!("embedded stdlib '{name}' failed verify_module: {d}"))?;
     }
@@ -706,7 +717,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     // 9. `rul_isa_reference` topics, case-insensitive opcodes (including all 6 previously omitted), and stdlib_module.
     let (err_def, text_def) = mcp_call_text(&server, 12, "rul_isa_reference", "{}")?;
     assert!(!err_def);
-    assert!(text_def.contains("Rul (`.rls`) v1.0 Complete ISA Reference Card"));
+    assert!(text_def.contains("Rul (`.rul`) v1.0 Complete ISA Reference Card"));
 
     for (topic, expected_snippet) in [
         ("headers", "ProofRuleKind"),
@@ -776,7 +787,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         r#"{"stdlib_module":"io","include_source":true}"#,
     )?;
     assert!(!err_sm_src);
-    assert!(txt_sm_src.contains("Embedded Source (`stdlib/io.rls`)"));
+    assert!(txt_sm_src.contains("Embedded Source (`stdlib/io.rul`)"));
     assert!(txt_sm_src.contains("export func io::write_all_buf"));
 
     // 10. Regression checks for documented ISA/proof syntax accuracy (`RegionGrow i64x1`,
@@ -805,7 +816,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
 
     // Live verification that the documented RegionGrow i64x1 (on u8 region), Gather with
     // witness=<index_node_idx>, and f64 Min/Max syntax all verify cleanly.
-    let region_grow_u8_rls = "\
+    let region_grow_u8_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
 node $n = ConstI64 i64x1 const_i64=4
@@ -818,13 +829,13 @@ output $g
         191,
         "rul_diagnose_and_repair_hint",
         &format!(
-            r#"{{"rls_source":"{}"}}"#,
-            escape_json_string(region_grow_u8_rls)
+            r#"{{"rul_source":"{}"}}"#,
+            escape_json_string(region_grow_u8_rul)
         ),
     )?;
     assert!(!rgv_err && rgv_json.field("status")?.as_str()? == "VERIFIED_OK");
 
-    let gather_witness_rls = "\
+    let gather_witness_rul = "\
 cap NONE
 arena 0 len=8 lane=f64x8
 arena 1 len=8 lane=f64x8
@@ -842,13 +853,13 @@ output $out
         192,
         "rul_diagnose_and_repair_hint",
         &format!(
-            r#"{{"rls_source":"{}"}}"#,
-            escape_json_string(gather_witness_rls)
+            r#"{{"rul_source":"{}"}}"#,
+            escape_json_string(gather_witness_rul)
         ),
     )?;
     assert!(!gw_err && gw_json.field("status")?.as_str()? == "VERIFIED_OK");
 
-    let minmax_f64_rls = "\
+    let minmax_f64_rul = "\
 cap NONE
 node $a = ConstF64 f64x1 const=3.0
 node $b = ConstF64 f64x1 const=5.0
@@ -861,8 +872,8 @@ output $mx
         193,
         "rul_diagnose_and_repair_hint",
         &format!(
-            r#"{{"rls_source":"{}"}}"#,
-            escape_json_string(minmax_f64_rls)
+            r#"{{"rul_source":"{}"}}"#,
+            escape_json_string(minmax_f64_rul)
         ),
     )?;
     assert!(!mmv_err && mmv_json.field("status")?.as_str()? == "VERIFIED_OK");
@@ -954,15 +965,15 @@ output $f3
     assert!(!link_err, "expected LINKED_OK, got: {link_json:?}");
     assert_eq!(link_json.field("status")?.as_str()?, "LINKED_OK");
     assert_eq!(link_json.field("module_count")?.as_i64()?, 2);
-    assert!(link_json.field("linked_rls_included")?.as_bool()?);
-    let linked_rls = link_json.field("linked_rls")?.as_str()?;
+    assert!(link_json.field("linked_rul_included")?.as_bool()?);
+    let linked_rul = link_json.field("linked_rul")?.as_str()?;
 
     // Verify saved .rl file loads & verifies cleanly.
     let loaded_rl = load_rl_file(&out_rl).map_err(|e| format!("load saved .rl: {e}"))?;
     let _ = verify_program(&loaded_rl).map_err(|d| format!("verify saved .rl: {d}"))?;
 
-    // Execute linked_rls end-to-end via rul_test_differential (Tier 0 == ELF64 AOT -> 17 + 25 = 42).
-    let diff_args = format!(r#"{{"rls_source":"{}"}}"#, escape_json_string(linked_rls));
+    // Execute linked_rul end-to-end via rul_test_differential (Tier 0 == ELF64 AOT -> 17 + 25 = 42).
+    let diff_args = format!(r#"{{"rul_source":"{}"}}"#, escape_json_string(linked_rul));
     let (diff_err, diff_txt) = mcp_call_text(&server, 21, "rul_test_differential", &diff_args)?;
     assert!(!diff_err, "linked vec differential failed: {diff_txt}");
     assert!(diff_txt.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS"));
@@ -971,11 +982,11 @@ output $f3
         "expected I64=42, got: {diff_txt}"
     );
 
-    // Compile linked_rls end-to-end via rul_compile_standalone.
+    // Compile linked_rul end-to-end via rul_compile_standalone.
     let out_elf = tmp_path("linked_vec", ".elf");
     let comp_args = format!(
-        r#"{{"rls_source":"{}","output_path":"{}"}}"#,
-        escape_json_string(linked_rls),
+        r#"{{"rul_source":"{}","output_path":"{}"}}"#,
+        escape_json_string(linked_rul),
         escape_json_string(&out_elf.display().to_string())
     );
     let (comp_err, comp_txt) = mcp_call_text(&server, 22, "rul_compile_standalone", &comp_args)?;
@@ -1015,10 +1026,10 @@ output $f1
         !str_link_err,
         "stdlib string link failed: {str_link_json:?}"
     );
-    let str_linked_rls = str_link_json.field("linked_rls")?.as_str()?;
+    let str_linked_rul = str_link_json.field("linked_rul")?.as_str()?;
     let str_diff_args = format!(
-        r#"{{"rls_source":"{}","stdin_utf8":"12345"}}"#,
-        escape_json_string(str_linked_rls)
+        r#"{{"rul_source":"{}","stdin_utf8":"12345"}}"#,
+        escape_json_string(str_linked_rul)
     );
     let (str_diff_err, str_diff_txt) =
         mcp_call_text(&server, 24, "rul_test_differential", &str_diff_args)?;
@@ -1099,19 +1110,19 @@ output $f0
         "RUL-E014"
     );
 
-    // 3d. Include linked_rls false explicitly honored.
-    let (no_rls_err, no_rls_json) = mcp_call_json(
+    // 3d. Include linked_rul false explicitly honored.
+    let (no_rul_err, no_rul_json) = mcp_call_json(
         &server,
         28,
         "rul_link_modules",
         &format!(
-            r#"{{"modules":["{}"],"include_linked_rls":false}}"#,
+            r#"{{"modules":["{}"],"include_linked_rul":false}}"#,
             escape_json_string(cap_esc_entry)
         ),
     )?;
-    assert!(!no_rls_err);
-    assert!(!no_rls_json.field("linked_rls_included")?.as_bool()?);
-    assert_eq!(no_rls_json.field("linked_rls")?, &JsonVal::Null);
+    assert!(!no_rul_err);
+    assert!(!no_rul_json.field("linked_rul_included")?.as_bool()?);
+    assert_eq!(no_rul_json.field("linked_rul")?, &JsonVal::Null);
 
     // 4. `rul_decompile_and_inspect`: lossless `rl_hex` decompile roundtrip preserving `graph_hash`.
     let raw_rl_bytes = loaded_rl.to_rl_bytes();
@@ -1131,13 +1142,13 @@ output $f0
         dec_json.field("graph_hash")?.as_str()?,
         format!("{expected_hash:#018x}")
     );
-    let decompiled_rls = dec_json.field("rls_source")?.as_str()?;
+    let decompiled_rul = dec_json.field("rul_source")?.as_str()?;
     let roundtrip_prog =
-        assemble_rls(decompiled_rls).map_err(|e| format!("re-assemble decompiled .rls: {e}"))?;
+        assemble_rul(decompiled_rul).map_err(|e| format!("re-assemble decompiled .rul: {e}"))?;
     assert_eq!(
         roundtrip_prog.compute_graph_hash(),
         expected_hash,
-        "decompile -> assemble_rls roundtrip must preserve graph_hash"
+        "decompile -> assemble_rul roundtrip must preserve graph_hash"
     );
 
     // 5. `rul_decompile_and_inspect` inspect mode from `rl_path`.
@@ -1227,7 +1238,7 @@ output $f0
         &server,
         34,
         "rul_decompile_and_inspect",
-        r#"{"rl_hex":"00","rls_source":"cap 0x0"}"#,
+        r#"{"rl_hex":"00","rul_source":"cap 0x0"}"#,
     )?;
     assert!(both_err);
 
@@ -1243,7 +1254,7 @@ fn test_v10_mcp_rc2_differential_custom_io_and_uniform_diagnostics() -> Result<(
     let server = RulMcpServer::new();
 
     // 1. Scalar-returning `u8:input` program with custom `stdin_utf8` ("ABC" = 65+66+67 = 198).
-    let sum_bytes_rls = "\
+    let sum_bytes_rul = "\
 cap 0x0
 proof 1 rule=loop_bound target=0 lo=0 hi=1024 witness=0
 proof 2 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
@@ -1276,8 +1287,8 @@ output $res
         40,
         "rul_test_differential",
         &format!(
-            r#"{{"rls_source":"{}","stdin_utf8":"ABC"}}"#,
-            escape_json_string(sum_bytes_rls)
+            r#"{{"rul_source":"{}","stdin_utf8":"ABC"}}"#,
+            escape_json_string(sum_bytes_rul)
         ),
     )?;
     assert!(!err1, "stdin_utf8 scalar diff failed: {txt1}");
@@ -1287,7 +1298,7 @@ output $res
     assert!(txt1.contains("STDIN_BYTES: 3"));
 
     // 2. `u8:input` -> `u8:output` binary transform with `stdin_hex` (including 0x00 and 0xFF).
-    let copy_io_rls = "\
+    let copy_io_rul = "\
 cap 0x0
 proof 1 rule=loop_bound target=0 lo=0 hi=1024 witness=0
 proof 2 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
@@ -1317,8 +1328,8 @@ output $n
         41,
         "rul_test_differential",
         &format!(
-            r#"{{"rls_source":"{}","stdin_hex":"004869ff"}}"#,
-            escape_json_string(copy_io_rls)
+            r#"{{"rul_source":"{}","stdin_hex":"004869ff"}}"#,
+            escape_json_string(copy_io_rul)
         ),
     )?;
     assert!(!err2, "stdin_hex u8:output diff failed: {txt2}");
@@ -1328,7 +1339,7 @@ output $n
     assert!(txt2.contains("STDOUT_HEX_PREVIEW: 004869ff"));
 
     // 3. `CAP_STDIO` CLI program using `SysArgc`, `SysArgv`, `SysWrite`, and `SysExit`.
-    let cli_echo_rls = "\
+    let cli_echo_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
 node $n64 = ConstI64 i64x1 const_i64=64
@@ -1346,8 +1357,8 @@ output $z
         42,
         "rul_test_differential",
         &format!(
-            r#"{{"rls_source":"{}","args":["hello-rul","second"]}}"#,
-            escape_json_string(cli_echo_rls)
+            r#"{{"rul_source":"{}","args":["hello-rul","second"]}}"#,
+            escape_json_string(cli_echo_rul)
         ),
     )?;
     assert!(!err3, "CAP_STDIO args diff failed: {txt3}");
@@ -1365,8 +1376,8 @@ output $z
         43,
         "rul_test_differential",
         &format!(
-            r#"{{"rls_source":"{}","stdin_utf8":"a","stdin_hex":"61"}}"#,
-            escape_json_string(sum_bytes_rls)
+            r#"{{"rul_source":"{}","stdin_utf8":"a","stdin_hex":"61"}}"#,
+            escape_json_string(sum_bytes_rul)
         ),
     )?;
     assert!(err_mut && txt_mut.contains("mutually exclusive"));
@@ -1376,22 +1387,22 @@ output $z
         44,
         "rul_test_differential",
         &format!(
-            r#"{{"rls_source":"{}","stdin_hex":"abc"}}"#,
-            escape_json_string(sum_bytes_rls)
+            r#"{{"rul_source":"{}","stdin_hex":"abc"}}"#,
+            escape_json_string(sum_bytes_rul)
         ),
     )?;
     assert!(err_odd);
 
     for cap_name in ["FS_WRITE", "NET", "CLOCK", "FFI"] {
-        let forbidden_rls =
+        let forbidden_rul =
             format!("cap {cap_name}\nnode $z = ConstI64 i64x1 const_i64=0\noutput $z\n");
         let (err_f, txt_f) = mcp_call_text(
             &server,
             45,
             "rul_test_differential",
             &format!(
-                r#"{{"rls_source":"{}"}}"#,
-                escape_json_string(&forbidden_rls)
+                r#"{{"rul_source":"{}"}}"#,
+                escape_json_string(&forbidden_rul)
             ),
         )?;
         assert!(
@@ -1400,7 +1411,7 @@ output $z
         );
 
         // Regression: adding an `arena 0` to a structured program MUST NOT bypass the forbidden capability guard.
-        let forbidden_with_arena_rls = format!(
+        let forbidden_with_arena_rul = format!(
             "cap {cap_name}\narena 0 len=8 lane=f64x8\nnode $z = ConstI64 i64x1 const_i64=0\noutput $z\n"
         );
         let (err_fa, txt_fa) = mcp_call_text(
@@ -1408,8 +1419,8 @@ output $z
             451,
             "rul_test_differential",
             &format!(
-                r#"{{"rls_source":"{}"}}"#,
-                escape_json_string(&forbidden_with_arena_rls)
+                r#"{{"rul_source":"{}"}}"#,
+                escape_json_string(&forbidden_with_arena_rul)
             ),
         )?;
         assert!(
@@ -1418,7 +1429,7 @@ output $z
         );
 
         // Regression: pure columnar programs declaring forbidden capabilities MUST also be rejected.
-        let forbidden_columnar_rls = format!(
+        let forbidden_columnar_rul = format!(
             "cap {cap_name}\narena 0 len=8 lane=f64x8\nnode $a = ArenaInput f64x8 tok=read(0,1) a=0 b=0\nnode $s = ReduceSum f64x1 a=$a b=0\noutput $s\n"
         );
         let (err_fc, txt_fc) = mcp_call_text(
@@ -1426,8 +1437,8 @@ output $z
             452,
             "rul_test_differential",
             &format!(
-                r#"{{"rls_source":"{}"}}"#,
-                escape_json_string(&forbidden_columnar_rls)
+                r#"{{"rul_source":"{}"}}"#,
+                escape_json_string(&forbidden_columnar_rul)
             ),
         )?;
         assert!(
@@ -1450,7 +1461,7 @@ output $r
         453,
         "rul_test_differential",
         &format!(
-            r#"{{"rls_source":"{}"}}"#,
+            r#"{{"rul_source":"{}"}}"#,
             escape_json_string(forbidden_ffi_arena)
         ),
     )?;
@@ -1466,8 +1477,8 @@ output $r
         454,
         "rul_test_differential",
         &format!(
-            r#"{{"rls_source":"{}","stdin_utf8":"\uD83D\uDE00"}}"#,
-            escape_json_string(sum_bytes_rls)
+            r#"{{"rul_source":"{}","stdin_utf8":"\uD83D\uDE00"}}"#,
+            escape_json_string(sum_bytes_rul)
         ),
     )?;
     assert!(!err_sur, "surrogate pair stdin_utf8 diff failed: {txt_sur}");
@@ -1490,7 +1501,7 @@ output $r
             &server,
             46,
             tool_name,
-            &format!(r#"{{"rls_source":"{}"}}"#, escape_json_string(bad_syntax)),
+            &format!(r#"{{"rul_source":"{}"}}"#, escape_json_string(bad_syntax)),
         )?;
         assert!(
             syn_err
@@ -1504,7 +1515,7 @@ output $r
             &server,
             47,
             tool_name,
-            &format!(r#"{{"rls_source":"{}"}}"#, escape_json_string(bad_verify)),
+            &format!(r#"{{"rul_source":"{}"}}"#, escape_json_string(bad_verify)),
         )?;
         assert!(
             ver_err
@@ -1523,8 +1534,8 @@ output $r
 //            & Ready-to-Paste Stdlib Caller Import Header Templates
 // ============================================================================
 
-fn extract_rls_fenced_template(doc: &str) -> Option<String> {
-    let start_marker = "```rls\n";
+fn extract_rul_fenced_template(doc: &str) -> Option<String> {
+    let start_marker = "```rul\n";
     let start = doc.find(start_marker)? + start_marker.len();
     let tail = doc.get(start..)?;
     let end = tail.find("\n```")?;
@@ -1562,17 +1573,22 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
 
     // 2. Stdlib caller import header templates in default (`include_source: false`) summaries
     //    for all caller-template stdlib modules assemble, verify_module, and link cleanly!
-    let template_cases: [(&str, u32, &str); 10] = [
+    let template_cases: [(&str, u32, &str); 15] = [
         ("vec", 4, "NONE"),
         ("string", 3, "NONE"),
+        ("str_buf", 3, "NONE"),
         ("hashmap", 3, "NONE"),
         ("io", 3, "STDIO|DIVERGE"),
         ("sqlite", 6, "FFI|DIVERGE"),
+        ("sqlite_stmt", 23, "FFI|DIVERGE"),
         ("slab", 9, "NONE"),
         ("json_tape", 7, "NONE"),
-        ("http_client", 8, "NONE"),
-        ("ws_frame", 6, "NONE"),
+        ("http_client", 9, "NONE"),
+        ("ws_frame", 7, "NONE"),
         ("tls", 9, "FFI|DIVERGE"),
+        ("hex", 4, "NONE"),
+        ("base64", 5, "NONE"),
+        ("sha256", 5, "NONE"),
     ];
     for (mod_name, entry_fid, cap_str) in template_cases {
         let (is_err, txt) = mcp_call_text(
@@ -1582,8 +1598,8 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
             &format!(r#"{{"stdlib_module":"{mod_name}","include_source":false}}"#),
         )?;
         assert!(!is_err, "stdlib_module '{mod_name}' failed: {txt}");
-        let header = extract_rls_fenced_template(&txt).ok_or_else(|| {
-            format!("stdlib_module '{mod_name}' default summary missing ```rls caller template")
+        let header = extract_rul_fenced_template(&txt).ok_or_else(|| {
+            format!("stdlib_module '{mod_name}' default summary missing ```rul caller template")
         })?;
         assert!(
             header.contains("export func app::entry")
@@ -1600,8 +1616,8 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
              node $e = End i64x1 a=$z b=1\n\
              output $f\n"
         );
-        let prog = assemble_rls(&full_caller)
-            .map_err(|e| format!("template '{mod_name}' failed assemble_rls: {e}"))?;
+        let prog = assemble_rul(&full_caller)
+            .map_err(|e| format!("template '{mod_name}' failed assemble_rul: {e}"))?;
         let _ = verify_module(&prog)
             .map_err(|d| format!("template '{mod_name}' failed verify_module: {d}"))?;
         let (link_err, link_val) = mcp_call_json(
@@ -1609,7 +1625,7 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
             502,
             "rul_link_modules",
             &format!(
-                r#"{{"stdlib":["{mod_name}"],"modules":["{}"],"entry":"app::entry","cap":"{cap_str}","include_linked_rls":false}}"#,
+                r#"{{"stdlib":["{mod_name}"],"modules":["{}"],"entry":"app::entry","cap":"{cap_str}","include_linked_rul":false}}"#,
                 escape_json_string(&full_caller)
             ),
         )?;
@@ -1619,7 +1635,7 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
         );
     }
 
-    // 3. Multi-module stdlib link (`vec` + `string`, include_linked_rls=false, output_rl_path) ->
+    // 3. Multi-module stdlib link (`vec` + `string`, include_linked_rul=false, output_rl_path) ->
     //    zero-copy `rl_path` and `rl_hex` handoff to `rul_test_differential` & `rul_compile_standalone`.
     let vec_str_app = "\
 cap NONE
@@ -1677,15 +1693,15 @@ output $f5
         510,
         "rul_link_modules",
         &format!(
-            r#"{{"stdlib":["vec","string"],"modules":["{}"],"entry":"app::entry","include_linked_rls":false,"output_rl_path":"{}"}}"#,
+            r#"{{"stdlib":["vec","string"],"modules":["{}"],"entry":"app::entry","include_linked_rul":false,"output_rl_path":"{}"}}"#,
             escape_json_string(vec_str_app),
             escape_json_string(&linked_rl.display().to_string())
         ),
     )?;
     assert!(!link_err, "vec+string link failed: {link_val:?}");
     assert_eq!(link_val.field("status")?.as_str()?, "LINKED_OK");
-    assert!(!link_val.field("linked_rls_included")?.as_bool()?);
-    assert_eq!(link_val.field("linked_rls")?, &JsonVal::Null);
+    assert!(!link_val.field("linked_rul_included")?.as_bool()?);
+    assert_eq!(link_val.field("linked_rul")?, &JsonVal::Null);
     assert!(linked_rl.exists());
 
     // 3a. `rul_test_differential` via `rl_path` (with stdin_utf8="32" -> 32 + 10 = "42").
@@ -1765,7 +1781,7 @@ output $f5
     let _ = fs::remove_file(&linked_rl);
 
     // 4. Columnar `.rl` binary handoff (`rl_path` and `rl_hex`) to `rul_trace` & `rul_autotune_schedule`.
-    let col_rls = "\
+    let col_rul = "\
 cap 0x0
 arena 0 len=64 lane=f64x8
 node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
@@ -1776,7 +1792,7 @@ node $r = ReduceSum f64x1 fg=1 pol=simd a=$s b=0
 node $o = AssertContract f64x1 fg=1 pol=simd a=$r b=0
 output $o
 ";
-    let col_prog = assemble_rls(col_rls).map_err(|e| format!("col assemble: {e}"))?;
+    let col_prog = assemble_rul(col_rul).map_err(|e| format!("col assemble: {e}"))?;
     let col_bytes = col_prog.to_rl_bytes();
     let col_hex = to_hex(&col_bytes);
     let col_rl = tmp_path("rc3_col", ".rl");
@@ -1826,13 +1842,13 @@ output $o
             e0 && t0.contains("exactly one input source"),
             "{tool_name} 0 sources should error cleanly, got: {t0}"
         );
-        // 2 sources (rls_source + rl_hex)
+        // 2 sources (rul_source + rl_hex)
         let (e2, t2) = mcp_call_text(
             &server,
             541,
             tool_name,
             &format!(
-                r#"{{"rls_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=1\noutput $a\n","rl_hex":"{col_hex}"}}"#
+                r#"{{"rul_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=1\noutput $a\n","rl_hex":"{col_hex}"}}"#
             ),
         )?;
         assert!(

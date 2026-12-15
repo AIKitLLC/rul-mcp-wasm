@@ -55,8 +55,8 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_with_io, RuntimeValue, Tier0IoEnv};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, program_to_rls};
-use crate::v09_rul50_tests::{build_rul50_tasks, evaluate_rls_on_task, EvalOutcome};
+use crate::transpiler::{assemble_rul, program_to_rul};
+use crate::v09_rul50_tests::{build_rul50_tasks, evaluate_rul_on_task, EvalOutcome};
 use crate::verifier::{verify_module, verify_program};
 
 const V07_EXIT_CAP: u64 = CAP_STDIO | CAP_FS_READ | CAP_DIVERGE; // 0x118
@@ -142,7 +142,7 @@ fn fnv1a_bytes(data: &[u8]) -> u64 {
 fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
+    let prog = assemble_rul(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
     verify_module(&prog).map_err(|e| format!("verify_module {rel_path}: {e}"))?;
     Ok(prog)
 }
@@ -150,7 +150,7 @@ fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
 pub(crate) fn load_and_verify_program(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
+    let prog = assemble_rul(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
     verify_program(&prog).map_err(|e| format!("verify_program {rel_path}: {e}"))?;
     Ok(prog)
 }
@@ -681,7 +681,7 @@ fn test_v10_binary_freeze_golden_vectors_and_portability() -> Result<(), String>
     verify_program(&tier1_v04).map_err(|e| format!("tier1_v04 verify: {e}"))?;
 
     // Tier 2 (v0.5 Structured Core + Func + RegionDecl, empty Sections 5a/5b/5c)
-    let tier2_v05 = assemble_rls(
+    let tier2_v05 = assemble_rul(
         "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
@@ -702,7 +702,7 @@ output $f0
     verify_program(&tier2_v05).map_err(|e| format!("tier2_v05 verify: {e}"))?;
 
     // Tier 3 (v0.6 Ownership + Section 5a const_data + Section 5b RLMK v1 module)
-    let tier3_v06 = assemble_rls(
+    let tier3_v06 = assemble_rul(
         "\
 cap NONE
 export func golden::lookup 0
@@ -730,7 +730,7 @@ output $f0
     assert_eq!(parsed_link.entries.len(), 1);
 
     // Tier 4 (v0.7 OS Syscall + Bridged Columnar Kernel Func, empty 5a/5b/5c)
-    let tier4_v07 = assemble_rls(
+    let tier4_v07 = assemble_rul(
         "\
 cap STDIO|FS_READ|DIVERGE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=f64:plain
@@ -760,7 +760,7 @@ output $fm
     verify_program(&tier4_v07).map_err(|e| format!("tier4_v07 verify: {e}"))?;
 
     // Tier 5 (v0.8 + v0.9: ChanDecl + Section 5a const_data + Section 5b RLMK v1 + Section 5c RLFF v1)
-    let tier5_v08_v09 = assemble_rls(
+    let tier5_v08_v09 = assemble_rul(
         "\
 cap TASK|FFI|DIVERGE
 export chan golden.ch 0
@@ -892,7 +892,7 @@ output $f0
             bytes.len()
         );
 
-        // Lossless `.rl` binary roundtrip + `.rls` decompile/reassemble roundtrip
+        // Lossless `.rl` binary roundtrip + `.rul` decompile/reassemble roundtrip
         let decoded = RulProgram::from_rl_bytes(&bytes)
             .map_err(|e| format!("{name}: from_rl_bytes failed: {e}"))?;
         assert_eq!(&decoded, prog, "{name}: .rl roundtrip mismatch");
@@ -902,13 +902,13 @@ output $f0
             "{name}: re-encode bytes differ"
         );
 
-        let rls_text = program_to_rls(&decoded);
+        let rul_text = program_to_rul(&decoded);
         let reassembled =
-            assemble_rls(&rls_text).map_err(|e| format!("{name}: reassemble_rls: {e}"))?;
+            assemble_rul(&rul_text).map_err(|e| format!("{name}: reassemble_rul: {e}"))?;
         assert_eq!(
             reassembled.to_rl_bytes(),
             bytes,
-            "{name}: .rl -> .rls -> .rl bytes differ"
+            "{name}: .rl -> .rul -> .rl bytes differ"
         );
 
         // Hash integrity fail-closed check (flip 1 bit in header graph_hash)
@@ -964,11 +964,11 @@ output $f0
 
     // 6. Pinned golden hashes on 5 representative Rul-50 corpus programs (1 per tier A..E)
     let rul50_golden: [(&str, usize, u64); 5] = [
-        ("bench/rul50/ref/RUL50-01.rls", 128, 0xa692_45ae_1453_98c9),
-        ("bench/rul50/ref/RUL50-11.rls", 448, 0x37c2_60a7_f2b4_ce6f),
-        ("bench/rul50/ref/RUL50-21.rls", 608, 0xbcce_6718_2c08_7622),
-        ("bench/rul50/ref/RUL50-31.rls", 304, 0x30ae_dfb9_c216_8d79),
-        ("bench/rul50/ref/RUL50-41.rls", 624, 0x887d_6544_1aac_30f7),
+        ("bench/rul50/ref/RUL50-01.rul", 128, 0xa692_45ae_1453_98c9),
+        ("bench/rul50/ref/RUL50-11.rul", 448, 0x37c2_60a7_f2b4_ce6f),
+        ("bench/rul50/ref/RUL50-21.rul", 608, 0xbcce_6718_2c08_7622),
+        ("bench/rul50/ref/RUL50-31.rul", 304, 0x30ae_dfb9_c216_8d79),
+        ("bench/rul50/ref/RUL50-41.rul", 624, 0x887d_6544_1aac_30f7),
     ];
     for (rel, exp_len, exp_hash) in rul50_golden {
         let prog = load_and_verify_program(rel)?;
@@ -990,9 +990,9 @@ output $f0
 // =========================================================================
 
 pub(crate) fn link_exit_json_parser() -> Result<RulProgram, String> {
-    let m_str = load_and_verify_module("stdlib/string.rls")?;
-    let m_vec = load_and_verify_module("stdlib/vec.rls")?;
-    let m_app = load_and_verify_module("perf/v0_6_exit/json_parser.rls")?;
+    let m_str = load_and_verify_module("stdlib/string.rul")?;
+    let m_vec = load_and_verify_module("stdlib/vec.rul")?;
+    let m_app = load_and_verify_module("perf/v0_6_exit/json_parser.rul")?;
     let rep = link_modules(&[m_str, m_vec, m_app], &LinkOptions::default())
         .map_err(|e| format!("link json_parser: {e}"))?;
     verify_program(&rep.program).map_err(|e| format!("verify json_parser: {e}"))?;
@@ -1000,9 +1000,9 @@ pub(crate) fn link_exit_json_parser() -> Result<RulProgram, String> {
 }
 
 pub(crate) fn link_exit_kv_store() -> Result<RulProgram, String> {
-    let m_map = load_and_verify_module("stdlib/hashmap.rls")?;
-    let m_str = load_and_verify_module("stdlib/string.rls")?;
-    let m_app = load_and_verify_module("perf/v0_6_exit/kv_store.rls")?;
+    let m_map = load_and_verify_module("stdlib/hashmap.rul")?;
+    let m_str = load_and_verify_module("stdlib/string.rul")?;
+    let m_app = load_and_verify_module("perf/v0_6_exit/kv_store.rul")?;
     let rep = link_modules(&[m_map, m_str, m_app], &LinkOptions::default())
         .map_err(|e| format!("link kv_store: {e}"))?;
     verify_program(&rep.program).map_err(|e| format!("verify kv_store: {e}"))?;
@@ -1010,8 +1010,8 @@ pub(crate) fn link_exit_kv_store() -> Result<RulProgram, String> {
 }
 
 pub(crate) fn link_exit_wc_grep() -> Result<RulProgram, String> {
-    let m_str = load_and_verify_module("stdlib/string.rls")?;
-    let m_app = load_and_verify_module("perf/v0_6_exit/wc_grep.rls")?;
+    let m_str = load_and_verify_module("stdlib/string.rul")?;
+    let m_app = load_and_verify_module("perf/v0_6_exit/wc_grep.rul")?;
     let rep = link_modules(&[m_str, m_app], &LinkOptions::default())
         .map_err(|e| format!("link wc_grep: {e}"))?;
     verify_program(&rep.program).map_err(|e| format!("verify wc_grep: {e}"))?;
@@ -1036,9 +1036,9 @@ pub(crate) fn link_v07_exit(mod_paths: &[&str], entry: &str) -> Result<RulProgra
 }
 
 pub(crate) fn link_http_kv_server() -> Result<RulProgram, String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rul")?;
     let rep = link_modules(
         &[m_io, m_http, m_srv],
         &LinkOptions {
@@ -1052,10 +1052,10 @@ pub(crate) fn link_http_kv_server() -> Result<RulProgram, String> {
 }
 
 pub(crate) fn link_sqlite_service() -> Result<RulProgram, String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_sqlite = load_and_verify_module("stdlib/sqlite.rls")?;
-    let m_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_sqlite = load_and_verify_module("stdlib/sqlite.rul")?;
+    let m_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rul")?;
     let rep = link_modules(
         &[m_io, m_http, m_sqlite, m_svc],
         &LinkOptions {
@@ -1342,17 +1342,17 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(tasks.len(), 50, "expected 50 Rul-50 tasks");
 
     for task in &tasks {
-        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rls", task.id));
+        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
         let ref_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
-        let prog = assemble_rls(&ref_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
+        let prog = assemble_rul(&ref_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
         verify_program(&prog).map_err(|e| format!("verify {}: {e}", task.id))?;
 
         // Cross-compile to BOTH x86_64 and AArch64 + validate ELF64 structure
         let (_x64_sz, _a64_sz) = cross_compile_and_check_both_targets(&prog, task.id)?;
 
         // Native host execution matching Tier 0 across all task test vectors
-        match evaluate_rls_on_task(&ref_src, task) {
+        match evaluate_rul_on_task(&ref_src, task) {
             EvalOutcome::Pass => {}
             other => {
                 return Err(format!(
@@ -1369,7 +1369,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     // Part 2: Milestone 1 (`v0.5`) — 5 Exit Programs
     //         (`brainfuck`, `fib`, `quicksort`, `sieve`, `sha256`)
     // ---------------------------------------------------------------------
-    let bf_prog = load_and_verify_program("perf/v0_5_exit/brainfuck.rls")?;
+    let bf_prog = load_and_verify_program("perf/v0_5_exit/brainfuck.rul")?;
     let _ = cross_compile_and_check_both_targets(&bf_prog, "v05_brainfuck")?;
     let bf_out = check_structured_bytes_parity(
         &bf_prog,
@@ -1380,14 +1380,14 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(bf_out, b"Hello World!\n");
     conformance_passed += 1;
 
-    let fib_prog = load_and_verify_program("perf/v0_5_exit/fib.rls")?;
+    let fib_prog = load_and_verify_program("perf/v0_5_exit/fib.rul")?;
     let _ = cross_compile_and_check_both_targets(&fib_prog, "v05_fib")?;
     let fib_out =
         check_structured_bytes_parity(&fib_prog, "v05_fib", tmp.path(), &12_i64.to_le_bytes())?;
     assert_eq!(fib_out, 144_i64.to_le_bytes());
     conformance_passed += 1;
 
-    let qsort_prog = load_and_verify_program("perf/v0_5_exit/quicksort.rls")?;
+    let qsort_prog = load_and_verify_program("perf/v0_5_exit/quicksort.rul")?;
     let _ = cross_compile_and_check_both_targets(&qsort_prog, "v05_quicksort")?;
     let mut qsort_in = Vec::with_capacity(16);
     qsort_in.extend_from_slice(&64_i64.to_le_bytes());
@@ -1397,7 +1397,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(qsort_out.len(), 8);
     conformance_passed += 1;
 
-    let sieve_prog = load_and_verify_program("perf/v0_5_exit/sieve.rls")?;
+    let sieve_prog = load_and_verify_program("perf/v0_5_exit/sieve.rul")?;
     let _ = cross_compile_and_check_both_targets(&sieve_prog, "v05_sieve")?;
     let sieve_out = check_structured_bytes_parity(
         &sieve_prog,
@@ -1408,7 +1408,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(sieve_out, 168_i64.to_le_bytes());
     conformance_passed += 1;
 
-    let sha_prog = load_and_verify_program("perf/v0_5_exit/sha256.rls")?;
+    let sha_prog = load_and_verify_program("perf/v0_5_exit/sha256.rul")?;
     let _ = cross_compile_and_check_both_targets(&sha_prog, "v05_sha256")?;
     let sha_out = check_structured_bytes_parity(&sha_prog, "v05_sha256", tmp.path(), b"abc")?;
     assert_eq!(
@@ -1467,7 +1467,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
         .map_err(|e| format!("write sample.txt: {e}"))?;
     let sample_txt_arg = sample_txt.to_string_lossy().into_owned().into_bytes();
 
-    let cat_prog = link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/cat.rls"], "cat::main")?;
+    let cat_prog = link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/cat.rul"], "cat::main")?;
     let _ = cross_compile_and_check_both_targets(&cat_prog, "v07_cat")?;
     let (cat_rc, cat_out, _) = check_os_io_parity(
         &cat_prog,
@@ -1480,7 +1480,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(cat_out, b"alpha rul\nbeta line\ngamma rul v1.0\n");
     conformance_passed += 1;
 
-    let wc_prog = link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/wc.rls"], "wc::main")?;
+    let wc_prog = link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/wc.rul"], "wc::main")?;
     let _ = cross_compile_and_check_both_targets(&wc_prog, "v07_wc")?;
     let (wc_rc, wc_out, _) = check_os_io_parity(
         &wc_prog,
@@ -1493,7 +1493,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert!(!wc_out.is_empty());
     conformance_passed += 1;
 
-    let grep_prog = link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/grep.rls"], "grep::main")?;
+    let grep_prog = link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/grep.rul"], "grep::main")?;
     let _ = cross_compile_and_check_both_targets(&grep_prog, "v07_grep")?;
     let (grep_rc, grep_out, _) = check_os_io_parity(
         &grep_prog,
@@ -1508,9 +1508,9 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
 
     let csv_prog = link_v07_exit(
         &[
-            "stdlib/io.rls",
-            "perf/v0_7_exit/csv_kernel.rls",
-            "perf/v0_7_exit/csv_agg.rls",
+            "stdlib/io.rul",
+            "perf/v0_7_exit/csv_kernel.rul",
+            "perf/v0_7_exit/csv_agg.rul",
         ],
         "csv_agg::main",
     )?;
@@ -1851,8 +1851,8 @@ fn build_v10_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
     s1.push_str("node $fe3 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\n");
     s1.push_str("output $f3\n");
 
-    let m0 = assemble_rls(&s0).map_err(|e| format!("assemble v10 syn m0 ({total_nodes}): {e}"))?;
-    let m1 = assemble_rls(&s1).map_err(|e| format!("assemble v10 syn m1 ({total_nodes}): {e}"))?;
+    let m0 = assemble_rul(&s0).map_err(|e| format!("assemble v10 syn m0 ({total_nodes}): {e}"))?;
+    let m1 = assemble_rul(&s1).map_err(|e| format!("assemble v10 syn m1 ({total_nodes}): {e}"))?;
     Ok(vec![m0, m1])
 }
 
@@ -1863,11 +1863,11 @@ fn build_v10_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
     reason = "benchmarks verify, link, x86_64 codegen, and AArch64 codegen across servers and 6k/60k stress graphs"
 )]
 fn test_v10_linear_verify_link_codegen_both_archs() -> Result<(), String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_sqlite = load_and_verify_module("stdlib/sqlite.rls")?;
-    let m_http_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rls")?;
-    let m_sql_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_sqlite = load_and_verify_module("stdlib/sqlite.rul")?;
+    let m_http_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rul")?;
+    let m_sql_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rul")?;
 
     let syn_6k = build_v10_synthetic_multi_module(6_000)?;
     let syn_60k = build_v10_synthetic_multi_module(60_000)?;
@@ -2203,13 +2203,18 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(release_yml.contains("rul-windows-x86_64.zip"));
     assert!(release_yml.contains(".sha256"));
     assert!(release_yml.contains("gh release"));
-    assert!(release_yml.contains(r#"rul --version | grep -Fq "1.2.0""#));
-    assert!(release_yml.contains(r#"rul-bench --version | grep -Fq "1.2.0""#));
+    assert!(release_yml.contains(r#"rul --version | grep -Fq "1.3.1""#));
+    assert!(release_yml.contains(r#"rul-bench --version | grep -Fq "1.3.1""#));
     assert!(release_yml.contains("rul build --shared --header"));
+    assert!(release_yml.contains("rul optimize "));
+    assert!(release_yml.contains("rul decompile --compact "));
     assert!(release_yml.contains("rul://stdlib/slab"));
     assert!(release_yml.contains("rul://stdlib/json_tape"));
     assert!(release_yml.contains("rul://stdlib/tls"));
-    assert!(release_yml.contains(r#""version":"1.2.0""#));
+    assert!(release_yml.contains("rul://stdlib/sha256"));
+    assert!(release_yml.contains("rul://stdlib/sqlite_stmt"));
+    assert!(release_yml.contains("rul_lint_and_optimize"));
+    assert!(release_yml.contains(r#""version":"1.3.1""#));
     for line in release_yml.lines() {
         let trimmed = line.trim();
         if let Some(after_uses) = trimmed.strip_prefix("uses:") {
@@ -2232,7 +2237,7 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(install_sh.contains("rul-linux-aarch64.tar.gz"));
     assert!(install_sh.contains("rul-macos-aarch64.tar.gz"));
     assert!(install_sh.contains("aarch64") && install_sh.contains("arm64"));
-    assert!(install_sh.contains("RUL_VERSION=v1.2.0"));
+    assert!(install_sh.contains("RUL_VERSION=v1.3.1"));
     assert!(install_sh.contains("sha256sum"));
 
     // 5. Repo metadata (`ROADMAP.md`, `CHANGELOG.md`, `CITATION.cff`, `README.md`, `Cargo.toml`)
@@ -2251,6 +2256,7 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
             && roadmap.contains("v1-2-windows-pe64-wsapoll-2")
             && roadmap.contains("v1-2-client-protocols-tls-3")
     );
+    assert!(roadmap.contains("Milestone 9"));
 
     let changelog = fs::read_to_string(repo_root().join("CHANGELOG.md"))
         .map_err(|e| format!("read CHANGELOG.md: {e}"))?;
@@ -2258,13 +2264,16 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
         changelog.contains("## [1.0.0] — 2026-12-06")
             && changelog.contains("## [1.1.0] — 2026-12-08")
             && changelog.contains("## [1.2.0] — 2026-12-09")
-            && !changelog.contains("## [Unreleased — 1.2.0]")
+            && changelog.contains("## [1.3.0] — 2026-12-15")
+            && changelog.contains("## [1.3.1] — 2026-12-15")
+            && !changelog.contains("## [Unreleased")
     );
 
     let citation = fs::read_to_string(repo_root().join("CITATION.cff"))
         .map_err(|e| format!("read CITATION.cff: {e}"))?;
-    assert!(citation.contains("version: \"1.2.0\""));
-    assert!(citation.contains("date-released: \"2026-12-09\""));
+    assert!(citation.contains("cff-version: 1.2.0"));
+    assert!(citation.contains("version: \"1.3.1\""));
+    assert!(citation.contains("date-released: \"2026-12-15\""));
     assert!(citation.contains("AArch64"));
 
     let readme = fs::read_to_string(repo_root().join("README.md"))
@@ -2273,21 +2282,22 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(readme.contains("AArch64"));
     assert!(readme.contains("Milestone 7"));
     assert!(readme.contains("Milestone 8"));
-    assert!(readme.contains("v1.2 Complete"));
+    assert!(readme.contains("Milestone 9"));
+    assert!(readme.contains("v1.3 Complete"));
 
     let cargo_toml = fs::read_to_string(repo_root().join("Cargo.toml"))
         .map_err(|e| format!("read Cargo.toml: {e}"))?;
     assert!(
-        cargo_toml.contains("version = \"1.2.0\""),
-        "Cargo.toml must report release version 1.2.0"
+        cargo_toml.contains("version = \"1.3.1\""),
+        "Cargo.toml must report release version 1.3.1"
     );
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.2.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.3.1");
 
     let cargo_lock = fs::read_to_string(repo_root().join("Cargo.lock"))
         .map_err(|e| format!("read Cargo.lock: {e}"))?;
     assert!(
-        cargo_lock.contains("version = \"1.2.0\""),
-        "Cargo.lock must report release version 1.2.0"
+        cargo_lock.contains("version = \"1.3.1\""),
+        "Cargo.lock must report release version 1.3.1"
     );
 
     Ok(())

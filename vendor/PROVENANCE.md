@@ -6,18 +6,19 @@
 |---|---|
 | Upstream project | Rul — The Rul Programming Language For AI/SI Agents |
 | Upstream repo | https://github.com/rul-lang/rul |
-| Source used | AIKitLLC fork (`AIKitLLC/rul`), local checkout `rul-upstream/rul-fork` |
-| Branch | `ci/wasm-verify` |
-| **Pinned commit** | **`b5a7353cf93a54f58b8c9de93813b78d03fe97ce`** |
-| Vendored on | 2026-12-10 |
-| Crate version | `rul 1.2.0` |
+| Source used | Upstream `rul-lang/rul` (mirrored in `AIKitLLC/rul` `main` / tag `v1.3.1`) |
+| Branch | `main` (tag `v1.3.1`) |
+| **Pinned commit** | **`1ea5e16257e304383fa7b3463037b6bde48da723`** |
+| Vendored on | 2026-12-15 |
+| Crate version | `rul 1.3.1` |
 | License | MIT OR Apache-2.0 (`vendor/rul/LICENSE-MIT`, `vendor/rul/LICENSE-APACHE`, `vendor/rul/NOTICE` retained) |
 
-Why this commit: it includes PR #74 (commit `9e8b92a`) making the rul
-library compile for `wasm32-unknown-unknown` (clock abstraction + cfg
-fallbacks). Pristine upstream rul does NOT compile for wasm32 (Tier-0
-OS surface in `engine.rs`), so the guest cannot be built from an
-unpatched upstream release.
+Why this commit: official Rul v1.3.1 GA release. Includes upstream
+`wasm32-unknown-unknown` support (PR #74), `.rul` + `.rl` standardization
+(PRs #94–#96), O(N) SSA peephole optimizer (PR #90), CAP_NONE codecs
+(`hex`, `base64`, `sha256`, PR #88), and the official immutable
+`VerifiedProgram` verify-once handle (PR #93/#97) enabling zero per-call
+re-verification inside `guest_execute`.
 
 ### What was copied (and what was not)
 
@@ -28,7 +29,7 @@ Copied from the fork checkout at the pinned commit:
   the vendored `Cargo.toml` drops the `[[bin]]` targets and
   `default-run`, and adds an empty `[workspace]` table so the crate
   builds purely as a path dependency).
-- `stdlib/` — all 11 `.rls` modules; the library embeds them at
+- `stdlib/` — all 16 `.rul` modules; the library embeds them at
   compile time via `include_str!` (see `src/mcp_catalog.rs`).
 - `docs/rul_isa_card_v1.md` — also embedded via `include_str!`.
 - `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE`, `README.md`.

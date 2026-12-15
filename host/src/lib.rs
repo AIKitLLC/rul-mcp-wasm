@@ -508,6 +508,7 @@ impl Host {
             },
         );
         store.limiter(|state| &mut state.limits);
+        store.set_fuel(REGISTER_FUEL).map_err(runtime_error)?;
         let instance = wasmtime::Instance::new(&mut store, module, &[]).map_err(runtime_error)?;
         let memory = instance
             .get_memory(&mut store, "memory")

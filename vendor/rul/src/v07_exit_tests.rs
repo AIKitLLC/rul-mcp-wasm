@@ -25,7 +25,7 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_with_io, Tier0IoEnv};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, program_to_rls};
+use crate::transpiler::{assemble_rul, program_to_rul};
 use crate::verifier::{verify_module, verify_program};
 
 const V07_EXIT_CAP: u64 = CAP_STDIO | CAP_FS_READ | CAP_DIVERGE; // 0x118
@@ -54,7 +54,7 @@ fn unique_tmp_dir(tag: &str) -> Result<PathBuf, String> {
 fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
+    let prog = assemble_rul(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
     verify_module(&prog).map_err(|e| format!("verify_module({rel_path}): {e}"))?;
     let rl_bytes = prog.to_rl_bytes();
     let decoded =
@@ -62,10 +62,10 @@ fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
     if decoded != prog {
         return Err(format!("{rel_path}: .rl binary round-trip mismatch"));
     }
-    let rls_rt = program_to_rls(&decoded);
-    let reassembled = assemble_rls(&rls_rt).map_err(|e| format!("reassemble {rel_path}: {e}"))?;
+    let rul_rt = program_to_rul(&decoded);
+    let reassembled = assemble_rul(&rul_rt).map_err(|e| format!("reassemble {rel_path}: {e}"))?;
     if reassembled != prog {
-        return Err(format!("{rel_path}: .rls round-trip mismatch"));
+        return Err(format!("{rel_path}: .rul round-trip mismatch"));
     }
     Ok(prog)
 }
@@ -301,9 +301,9 @@ fn assert_triple_eq(
 )]
 fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
     let (cat_prog, _cat_rep) =
-        link_v07_program(&["stdlib/io.rls", "perf/v0_7_exit/cat.rls"], "cat::main")?;
+        link_v07_program(&["stdlib/io.rul", "perf/v0_7_exit/cat.rul"], "cat::main")?;
     let (wc_prog, _wc_rep) =
-        link_v07_program(&["stdlib/io.rls", "perf/v0_7_exit/wc.rls"], "wc::main")?;
+        link_v07_program(&["stdlib/io.rul", "perf/v0_7_exit/wc.rul"], "wc::main")?;
 
     let (cat_rul, _) = compile_rul_bin(&cat_prog, "cat")?;
     let (wc_rul, _) = compile_rul_bin(&wc_prog, "wc")?;
@@ -537,7 +537,7 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
 )]
 fn test_v07_exit_grep_tier0_vs_aot() -> Result<(), String> {
     let (grep_prog, _rep) =
-        link_v07_program(&["stdlib/io.rls", "perf/v0_7_exit/grep.rls"], "grep::main")?;
+        link_v07_program(&["stdlib/io.rul", "perf/v0_7_exit/grep.rul"], "grep::main")?;
     let (grep_rul, _) = compile_rul_bin(&grep_prog, "grep")?;
     let grep_rs = compile_rust_ref("perf/v0_7_exit/grep.rs", "grep")?;
 
@@ -820,18 +820,18 @@ fn format_cents_expected(cents: i64) -> String {
     reason = "AC-3 tests linked AVX2 csv_kernel + csv_agg across usage, errno, malformed rows, and N=0,1,5,7,8,9,10_003"
 )]
 fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
-    // Verify csv_kernel.rls independently is CAP_NONE (pure compute sandbox!)
-    let kernel_mod = load_and_verify_module("perf/v0_7_exit/csv_kernel.rls")?;
+    // Verify csv_kernel.rul independently is CAP_NONE (pure compute sandbox!)
+    let kernel_mod = load_and_verify_module("perf/v0_7_exit/csv_kernel.rul")?;
     assert_eq!(
         kernel_mod.capability_mask, CAP_NONE,
-        "csv_kernel.rls must be CAP_NONE pure compute"
+        "csv_kernel.rul must be CAP_NONE pure compute"
     );
 
     let (csv_prog, aot_rep) = link_v07_program(
         &[
-            "stdlib/io.rls",
-            "perf/v0_7_exit/csv_kernel.rls",
-            "perf/v0_7_exit/csv_agg.rls",
+            "stdlib/io.rul",
+            "perf/v0_7_exit/csv_kernel.rul",
+            "perf/v0_7_exit/csv_agg.rul",
         ],
         "csv_agg::main",
     )?;
@@ -1298,15 +1298,15 @@ fn test_v07_performance_gate() -> Result<(), String> {
     let tmp_dir = unique_tmp_dir("perf_gate")?;
 
     let (cat_prog, _) =
-        link_v07_program(&["stdlib/io.rls", "perf/v0_7_exit/cat.rls"], "cat::main")?;
-    let (wc_prog, _) = link_v07_program(&["stdlib/io.rls", "perf/v0_7_exit/wc.rls"], "wc::main")?;
+        link_v07_program(&["stdlib/io.rul", "perf/v0_7_exit/cat.rul"], "cat::main")?;
+    let (wc_prog, _) = link_v07_program(&["stdlib/io.rul", "perf/v0_7_exit/wc.rul"], "wc::main")?;
     let (grep_prog, _) =
-        link_v07_program(&["stdlib/io.rls", "perf/v0_7_exit/grep.rls"], "grep::main")?;
+        link_v07_program(&["stdlib/io.rul", "perf/v0_7_exit/grep.rul"], "grep::main")?;
     let (csv_prog, csv_rep) = link_v07_program(
         &[
-            "stdlib/io.rls",
-            "perf/v0_7_exit/csv_kernel.rls",
-            "perf/v0_7_exit/csv_agg.rls",
+            "stdlib/io.rul",
+            "perf/v0_7_exit/csv_kernel.rul",
+            "perf/v0_7_exit/csv_agg.rul",
         ],
         "csv_agg::main",
     )?;
@@ -1584,20 +1584,20 @@ fn build_v07_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
     s1.push_str("node $fe2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\n");
     s1.push_str("output $f2\n");
 
-    let m0 = assemble_rls(&s0).map_err(|e| format!("assemble v07 syn m0 ({total_nodes}): {e}"))?;
-    let m1 = assemble_rls(&s1).map_err(|e| format!("assemble v07 syn m1 ({total_nodes}): {e}"))?;
+    let m0 = assemble_rul(&s0).map_err(|e| format!("assemble v07 syn m0 ({total_nodes}): {e}"))?;
+    let m1 = assemble_rul(&s1).map_err(|e| format!("assemble v07 syn m1 ({total_nodes}): {e}"))?;
     Ok(vec![m0, m1])
 }
 
 #[test]
 #[ignore = "AC-5 release linearity gate; run with cargo test --release test_v07_linear_verify_link_codegen -- --ignored --nocapture --test-threads=1"]
 fn test_v07_linear_verify_link_codegen() -> Result<(), String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_cat = load_and_verify_module("perf/v0_7_exit/cat.rls")?;
-    let m_wc = load_and_verify_module("perf/v0_7_exit/wc.rls")?;
-    let m_grep = load_and_verify_module("perf/v0_7_exit/grep.rls")?;
-    let m_csvk = load_and_verify_module("perf/v0_7_exit/csv_kernel.rls")?;
-    let m_csva = load_and_verify_module("perf/v0_7_exit/csv_agg.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_cat = load_and_verify_module("perf/v0_7_exit/cat.rul")?;
+    let m_wc = load_and_verify_module("perf/v0_7_exit/wc.rul")?;
+    let m_grep = load_and_verify_module("perf/v0_7_exit/grep.rul")?;
+    let m_csvk = load_and_verify_module("perf/v0_7_exit/csv_kernel.rul")?;
+    let m_csva = load_and_verify_module("perf/v0_7_exit/csv_agg.rul")?;
 
     let syn_6k = build_v07_synthetic_multi_module(6_000)?;
     let syn_60k = build_v07_synthetic_multi_module(60_000)?;

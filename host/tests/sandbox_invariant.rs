@@ -33,7 +33,7 @@
 use std::path::PathBuf;
 
 use rul::bytecode::CAP_NONE;
-use rul::transpiler::assemble_rls;
+use rul::transpiler::assemble_rul;
 use rul::verifier::verify_program;
 use rul_mcp_host::{Host, HostError};
 
@@ -130,7 +130,7 @@ fn guest_import_section_is_empty() {
 /// program is admissible (assembles, CAP_NONE + no FFI, verifies);
 /// `Err(code)` = the guest must reject with exactly this code.
 fn native_expectation(source: &str) -> Result<(), i32> {
-    let program = match assemble_rls(source) {
+    let program = match assemble_rul(source) {
         Ok(p) => p,
         Err(_) => return Err(1),
     };

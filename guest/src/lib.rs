@@ -38,14 +38,13 @@
 //! - `guest_program_count() -> u32`, `guest_last_error() -> i32`.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use rul::bytecode::{RulProgram, CAP_NONE};
-use rul::engine::{execute_tier2_fused, RuntimeValue};
-use rul::transpiler::assemble_rls;
-use rul::verifier::verify_program;
+use rul::bytecode::CAP_NONE;
+use rul::engine::{RuntimeValue, VerifiedProgram};
+use rul::transpiler::assemble_rul;
 
-static PROGRAMS: Mutex<BTreeMap<u32, RulProgram>> = Mutex::new(BTreeMap::new());
+static PROGRAMS: Mutex<BTreeMap<u32, Arc<VerifiedProgram>>> = Mutex::new(BTreeMap::new());
 static SCRATCH: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static LAST_ERROR: Mutex<i32> = Mutex::new(0);
 
@@ -96,7 +95,7 @@ pub extern "C" fn guest_register(fn_id: u32, len: u32) -> i32 {
         let n = (len as usize).min(scratch.len());
         String::from_utf8_lossy(&scratch[..n]).into_owned()
     };
-    let program = match assemble_rls(&source) {
+    let program = match assemble_rul(&source) {
         Ok(p) => p,
         Err(_) => return 1,
     };
@@ -105,14 +104,15 @@ pub extern "C" fn guest_register(fn_id: u32, len: u32) -> i32 {
     if program.capability_mask != CAP_NONE || !program.ffi_meta.is_empty() {
         return 2;
     }
-    if verify_program(&program).is_err() {
-        return 3;
-    }
+    let verified = match VerifiedProgram::verify(program) {
+        Ok(v) => Arc::new(v),
+        Err(_) => return 3,
+    };
     let mut programs = PROGRAMS.lock().unwrap();
     if programs.contains_key(&fn_id) {
         return 4;
     }
-    programs.insert(fn_id, program);
+    programs.insert(fn_id, verified);
     0
 }
 
@@ -155,38 +155,33 @@ pub extern "C" fn guest_execute(fn_id: u32, len: u32) -> f64 {
             .map(|c| f64::from_le_bytes(*c))
             .collect()
     };
-    let program = {
+    let verified = {
         let programs = PROGRAMS.lock().unwrap();
         match programs.get(&fn_id) {
-            Some(p) => p.clone(),
+            Some(p) => Arc::clone(p),
             None => {
                 set_last_error(1);
                 return f64::NAN;
             }
         }
     };
-    let expected: usize = program
-        .arenas
-        .iter()
-        .map(|a| a.element_count as usize)
-        .sum();
+    let arenas = &verified.program().arenas;
+    let expected: usize = arenas.iter().map(|a| a.element_count as usize).sum();
     if frame.len() != expected {
         set_last_error(2);
         return f64::NAN;
     }
-    let mut inputs: Vec<&[f64]> = Vec::with_capacity(program.arenas.len());
+    let mut inputs: Vec<&[f64]> = Vec::with_capacity(arenas.len());
     let mut offset = 0usize;
-    for arena in &program.arenas {
+    for arena in arenas {
         let n = arena.element_count as usize;
         inputs.push(&frame[offset..offset + n]);
         offset += n;
     }
-    // NOTE: rul's execute entry points re-verify internally on every
-    // call; that is upstream behaviour we cannot skip through the public
-    // API (same finding as rulite's F8 plan-cache work). Our verify-once
-    // guarantee covers this layer: registration is the only admission
-    // path, and it verifies before caching.
-    match execute_tier2_fused(&program, &inputs) {
+    // Rul v1.3.1 VerifiedProgram: verified & L1-tile-planned once at
+    // guest_register time (verify_ns == 0 on execute) while still
+    // enforcing runtime arena count and slice bounds on every call.
+    match verified.execute_tier2(&inputs) {
         Ok(report) => match report.output {
             RuntimeValue::Scalar(v) => v,
             _ => {
@@ -222,7 +217,12 @@ pub extern "C" fn guest_unregister(fn_id: u32) -> i32 {
 pub extern "C" fn guest_frame_len(fn_id: u32) -> i32 {
     let programs = PROGRAMS.lock().unwrap();
     match programs.get(&fn_id) {
-        Some(p) => p.arenas.iter().map(|a| a.element_count as i32).sum(),
+        Some(p) => p
+            .program()
+            .arenas
+            .iter()
+            .map(|a| a.element_count as i32)
+            .sum(),
         None => -1,
     }
 }

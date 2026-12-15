@@ -25,18 +25,22 @@ pub mod diagnostics;
 pub mod engine;
 pub mod ffi;
 pub mod fuzz_harness;
+pub mod graph;
 pub mod issue_report;
 #[cfg(any(test, kani))]
 mod kani_proofs;
 pub mod linker;
 pub mod mcp;
 pub mod mcp_catalog;
+pub mod optimizer;
 pub mod suite10;
 pub mod transpiler;
 pub mod verifier;
 
 pub use crate::aot::AotTarget;
 
+#[cfg(test)]
+mod compact_rul_tests;
 #[cfg(test)]
 mod tc_core3_tests;
 #[cfg(test)]
@@ -94,7 +98,17 @@ mod v12_client_protocols_tls_tests;
 #[cfg(test)]
 mod v12_macos_macho_kqueue_tests;
 #[cfg(test)]
+mod v12_mcp_paths_lint_tests;
+#[cfg(test)]
+mod v12_optimizer_bulk_tests;
+#[cfg(test)]
+mod v12_sqlite_stmt_stdlib_tests;
+#[cfg(test)]
+mod v12_stdlib_codecs_and_caps_tests;
+#[cfg(test)]
 mod v12_windows_pe64_wsapoll_tests;
+#[cfg(test)]
+mod v13_verified_program_tests;
 
 #[cfg(test)]
 mod tests {
@@ -730,18 +744,18 @@ mod tests {
     }
 
     #[test]
-    fn test_rls_symbolic_roundtrip_and_shorthand_assembly() {
+    fn test_rul_symbolic_roundtrip_and_shorthand_assembly() {
         let prog = build_canonical_risk_pipeline(1024, 1000.0);
-        let rls_text = crate::transpiler::program_to_rls(&prog);
-        assert!(rls_text.contains("ArenaInput"));
-        assert!(rls_text.contains("ReduceSum"));
+        let rul_text = crate::transpiler::program_to_rul(&prog);
+        assert!(rul_text.contains("ArenaInput"));
+        assert!(rul_text.contains("ReduceSum"));
 
-        let reassembled = crate::transpiler::assemble_rls(&rls_text);
+        let reassembled = crate::transpiler::assemble_rul(&rul_text);
         assert_eq!(reassembled, Ok(prog.clone()));
 
-        // Verify concise AI shorthand syntax (.rls without verbose defaults) produces the exact same binary!
+        // Verify concise AI shorthand syntax (.rul without verbose defaults) produces the exact same binary!
         let shorthand = "\
-            # Concise AI Agent .rls program
+            # Concise AI Agent .rul program
             arena 0 len=1024 lane=f64x8
             node $amounts = ArenaInput f64x8 a=0
             node $threshold = ConstF64 f64x1 const=1000.0
@@ -752,7 +766,7 @@ mod tests {
             node $out = AssertContract f64x1 a=$sum
             output $out
         ";
-        let short_prog = crate::transpiler::assemble_rls(shorthand);
+        let short_prog = crate::transpiler::assemble_rul(shorthand);
         assert_eq!(short_prog, Ok(prog));
     }
 
@@ -926,26 +940,26 @@ mod tests {
         assert!(list_resp.contains("rul_autotune_schedule"));
         assert!(list_resp.contains("rul_compile_standalone"));
 
-        let verify_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rul_assemble_and_verify","arguments":{"rls_source":"arena 0 len=1024 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s"}}}"#;
+        let verify_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rul_assemble_and_verify","arguments":{"rul_source":"arena 0 len=1024 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s"}}}"#;
         let verify_resp = server.handle_line(verify_req);
         assert!(verify_resp.contains("STATUS: VERIFIED_OK"));
         assert!(verify_resp.contains(r#""isError":false"#));
 
-        let diff_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rul_test_differential","arguments":{"rls_source":"arena 0 len=512 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","sample_size":512}}}"#;
+        let diff_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rul_test_differential","arguments":{"rul_source":"arena 0 len=512 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","sample_size":512}}}"#;
         let diff_resp = server.handle_line(diff_req);
         assert!(diff_resp.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS"));
         assert!(diff_resp.contains("DATA_SOURCE: SYNTHETIC_PATTERN"));
 
-        let tune_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rul_autotune_schedule","arguments":{"rls_source":"arena 0 len=1024 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","sample_size":1024}}}"#;
+        let tune_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rul_autotune_schedule","arguments":{"rul_source":"arena 0 len=1024 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","sample_size":1024}}}"#;
         let tune_resp = server.handle_line(tune_req);
         assert!(tune_resp.contains("STATUS: AUTOTUNE_COMPLETE"));
         assert!(tune_resp.contains("DATA_SOURCE: SYNTHETIC_PATTERN"));
-        assert!(tune_resp.contains("OPTIMIZED_RLS"));
+        assert!(tune_resp.contains("OPTIMIZED_RUL"));
 
         let tmp_elf = std::env::temp_dir().join("rul_mcp_test_out.elf");
         let tmp_elf_json = tmp_elf.display().to_string().replace('\\', "\\\\");
         let compile_req = format!(
-            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"arena 0 len=1024 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","output_path":"{tmp_elf_json}"}}}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rul_source":"arena 0 len=1024 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","output_path":"{tmp_elf_json}"}}}}}}"#,
         );
         let compile_resp = server.handle_line(&compile_req);
         assert!(compile_resp.contains("STATUS: AOT_ELF64_COMPILED"));
@@ -1056,7 +1070,7 @@ mod tests {
     #[test]
     fn test_new_opcodes_div_min_max_cmplt_cmpeq_all_tiers_and_aot() -> Result<(), String> {
         // Odd length (1,027 = 256 * 4 + 3) exercises both AVX2 256-bit YMM vectors and SSE2 scalar tail
-        let rls_src = "\
+        let rul_src = "\
             arena 0 len=1027 lane=f64x8
             arena 1 len=1027 lane=f64x8
             node $a = ArenaInput f64x8 a=0
@@ -1074,16 +1088,16 @@ mod tests {
             node $sum = ReduceSum f64x1 a=$comb
             output $sum
         ";
-        let p = crate::transpiler::assemble_rls(rls_src).map_err(|e| e.to_string())?;
+        let p = crate::transpiler::assemble_rul(rul_src).map_err(|e| e.to_string())?;
 
-        // Verify lossless .rls roundtrip for all 5 new opcodes
-        let decompiled = crate::transpiler::program_to_rls(&p);
+        // Verify lossless .rul roundtrip for all 5 new opcodes
+        let decompiled = crate::transpiler::program_to_rul(&p);
         assert!(decompiled.contains("Div"));
         assert!(decompiled.contains("Min"));
         assert!(decompiled.contains("Max"));
         assert!(decompiled.contains("CmpLt"));
         assert!(decompiled.contains("CmpEq"));
-        assert_eq!(crate::transpiler::assemble_rls(&decompiled), Ok(p.clone()));
+        assert_eq!(crate::transpiler::assemble_rul(&decompiled), Ok(p.clone()));
 
         let col_a: Vec<f64> = (0..1027_u32).map(|i| f64::from(i % 120) + 1.0).collect();
         let col_b: Vec<f64> = (0..1027_u32).map(|i| f64::from(i % 40) + 0.5).collect();
@@ -1121,7 +1135,7 @@ mod tests {
 
         // 1. Community Challenge Test 1: Column * Scalar (0.1)
         {
-            let rls_t1 = "\
+            let rul_t1 = "\
                 cap 0x0
                 arena 0 len=5 lane=f64x8 mut=false align=64 ver=1
                 node $n0 = ArenaInput f64x8 fg=1 pol=simd proof=0 tok=read(0,1) a=0 b=0
@@ -1129,7 +1143,7 @@ mod tests {
                 node $n2 = Mul f64x8 fg=1 pol=simd proof=0 tok=pure a=$n0 b=$n1
                 output $n2
             ";
-            let p1 = crate::transpiler::assemble_rls(rls_t1).map_err(|e| e.to_string())?;
+            let p1 = crate::transpiler::assemble_rul(rul_t1).map_err(|e| e.to_string())?;
             let in1 = [100.0_f64, 250.5, 99.9, 1000.0, 0.0];
             let rep1 = execute_tier2_fused(&p1, &[&in1]).map_err(|e| e.to_string())?;
             let RuntimeValue::ColumnF64(out1) = rep1.output else {
@@ -1143,7 +1157,7 @@ mod tests {
 
         // 2. Community Challenge Test 2: Multi-Arena Mul + ReduceMax (-3.0 * -2.0 = 6.0)
         {
-            let rls_t2 = "\
+            let rul_t2 = "\
                 cap 0x0
                 arena 0 len=4 lane=f64x8 mut=false align=64 ver=1
                 arena 1 len=4 lane=f64x8 mut=false align=64 ver=1
@@ -1153,7 +1167,7 @@ mod tests {
                 node $n3 = ReduceMax f64x1 fg=1 pol=simd proof=0 tok=pure a=$n2 b=0
                 output $n3
             ";
-            let p2 = crate::transpiler::assemble_rls(rls_t2).map_err(|e| e.to_string())?;
+            let p2 = crate::transpiler::assemble_rul(rul_t2).map_err(|e| e.to_string())?;
             let a0 = [1.5_f64, 2.0, -3.0, 4.0];
             let a1 = [2.0_f64, 0.5, -2.0, 0.25];
             let rep2 = execute_tier2_fused(&p2, &[&a0, &a1]).map_err(|e| e.to_string())?;
@@ -1162,7 +1176,7 @@ mod tests {
 
         // 3. Community Challenge Test 3: IEEE-754 Edge Cases (0*Inf=NaN, -0.0*1.0=-0.0, Overflow, Subnormal, 0.1*0.2)
         {
-            let rls_t3 = "\
+            let rul_t3 = "\
                 cap 0x0
                 arena 0 len=8 lane=f64x8 mut=false align=64 ver=1
                 arena 1 len=8 lane=f64x8 mut=false align=64 ver=1
@@ -1171,7 +1185,7 @@ mod tests {
                 node $n2 = Mul f64x8 fg=1 pol=simd proof=0 tok=pure a=$n0 b=$n1
                 output $n2
             ";
-            let p3 = crate::transpiler::assemble_rls(rls_t3).map_err(|e| e.to_string())?;
+            let p3 = crate::transpiler::assemble_rul(rul_t3).map_err(|e| e.to_string())?;
             let a0 = [
                 0.0_f64,
                 -0.0_f64,
@@ -1256,7 +1270,7 @@ mod tests {
             );
 
             // Fractional Gather index (2.7) must be rejected with GatherIndexOutOfBounds
-            let rls_gather = "\
+            let rul_gather = "\
                 arena 0 len=8 lane=f64x8
                 arena 1 len=8 lane=f64x8
                 proof 1 rule=gather_bounds target=0 lo=0 hi=8 witness=1
@@ -1265,7 +1279,7 @@ mod tests {
                 node $g = Gather f64x8 proof=1 a=$t b=$idx
                 output $g
             ";
-            let pg = crate::transpiler::assemble_rls(rls_gather).map_err(|e| e.to_string())?;
+            let pg = crate::transpiler::assemble_rul(rul_gather).map_err(|e| e.to_string())?;
             let summary = verify_program(&pg).map_err(|e| e.to_string())?;
             assert!(!summary.zero_runtime_bounds_checks);
             let target = [10.0_f64; 8];
@@ -1278,7 +1292,7 @@ mod tests {
 
         // 5. MCP `rul_trace` tool test
         let server = crate::mcp::RulMcpServer::new();
-        let trace_req = r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"rul_trace","arguments":{"rls_source":"arena 0 len=16 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","sample_size":16}}}"#;
+        let trace_req = r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"rul_trace","arguments":{"rul_source":"arena 0 len=16 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","sample_size":16}}}"#;
         let trace_resp = server.handle_line(trace_req);
         assert!(trace_resp.contains("STATUS: WHITE_BOX_TRACE_OK"));
         assert!(trace_resp.contains("DATA_SOURCE: SYNTHETIC_PATTERN"));
@@ -1289,7 +1303,7 @@ mod tests {
     fn test_v040_math_and_logic_isa_all_tiers_and_aot() -> Result<(), String> {
         // Odd length (1,027 = 256 * 4 + 3) exercises both AVX2 256-bit YMM vectors and scalar tail
         // across all 9 v0.4.0 opcodes: Abs, Sqrt, Floor, Ceil, Ln, Exp, MaskAnd, MaskOr, ReduceMin
-        let rls_src = "\
+        let rul_src = "\
             arena 0 len=1027 lane=f64x8
             arena 1 len=1027 lane=f64x8
             node $a = ArenaInput f64x8 a=0
@@ -1320,15 +1334,15 @@ mod tests {
             node $sum = ReduceSum f64x1 a=$sel
             output $sum
         ";
-        let p = crate::transpiler::assemble_rls(rls_src).map_err(|e| e.to_string())?;
+        let p = crate::transpiler::assemble_rul(rul_src).map_err(|e| e.to_string())?;
 
-        let decompiled = crate::transpiler::program_to_rls(&p);
+        let decompiled = crate::transpiler::program_to_rul(&p);
         for op_name in [
             "Abs", "Sqrt", "Floor", "Ceil", "Ln", "Exp", "MaskAnd", "MaskOr",
         ] {
-            assert!(decompiled.contains(op_name), "missing {op_name} in .rls");
+            assert!(decompiled.contains(op_name), "missing {op_name} in .rul");
         }
-        assert_eq!(crate::transpiler::assemble_rls(&decompiled), Ok(p.clone()));
+        assert_eq!(crate::transpiler::assemble_rul(&decompiled), Ok(p.clone()));
 
         let col_a: Vec<f64> = (0..1027_u32)
             .map(|i| f64::from(i % 100) * 1.15 - 15.0)
@@ -1365,7 +1379,7 @@ mod tests {
         let _ = std::fs::remove_file(&data_path);
 
         // Also test ReduceMin across Tier 0, Tier 1, Tier 2, and standalone AOT
-        let rls_min = "\
+        let rul_min = "\
             arena 0 len=1027 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $abs = Abs f64x8 a=$a
@@ -1373,11 +1387,11 @@ mod tests {
             node $min = ReduceMin f64x1 a=$rt
             output $min
         ";
-        let p_min = crate::transpiler::assemble_rls(rls_min).map_err(|e| e.to_string())?;
-        let decomp_min = crate::transpiler::program_to_rls(&p_min);
+        let p_min = crate::transpiler::assemble_rul(rul_min).map_err(|e| e.to_string())?;
+        let decomp_min = crate::transpiler::program_to_rul(&p_min);
         assert!(decomp_min.contains("ReduceMin"));
         assert_eq!(
-            crate::transpiler::assemble_rls(&decomp_min),
+            crate::transpiler::assemble_rul(&decomp_min),
             Ok(p_min.clone())
         );
 
@@ -1404,7 +1418,7 @@ mod tests {
         // Verify post-reduction scalar operations (`Sqrt(ReduceSum)`) and multi-reduction scalar DAGs
         // (`(ReduceSum + ReduceMin) / ReduceMax`) execute in Tier 2 (`0 bytes` intermediate allocation)
         // and compile to standalone `ELF64` AOT binaries matching Tier 0!
-        let rls_post_reduce = "\
+        let rul_post_reduce = "\
             arena 0 len=1027 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $abs = Abs f64x8 a=$a
@@ -1412,7 +1426,7 @@ mod tests {
             node $rt = Sqrt f64x1 a=$s
             output $rt
         ";
-        let p_post = crate::transpiler::assemble_rls(rls_post_reduce).map_err(|e| e.to_string())?;
+        let p_post = crate::transpiler::assemble_rul(rul_post_reduce).map_err(|e| e.to_string())?;
         let pr0 = execute_tier0_interpreter(&p_post, &[&col_a]).map_err(|e| e.to_string())?;
         let pr2 = execute_tier2_fused(&p_post, &[&col_a]).map_err(|e| e.to_string())?;
         assert_eq!(pr2.telemetry.intermediate_bytes_allocated, 0);
@@ -1433,7 +1447,7 @@ mod tests {
         let _ = std::fs::remove_file(&exe_pr);
         let _ = std::fs::remove_file(&data_pr);
 
-        let rls_multi_reduce = "\
+        let rul_multi_reduce = "\
             arena 0 len=1027 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $abs = Abs f64x8 a=$a
@@ -1445,7 +1459,7 @@ mod tests {
             output $q
         ";
         let p_multi =
-            crate::transpiler::assemble_rls(rls_multi_reduce).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(rul_multi_reduce).map_err(|e| e.to_string())?;
         let mr0 = execute_tier0_interpreter(&p_multi, &[&col_a]).map_err(|e| e.to_string())?;
         let mr2 = execute_tier2_fused(&p_multi, &[&col_a]).map_err(|e| e.to_string())?;
         assert_eq!(mr2.telemetry.intermediate_bytes_allocated, 0);
@@ -1473,7 +1487,7 @@ mod tests {
             10.0, -9.2, 3.1, -0.5, // AVX2 vector 1 (contains NaNs after Ln)
             -2.0, 4.2, -7.0, // Scalar tail (contains NaNs after Ln)
         ];
-        let rls_nan_minmax = "\
+        let rul_nan_minmax = "\
             arena 0 len=11 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $ln = Ln f64x8 a=$a
@@ -1483,7 +1497,7 @@ mod tests {
             output $sum
         ";
         let p_nan_mm =
-            crate::transpiler::assemble_rls(rls_nan_minmax).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(rul_nan_minmax).map_err(|e| e.to_string())?;
         let nm0 = execute_tier0_interpreter(&p_nan_mm, &[&nan_col]).map_err(|e| e.to_string())?;
         let nm1 = execute_tier1_stencil(&p_nan_mm, &[&nan_col]).map_err(|e| e.to_string())?;
         let nm2 = execute_tier2_fused(&p_nan_mm, &[&nan_col]).map_err(|e| e.to_string())?;
@@ -1514,7 +1528,7 @@ mod tests {
 
         // Verify AOT fails closed (`UnsupportedGraph`) when a Column node depends on a Reduce result
         // (2-pass graph such as `x - sum(x)`) or when FilterCompact is combined with multiple reductions.
-        let rls_two_pass = "\
+        let rul_two_pass = "\
             arena 0 len=16 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $s = ReduceSum f64x1 a=$a
@@ -1523,13 +1537,13 @@ mod tests {
             output $out
         ";
         let p_two_pass =
-            crate::transpiler::assemble_rls(rls_two_pass).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(rul_two_pass).map_err(|e| e.to_string())?;
         assert!(matches!(
             crate::aot::compile_to_elf64_bytes(&p_two_pass),
             Err(crate::aot::AotError::UnsupportedGraph(_))
         ));
 
-        let rls_filter_multi = "\
+        let rul_filter_multi = "\
             arena 0 len=16 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $zero = ConstF64 f64x1 const=0.0
@@ -1541,21 +1555,21 @@ mod tests {
             output $out
         ";
         let p_filter_multi =
-            crate::transpiler::assemble_rls(rls_filter_multi).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(rul_filter_multi).map_err(|e| e.to_string())?;
         assert!(matches!(
             crate::aot::compile_to_elf64_bytes(&p_filter_multi),
             Err(crate::aot::AotError::UnsupportedGraph(_))
         ));
 
         // Verify static type-checker rejects invalid operand element types on MaskAnd and Sqrt
-        let bad_mask_rls = "\
+        let bad_mask_rul = "\
             arena 0 len=8 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $bad = MaskAnd maskx8 a=$a b=$a
             output $bad
         ";
         let p_bad_mask =
-            crate::transpiler::assemble_rls(bad_mask_rls).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(bad_mask_rul).map_err(|e| e.to_string())?;
         assert_eq!(
             verify_program(&p_bad_mask).err().map(|d| d.kind),
             Some(VerifyErrorKind::ElementTypeMismatch {
@@ -1564,7 +1578,7 @@ mod tests {
             })
         );
 
-        let bad_sqrt_rls = "\
+        let bad_sqrt_rul = "\
             arena 0 len=8 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $c = ConstF64 f64x1 const=1.0
@@ -1573,7 +1587,7 @@ mod tests {
             output $bad
         ";
         let p_bad_sqrt =
-            crate::transpiler::assemble_rls(bad_sqrt_rls).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(bad_sqrt_rul).map_err(|e| e.to_string())?;
         assert_eq!(
             verify_program(&p_bad_sqrt).err().map(|d| d.kind),
             Some(VerifyErrorKind::ElementTypeMismatch {
@@ -1604,7 +1618,7 @@ mod tests {
 
         for lambda in [0.0_f64, 0.005, 0.02, 0.15] {
             let neg_lambda = -lambda;
-            let rls_scorer = format!(
+            let rul_scorer = format!(
                 "\
                 arena 0 len=1024 lane=f64x8
                 arena 1 len=1024 lane=f64x8
@@ -1632,7 +1646,7 @@ mod tests {
                 output $best_score
             "
             );
-            let prog = crate::transpiler::assemble_rls(&rls_scorer).map_err(|e| e.to_string())?;
+            let prog = crate::transpiler::assemble_rul(&rul_scorer).map_err(|e| e.to_string())?;
             let rep0 = execute_tier0_interpreter(&prog, &[&rrf, &access, &feedback, &age])
                 .map_err(|e| e.to_string())?;
             let rep1 = execute_tier1_stencil(&prog, &[&rrf, &access, &feedback, &age])
@@ -1668,7 +1682,7 @@ mod tests {
         }
 
         // Part 2: L2-Normalized Cosine Similarity: sum(q_i * d_i) / (sqrt(sum(q_i^2)) * sqrt(sum(d_i^2)))
-        let rls_cosine = "\
+        let rul_cosine = "\
             arena 0 len=384 lane=f64x8
             arena 1 len=384 lane=f64x8
             node $q = ArenaInput f64x8 a=0
@@ -1685,7 +1699,7 @@ mod tests {
             node $cos = Div f64x1 a=$dot b=$denom
             output $cos
         ";
-        let prog_cos = crate::transpiler::assemble_rls(rls_cosine).map_err(|e| e.to_string())?;
+        let prog_cos = crate::transpiler::assemble_rul(rul_cosine).map_err(|e| e.to_string())?;
         let vec_q: Vec<f64> = (0..384_u32)
             .map(|i| (f64::from(i % 19) - 9.0) * 0.15)
             .collect();
@@ -1731,7 +1745,7 @@ mod tests {
         let _ = std::fs::remove_file(&data_cos);
 
         // Part 3: Interleaved Reduce + Post-Reduce Scalar order (`Sqrt($sum_qq)` placed before `$sum_dd`)
-        let rls_cosine_interleaved = "\
+        let rul_cosine_interleaved = "\
             arena 0 len=384 lane=f64x8
             arena 1 len=384 lane=f64x8
             node $q = ArenaInput f64x8 a=0
@@ -1749,7 +1763,7 @@ mod tests {
             output $cos
         ";
         let prog_interleaved =
-            crate::transpiler::assemble_rls(rls_cosine_interleaved).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(rul_cosine_interleaved).map_err(|e| e.to_string())?;
         let ic2 =
             execute_tier2_fused(&prog_interleaved, &[&vec_q, &vec_d]).map_err(|e| e.to_string())?;
         assert_eq!(ic2.telemetry.intermediate_bytes_allocated, 0);
@@ -1774,7 +1788,7 @@ mod tests {
 
     #[test]
     fn test_p0_bug1_aot_gather_on_arena_slice_multi_arena_no_oob() -> Result<(), String> {
-        let rls = "\
+        let rul = "\
             arena 0 len=16 lane=f64x8
             arena 1 len=4 lane=f64x4
             arena 2 len=4 lane=f64x4
@@ -1790,7 +1804,7 @@ mod tests {
             node $sum = ReduceSum f64x1 a=$comb
             output $sum
         ";
-        let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+        let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
         let a0: Vec<f64> = vec![
             10.0, 20.0, 30.0, 40.0, 50.0, 100.0, 70.0, 80.0, // 0..8
             100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 131.0, // 8..16
@@ -1829,7 +1843,7 @@ mod tests {
     #[test]
     fn test_p0_verifier_rejects_gather_or_slice_exceeding_sliced_target_len() -> Result<(), String>
     {
-        let rls_bad_gather = "\
+        let rul_bad_gather = "\
             arena 0 len=16 lane=f64x8
             arena 1 len=4 lane=f64x4
             proof 1 rule=slice_bounds target=0 lo=8 hi=12 witness=0
@@ -1841,7 +1855,7 @@ mod tests {
             node $sum = ReduceSum f64x1 a=$gat
             output $sum
         ";
-        let prog = crate::transpiler::assemble_rls(rls_bad_gather).map_err(|e| e.to_string())?;
+        let prog = crate::transpiler::assemble_rul(rul_bad_gather).map_err(|e| e.to_string())?;
         let ver = verify_program(&prog);
         assert!(
             matches!(
@@ -1859,13 +1873,13 @@ mod tests {
 
     #[test]
     fn test_p0_bug2_aot_short_file_exits_cleanly_without_sigbus() -> Result<(), String> {
-        let rls = "\
+        let rul = "\
             arena 0 len=4096 lane=f64x8
             node $x = ArenaInput f64x8 a=0
             node $s = ReduceSum f64x1 a=$x
             output $s
         ";
-        let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+        let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
         let pid = std::process::id();
         let exe_path = std::env::temp_dir().join(format!("rul_test_p0_bug2_short_bin_{pid}"));
         let data_path = std::env::temp_dir().join(format!("rul_test_p0_bug2_short_data_{pid}.bin"));
@@ -1892,7 +1906,7 @@ mod tests {
 
     #[test]
     fn test_p0_bug3_aot_gather_fractional_and_neg_half_rejected() -> Result<(), String> {
-        let rls = "\
+        let rul = "\
             arena 0 len=8 lane=f64x8
             arena 1 len=4 lane=f64x4
             proof 1 rule=gather_bounds target=0 lo=0 hi=8 witness=1
@@ -1902,7 +1916,7 @@ mod tests {
             node $sum = ReduceSum f64x1 a=$gat
             output $sum
         ";
-        let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+        let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
         let a0: Vec<f64> = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
         let pid = std::process::id();
         let exe_path = std::env::temp_dir().join(format!("rul_test_p0_bug3_frac_bin_{pid}"));
@@ -2303,7 +2317,7 @@ mod tests {
         {
             let col_a: Vec<f64> = (0..16).map(|i| (i as f64) * 1.5 + 1.0).collect();
             let col_b: Vec<f64> = (0..16).map(|i| 100.0 - (i as f64) * 2.0).collect();
-            let rls = "\
+            let rul = "\
                 arena 0 len=16 lane=f64x8
                 arena 1 len=16 lane=f64x8
                 proof 1 rule=slice_bounds target=0 lo=2 hi=14 witness=0
@@ -2316,7 +2330,7 @@ mod tests {
                 node $out = ReduceSum f64x1 a=$m
                 output $out
             ";
-            let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+            let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
             check_all_tiers(
                 "case3_dual_arena_slice_distinct_offsets",
                 &prog,
@@ -2327,7 +2341,7 @@ mod tests {
         // 4. Nested `ArenaSlice(ArenaSlice)`: base len 16 -> slice1 lo=2..14 (len 12) -> slice2 lo=3..11 (len 8)
         {
             let col_a: Vec<f64> = (0..16).map(|i| ((i + 1) as f64) * 3.25).collect();
-            let rls = "\
+            let rul = "\
                 arena 0 len=16 lane=f64x8
                 proof 1 rule=slice_bounds target=0 lo=2 hi=14 witness=0
                 proof 2 rule=slice_bounds target=0 lo=3 hi=11 witness=0
@@ -2337,7 +2351,7 @@ mod tests {
                 node $out = ReduceSum f64x1 a=$s2
                 output $out
             ";
-            let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+            let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
             check_all_tiers("case4_nested_arena_slice", &prog, &[&col_a])?;
         }
 
@@ -2346,7 +2360,7 @@ mod tests {
             let col_a: Vec<f64> = (0..16).map(|i| (i as f64) * 10.0).collect();
             let idx_ok: Vec<f64> = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0, 2.0];
             let idx_oob: Vec<f64> = vec![0.0, 1.0, 8.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0, 2.0]; // 8.0 >= slice len 8!
-            let rls = "\
+            let rul = "\
                 arena 0 len=16 lane=f64x8
                 arena 1 len=10 lane=f64x8
                 proof 1 rule=slice_bounds target=0 lo=4 hi=12 witness=0
@@ -2358,7 +2372,7 @@ mod tests {
                 node $out = ReduceSum f64x1 a=$gat
                 output $out
             ";
-            let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+            let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
             check_all_tiers(
                 "case5_gather_on_arena_slice_valid",
                 &prog,
@@ -2384,7 +2398,7 @@ mod tests {
         // 6. Multi-reduction (`ReduceSum` + `ReduceMax` + `ReduceMin`) + post-reduction scalar DAG
         {
             let col_a: Vec<f64> = (0..20).map(|i| (i as f64) * 1.25 + 2.0).collect();
-            let rls = "\
+            let rul = "\
                 arena 0 len=20 lane=f64x8
                 node $a = ArenaInput f64x8 a=0
                 node $sum = ReduceSum f64x1 a=$a
@@ -2395,14 +2409,14 @@ mod tests {
                 node $out = Div f64x1 a=$num b=$min
                 output $out
             ";
-            let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+            let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
             check_all_tiers("case6_multi_reduction_post_scalar", &prog, &[&col_a])?;
         }
 
         // 7. `a == b` at `last_use` (`Mul($v, $v)`) + `CmpGt`/`CmpLt`/`CmpEq`/`MaskAnd`/`MaskOr`/`SelectZero`
         {
             let col_a: Vec<f64> = (0..20).map(|i| (i as f64) - 8.0).collect();
-            let rls = "\
+            let rul = "\
                 arena 0 len=20 lane=f64x8
                 node $a = ArenaInput f64x8 a=0
                 node $c1 = ConstF64 f64x1 const=2.0
@@ -2418,7 +2432,7 @@ mod tests {
                 node $out = ReduceSum f64x1 a=$sel
                 output $out
             ";
-            let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+            let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
             check_all_tiers("case7_self_mul_last_use_and_masks", &prog, &[&col_a])?;
         }
 
@@ -2426,7 +2440,7 @@ mod tests {
         {
             let col_a: Vec<f64> = vec![42.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0];
             let idx_neg_zero: Vec<f64> = vec![-0.0, 1.0, -0.0, 2.0];
-            let rls = "\
+            let rul = "\
                 arena 0 len=8 lane=f64x8
                 arena 1 len=4 lane=f64x4
                 proof 1 rule=gather_bounds target=0 lo=0 hi=8 witness=1
@@ -2436,7 +2450,7 @@ mod tests {
                 node $out = ReduceSum f64x1 a=$gat
                 output $out
             ";
-            let prog = crate::transpiler::assemble_rls(rls).map_err(|e| e.to_string())?;
+            let prog = crate::transpiler::assemble_rul(rul).map_err(|e| e.to_string())?;
             check_all_tiers(
                 "case8_gather_neg_zero_valid",
                 &prog,
@@ -2468,12 +2482,12 @@ mod tests {
         let exe_path = std::env::temp_dir().join(format!("rul_test_p1b_fma_{pid}"));
         let data_path = std::env::temp_dir().join(format!("rul_test_p1b_fma_{pid}.bin"));
 
-        // 1. Verify `.rls` <-> `.rl` round-trip and single-rounded IEEE-754 FMA precision
+        // 1. Verify `.rul` <-> `.rl` round-trip and single-rounded IEEE-754 FMA precision
         //    on `(1 + 2^-27) * (1 + 2^-27) - 1`, where un-fused `Mul + Add` loses the `2^-54` term!
         let eps = f64::from_bits(0x3E40_0000_0000_0000); // 2^-27
         let a_val = 1.0_f64 + eps;
         let col_x: Vec<f64> = vec![a_val; 11]; // 2 AVX2 vectors (8) + 3 scalar tail
-        let rls_single_round = "\
+        let rul_single_round = "\
             arena 0 len=11 lane=f64x8
             node $x = ArenaInput f64x8 a=0
             node $neg1 = ConstF64 f64x1 const=-1.0
@@ -2485,11 +2499,11 @@ mod tests {
             output $out
         ";
         let prog_sr =
-            crate::transpiler::assemble_rls(rls_single_round).map_err(|e| e.to_string())?;
-        let rls_decompiled = crate::transpiler::program_to_rls(&prog_sr);
-        assert!(rls_decompiled.contains("Fma"));
+            crate::transpiler::assemble_rul(rul_single_round).map_err(|e| e.to_string())?;
+        let rul_decompiled = crate::transpiler::program_to_rul(&prog_sr);
+        assert!(rul_decompiled.contains("Fma"));
         let prog_re =
-            crate::transpiler::assemble_rls(&rls_decompiled).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(&rul_decompiled).map_err(|e| e.to_string())?;
         assert_eq!(prog_sr, prog_re);
         let disasm = crate::transpiler::disassemble_rl(&prog_sr);
         assert!(disasm.contains("Fma"));
@@ -2537,7 +2551,7 @@ mod tests {
         //    - `dst_reg == reg_b` (`acc` in `b`)
         //    - `Some(dst_reg) == opt_rc` (`acc` in `c`, emitting `vfmadd231pd`)
         //    - `else` (`a`, `b`, `c` all live after `Fma`, emitting `vmovapd` + `vfmadd213pd`)
-        let rls_branches = "\
+        let rul_branches = "\
             arena 0 len=11 lane=f64x8
             node $x = ArenaInput f64x8 a=0
             node $c1 = ConstF64 f64x1 const=1.25
@@ -2554,7 +2568,7 @@ mod tests {
             node $out = ReduceSum f64x1 a=$f_in_c
             output $out
         ";
-        let prog_br = crate::transpiler::assemble_rls(rls_branches).map_err(|e| e.to_string())?;
+        let prog_br = crate::transpiler::assemble_rul(rul_branches).map_err(|e| e.to_string())?;
         let RuntimeValue::Scalar(br_t0) = execute_tier0_interpreter(&prog_br, &[&col_x])
             .map_err(|e| e.to_string())?
             .output
@@ -2685,8 +2699,8 @@ mod tests {
                 node_idx: 65_536,
             })
         );
-        // Numeric index `> 65,535` in `.rls` text assembly must also return `FmaOperandIndexOverflow`:
-        let rls_overflow = "\
+        // Numeric index `> 65,535` in `.rul` text assembly must also return `FmaOperandIndexOverflow`:
+        let rul_overflow = "\
             arena 0 len=4 lane=f64x4
             node $x = ArenaInput f64x4 a=0
             node $c = ConstF64 f64x1 const=1.0
@@ -2694,16 +2708,16 @@ mod tests {
             output $fma
         ";
         assert_eq!(
-            crate::transpiler::assemble_rls(rls_overflow),
-            Err(crate::transpiler::RlsError::Symbol(
+            crate::transpiler::assemble_rul(rul_overflow),
+            Err(crate::transpiler::RulError::Symbol(
                 crate::transpiler::TranspileError::FmaOperandIndexOverflow {
                     symbol: "69999".to_owned(),
                     node_idx: 69_999,
                 }
             ))
         );
-        // Missing `c=` operand in `.rls` text assembly must be rejected rather than defaulting to node `#0`:
-        let rls_missing_c = "\
+        // Missing `c=` operand in `.rul` text assembly must be rejected rather than defaulting to node `#0`:
+        let rul_missing_c = "\
             arena 0 len=4 lane=f64x4
             node $x = ArenaInput f64x4 a=0
             node $c = ConstF64 f64x1 const=1.0
@@ -2711,8 +2725,8 @@ mod tests {
             output $fma
         ";
         assert!(matches!(
-            crate::transpiler::assemble_rls(rls_missing_c),
-            Err(crate::transpiler::RlsError::LineParse { line: 4, .. })
+            crate::transpiler::assemble_rul(rul_missing_c),
+            Err(crate::transpiler::RulError::LineParse { line: 4, .. })
         ));
 
         let _ = std::fs::remove_file(&exe_path);
@@ -2746,7 +2760,7 @@ mod tests {
             })
             .collect();
 
-        let rls_ln = format!(
+        let rul_ln = format!(
             "\
             arena 0 len={n} lane=f64x8
             node $x = ArenaInput f64x8 a=0
@@ -2762,7 +2776,7 @@ mod tests {
             output $out
             "
         );
-        let prog_ln = crate::transpiler::assemble_rls(&rls_ln).map_err(|e| e.to_string())?;
+        let prog_ln = crate::transpiler::assemble_rul(&rul_ln).map_err(|e| e.to_string())?;
         let RuntimeValue::Scalar(ln_t0) = execute_tier0_interpreter(&prog_ln, &[&col_ln_in])
             .map_err(|e| e.to_string())?
             .output
@@ -2784,7 +2798,7 @@ mod tests {
             "AVX2 Ln relative error too large: t0={ln_t0}, aot={ln_aot}, rel_err={ln_rel_err:e}"
         );
 
-        let rls_exp = format!(
+        let rul_exp = format!(
             "\
             arena 0 len={n} lane=f64x8
             node $x = ArenaInput f64x8 a=0
@@ -2801,7 +2815,7 @@ mod tests {
             output $final
             "
         );
-        let prog_exp = crate::transpiler::assemble_rls(&rls_exp).map_err(|e| e.to_string())?;
+        let prog_exp = crate::transpiler::assemble_rul(&rul_exp).map_err(|e| e.to_string())?;
         let RuntimeValue::Scalar(exp_t0) = execute_tier0_interpreter(&prog_exp, &[&col_exp_in])
             .map_err(|e| e.to_string())?
             .output
@@ -2822,7 +2836,7 @@ mod tests {
         let col_exp_mid: Vec<f64> = (0..n)
             .map(|i| -10.0 + 20.0 * ((i as f64) / (n as f64)))
             .collect();
-        let rls_exp_sum = format!(
+        let rul_exp_sum = format!(
             "\
             arena 0 len={n} lane=f64x8
             node $x = ArenaInput f64x8 a=0
@@ -2832,7 +2846,7 @@ mod tests {
             "
         );
         let prog_exp_sum =
-            crate::transpiler::assemble_rls(&rls_exp_sum).map_err(|e| e.to_string())?;
+            crate::transpiler::assemble_rul(&rul_exp_sum).map_err(|e| e.to_string())?;
         let RuntimeValue::Scalar(es_t0) = execute_tier0_interpreter(&prog_exp_sum, &[&col_exp_mid])
             .map_err(|e| e.to_string())?
             .output
@@ -2851,14 +2865,14 @@ mod tests {
         );
 
         // 2. IEEE-754 special cases inside the 4-element 256-bit AVX2 loop (`len = 4`)
-        let rls_ln_4 = "\
+        let rul_ln_4 = "\
             arena 0 len=4 lane=f64x4
             node $x = ArenaInput f64x4 a=0
             node $y = Ln f64x4 a=$x
             node $out = ReduceSum f64x1 a=$y
             output $out
         ";
-        let prog_ln_4 = crate::transpiler::assemble_rls(rls_ln_4).map_err(|e| e.to_string())?;
+        let prog_ln_4 = crate::transpiler::assemble_rul(rul_ln_4).map_err(|e| e.to_string())?;
         crate::aot::compile_rl_to_executable(&prog_ln_4, &exe_path).map_err(|e| e.to_string())?;
 
         for (label, vec4, check_fn) in [
@@ -2902,14 +2916,14 @@ mod tests {
             );
         }
 
-        let rls_exp_4 = "\
+        let rul_exp_4 = "\
             arena 0 len=4 lane=f64x4
             node $x = ArenaInput f64x4 a=0
             node $y = Exp f64x4 a=$x
             node $out = ReduceSum f64x1 a=$y
             output $out
         ";
-        let prog_exp_4 = crate::transpiler::assemble_rls(rls_exp_4).map_err(|e| e.to_string())?;
+        let prog_exp_4 = crate::transpiler::assemble_rul(rul_exp_4).map_err(|e| e.to_string())?;
         crate::aot::compile_rl_to_executable(&prog_exp_4, &exe_path).map_err(|e| e.to_string())?;
 
         for (label, vec4, check_fn) in [
@@ -3044,7 +3058,7 @@ mod tests {
     )]
     fn test_tc_core1_typed_locals_and_i64_scalar() -> Result<(), String> {
         use crate::bytecode::{ElemType, RL_FRAME_SIZE, RL_HEADER_SIZE};
-        use crate::transpiler::assemble_rls;
+        use crate::transpiler::assemble_rul;
 
         // 1. Binary wire frame size (16B) and ConstI64 round-trip across boundary values.
         assert_eq!(RL_FRAME_SIZE, 16);
@@ -3100,7 +3114,7 @@ mod tests {
 
         // 2. Valid program exercising slots 0 and 63 across I64, F64, and BoolMask,
         //    plus I64 wrapping Add/Sub/Mul, signed CmpGt/CmpLt/CmpEq, and MaskAnd/MaskOr.
-        let full_valid_rls = "\
+        let full_valid_rul = "\
 cap NONE
 node $max = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=9223372036854775807
 node $one = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
@@ -3137,7 +3151,7 @@ node $end1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $out = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $out
 ";
-        let prog = assemble_rls(full_valid_rls).map_err(|e| format!("{e:?}"))?;
+        let prog = assemble_rul(full_valid_rul).map_err(|e| format!("{e:?}"))?;
         let summary = verify_program(&prog).map_err(|e| format!("{e:?}"))?;
         assert_eq!(summary.output_shape, ValueShape::Scalar);
 
@@ -3157,7 +3171,7 @@ output $out
         assert_eq!(aot_out.to_bits(), t0_out.bits);
 
         // 3. Both branches initializing a previously uninitialized local slot makes it definitely initialized after End.
-        let both_init_rls = "\
+        let both_init_rul = "\
 cap NONE
 node $a = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
 node $b = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=20
@@ -3170,35 +3184,35 @@ node $end0 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $out = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
 output $out
 ";
-        let both_prog = assemble_rls(both_init_rls).map_err(|e| format!("{e:?}"))?;
+        let both_prog = assemble_rul(both_init_rul).map_err(|e| format!("{e:?}"))?;
         verify_program(&both_prog).map_err(|e| format!("{e:?}"))?;
 
         // 4. Reject out-of-range slots (`slot >= 64`) on LocalSet and LocalGet.
-        let slot64_set_rls = "\
+        let slot64_set_rul = "\
 cap NONE
 node $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=5
 node $s = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=64 b=$c
 output $s
 ";
-        let slot64_set_prog = assemble_rls(slot64_set_rls).map_err(|e| format!("{e:?}"))?;
+        let slot64_set_prog = assemble_rul(slot64_set_rul).map_err(|e| format!("{e:?}"))?;
         assert!(matches!(
             verify_program(&slot64_set_prog),
             Err(d) if d.kind == VerifyErrorKind::LocalSlotOutOfRange { slot: 64 }
         ));
 
-        let slot64_get_rls = "\
+        let slot64_get_rul = "\
 cap NONE
 node $g = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=64 b=0
 output $g
 ";
-        let slot64_get_prog = assemble_rls(slot64_get_rls).map_err(|e| format!("{e:?}"))?;
+        let slot64_get_prog = assemble_rul(slot64_get_rul).map_err(|e| format!("{e:?}"))?;
         assert!(matches!(
             verify_program(&slot64_get_prog),
             Err(d) if d.kind == VerifyErrorKind::LocalSlotOutOfRange { slot: 64 }
         ));
 
         // 5. Reject uninitialized reads: direct, after If-without-Else, after one-sided If/Else, and after BrIf skip.
-        let uninit_direct = assemble_rls(
+        let uninit_direct = assemble_rul(
             "cap NONE\nnode $g = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0\noutput $g\n",
         )
         .map_err(|e| format!("{e:?}"))?;
@@ -3207,7 +3221,7 @@ output $g
             Err(d) if d.kind == VerifyErrorKind::UninitializedLocalRead { slot: 3 }
         ));
 
-        let uninit_if_no_else = assemble_rls(
+        let uninit_if_no_else = assemble_rul(
             "\
 cap NONE
 node $a = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
@@ -3225,7 +3239,7 @@ output $g
             Err(d) if d.kind == VerifyErrorKind::UninitializedLocalRead { slot: 4 }
         ));
 
-        let uninit_one_branch = assemble_rls(
+        let uninit_one_branch = assemble_rul(
             "\
 cap NONE
 node $a = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
@@ -3244,7 +3258,7 @@ output $g
             Err(d) if d.kind == VerifyErrorKind::UninitializedLocalRead { slot: 5 }
         ));
 
-        let uninit_brif_skip = assemble_rls(
+        let uninit_brif_skip = assemble_rul(
             "\
 cap NONE
 node $a = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
@@ -3264,7 +3278,7 @@ output $g
         ));
 
         // 6. Reject changing a local slot's ElemType across scopes or sequentially.
-        let type_change_prog = assemble_rls(
+        let type_change_prog = assemble_rul(
             "\
 cap NONE
 node $i = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=7
@@ -3289,7 +3303,7 @@ output $i
         ));
 
         // 7. Reject non-scalar (columnar) values in LocalSet.
-        let non_scalar_prog = assemble_rls(
+        let non_scalar_prog = assemble_rul(
             "\
 cap NONE
 arena 0 len=16 lane=f64x4 mut=false ver=1
@@ -3313,11 +3327,11 @@ output $s
         reason = "comprehensive AC-2 verification test for control stack, BlockSig, AffineToken conservation, and SSA scope sealing"
     )]
     fn test_tc_core1_control_stack_verifier() -> Result<(), String> {
-        use crate::transpiler::assemble_rls;
+        use crate::transpiler::assemble_rul;
 
         // 1. Deeply nested structured control flow (depth 6) + BlockSig value-returning If/Else
         //    where node #0 (`$c0`) is returned on the `then` branch (`a=$c0 b=1`).
-        let deep_and_node0_rls = "\
+        let deep_and_node0_rul = "\
 cap NONE
 proof 1 rule=block_sig target=0 lo=0 hi=0 witness=33
 proof 2 rule=loop_bound target=0 lo=0 hi=4 witness=0
@@ -3348,7 +3362,7 @@ node $e_b1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $out = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $out
 ";
-        let deep_prog = assemble_rls(deep_and_node0_rls).map_err(|e| format!("{e:?}"))?;
+        let deep_prog = assemble_rul(deep_and_node0_rul).map_err(|e| format!("{e:?}"))?;
         verify_program(&deep_prog).map_err(|e| format!("{e:?}"))?;
         let rep0 = execute_tier0_interpreter(&deep_prog, &[]).map_err(|e| format!("{e:?}"))?;
         let RuntimeValue::TypedScalar(v0) = rep0.output else {
@@ -3366,7 +3380,7 @@ output $out
         assert_eq!(aot_v.to_bits(), 778_u64);
 
         // 2. BlockSig AffineToken conservation across If/Else/End (`v1 -> v2` on both branches).
-        let affine_join_rls = "\
+        let affine_join_rul = "\
 cap NONE
 arena 0 len=4 lane=f64x4 mut=true ver=1
 proof 1 rule=block_sig target=0 lo=1 hi=2 witness=0
@@ -3387,7 +3401,7 @@ node $in_post = ArenaInput f64x4 fg=0 pol=l1 proof=0 tok=read(0,2) a=0 b=0
 node $sum = ReduceSum f64x1 fg=0 pol=l1 proof=0 tok=pure a=$in_post b=0
 output $sum
 ";
-        let affine_prog = assemble_rls(affine_join_rls).map_err(|e| format!("{e:?}"))?;
+        let affine_prog = assemble_rul(affine_join_rul).map_err(|e| format!("{e:?}"))?;
         verify_program(&affine_prog).map_err(|e| format!("{e:?}"))?;
         let col = [1.0_f64, 2.0, 3.0, 4.0];
         let rep_aff =
@@ -3395,7 +3409,7 @@ output $sum
         assert_eq!(rep_aff.output, RuntimeValue::Scalar(20.0));
 
         // 3. Reject unmatched Else, Else in Block/Loop, duplicate Else, unmatched End, and unclosed blocks at EOF.
-        for bad_ctrl_rls in [
+        for bad_ctrl_rul in [
             "cap NONE\nnode $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1\nnode $e = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\noutput $c\n",
             "cap NONE\nnode $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1\nnode $b = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\nnode $e = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\nnode $end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\noutput $c\n",
             "cap NONE\nnode $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1\nnode $m = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$c b=$c\nnode $i = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$m b=0\nnode $e1 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\nnode $e2 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\nnode $end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\noutput $c\n",
@@ -3404,18 +3418,18 @@ output $sum
             "cap NONE\nnode $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1\nnode $b = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\nnode $br = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0\nnode $end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\noutput $c\n",
             "cap NONE\nnode $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1\nnode $m = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$c b=$c\nnode $b = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\nnode $br = BrIf maskx1 fg=0 pol=l1 proof=0 tok=pure a=$m b=1\nnode $end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\noutput $c\n",
         ] {
-            let p = assemble_rls(bad_ctrl_rls).map_err(|e| format!("{e:?}"))?;
+            let p = assemble_rul(bad_ctrl_rul).map_err(|e| format!("{e:?}"))?;
             assert!(
                 matches!(
                     verify_program(&p),
                     Err(d) if matches!(d.kind, VerifyErrorKind::InvalidControlFlow(_))
                 ),
-                "expected InvalidControlFlow for:\n{bad_ctrl_rls}"
+                "expected InvalidControlFlow for:\n{bad_ctrl_rul}"
             );
         }
 
         // 4. Reject non-BoolMask or columnar conditions on If / BrIf.
-        let non_bool_if = assemble_rls(
+        let non_bool_if = assemble_rul(
             "\
 cap NONE
 node $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
@@ -3430,7 +3444,7 @@ output $c
             Err(d) if matches!(d.kind, VerifyErrorKind::ElementTypeMismatch { .. })
         ));
 
-        let col_cond_if = assemble_rls(
+        let col_cond_if = assemble_rul(
             "\
 cap NONE
 arena 0 len=4 lane=f64x4 mut=false ver=1
@@ -3450,7 +3464,7 @@ output $sum
         ));
 
         // 5. Reject cross-branch SSA reference (`else` using `then` temporary) and escaped inner SSA reference after `End`.
-        let cross_branch_ssa = assemble_rls(
+        let cross_branch_ssa = assemble_rul(
             "\
 cap NONE
 node $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
@@ -3469,7 +3483,7 @@ output $c
             Err(d) if matches!(d.kind, VerifyErrorKind::ScopedValueEscaped { .. })
         ));
 
-        let escaped_post_end_ssa = assemble_rls(
+        let escaped_post_end_ssa = assemble_rul(
             "\
 cap NONE
 node $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
@@ -3487,7 +3501,7 @@ output $bad
         ));
 
         // 6. Reject AffineToken version mismatches across If-without-Else, asymmetric If/Else, and Loop back-edge.
-        for bad_affine_rls in [
+        for bad_affine_rul in [
             "\
 cap NONE
 arena 0 len=4 lane=f64x4 mut=true ver=1
@@ -3524,13 +3538,13 @@ node $end0 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $c
 ",
         ] {
-            let p = assemble_rls(bad_affine_rls).map_err(|e| format!("{e:?}"))?;
+            let p = assemble_rul(bad_affine_rul).map_err(|e| format!("{e:?}"))?;
             assert!(
                 matches!(
                     verify_program(&p),
                     Err(d) if matches!(d.kind, VerifyErrorKind::StaleOrConsumedToken { .. })
                 ),
-                "expected StaleOrConsumedToken for:\n{bad_affine_rls}"
+                "expected StaleOrConsumedToken for:\n{bad_affine_rul}"
             );
         }
 
@@ -3727,10 +3741,10 @@ output $c
     )]
     fn test_tc_core1_cap_diverge_and_aot_equivalence() -> Result<(), String> {
         use crate::bytecode::CAP_DIVERGE;
-        use crate::transpiler::assemble_rls;
+        use crate::transpiler::assemble_rul;
 
         // 1. Without CAP_DIVERGE: unbounded Loop (`proof=0`) must fail with MissingCapability.
-        let unbounded_no_cap = assemble_rls(
+        let unbounded_no_cap = assemble_rul(
             "\
 cap NONE
 node $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
@@ -3760,7 +3774,7 @@ output $c
             let src = format!(
                 "cap NONE\n{bad_proof_line}\nnode $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1\nnode $lp = Loop i64x1 fg=0 pol=l1 proof=1 tok=pure a=0 b=0\nnode $end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\noutput $c\n"
             );
-            let p = assemble_rls(&src).map_err(|e| format!("{e:?}"))?;
+            let p = assemble_rul(&src).map_err(|e| format!("{e:?}"))?;
             assert!(
                 matches!(
                     verify_program(&p),
@@ -3772,7 +3786,7 @@ output $c
 
         // 3. Without CAP_DIVERGE: bounded Loop (`hi=20`) summing 1..=10 = 55 succeeds in Tier 0 & AOT,
         //    while Tier 1 and Tier 2 fail closed with UnsupportedInColumnarTier.
-        let bounded_sum_rls = "\
+        let bounded_sum_rul = "\
 cap NONE
 proof 1 rule=loop_bound target=0 lo=0 hi=20 witness=0
 node $zero = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
@@ -3795,7 +3809,7 @@ node $end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $out = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $out
 ";
-        let bounded_prog = assemble_rls(bounded_sum_rls).map_err(|e| format!("{e:?}"))?;
+        let bounded_prog = assemble_rul(bounded_sum_rul).map_err(|e| format!("{e:?}"))?;
         verify_program(&bounded_prog).map_err(|e| format!("{e:?}"))?;
         assert_eq!(
             execute_tier1_stencil(&bounded_prog, &[]),
@@ -3824,10 +3838,10 @@ output $out
         // 4. Runtime LoopBound enforcement when back-edges exceed `bound_hi` (`hi=5` on 9 back-edges):
         //    both without CAP_DIVERGE and with CAP_DIVERGE!
         for cap_hdr in ["cap NONE", "cap DIVERGE"] {
-            let exceed_rls = bounded_sum_rls
+            let exceed_rul = bounded_sum_rul
                 .replacen("cap NONE", cap_hdr, 1)
                 .replacen("hi=20", "hi=5", 1);
-            let exceed_prog = assemble_rls(&exceed_rls).map_err(|e| format!("{e:?}"))?;
+            let exceed_prog = assemble_rul(&exceed_rul).map_err(|e| format!("{e:?}"))?;
             assert_eq!(
                 execute_tier0_interpreter(&exceed_prog, &[]),
                 Err(ExecError::LoopBoundExceeded {
@@ -3847,7 +3861,7 @@ output $out
         }
 
         // 5. With CAP_DIVERGE: unbounded iterative `fib(50) == 12_586_269_025` (`Tier 0 == ELF64 AOT`).
-        let fib50_rls = "\
+        let fib50_rul = "\
 cap DIVERGE
 node $zero = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 node $one = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
@@ -3873,7 +3887,7 @@ node $end_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $out = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $out
 ";
-        let fib_prog = assemble_rls(fib50_rls).map_err(|e| format!("{e:?}"))?;
+        let fib_prog = assemble_rul(fib50_rul).map_err(|e| format!("{e:?}"))?;
         let rep_fib = execute_tier0_interpreter(&fib_prog, &[]).map_err(|e| format!("{e:?}"))?;
         let RuntimeValue::TypedScalar(t0_fib) = rep_fib.output else {
             return Err("expected TypedScalar".to_owned());
@@ -3905,7 +3919,7 @@ output $out
             rust_gcd_sum += x;
         }
 
-        let nested_gcd_rls = "\
+        let nested_gcd_rul = "\
 cap DIVERGE
 node $zero = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 node $one = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
@@ -3951,7 +3965,7 @@ node $end_outer_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $out = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $out
 ";
-        let gcd_prog = assemble_rls(nested_gcd_rls).map_err(|e| format!("{e:?}"))?;
+        let gcd_prog = assemble_rul(nested_gcd_rul).map_err(|e| format!("{e:?}"))?;
         let rep_gcd = execute_tier0_interpreter(&gcd_prog, &[]).map_err(|e| format!("{e:?}"))?;
         let RuntimeValue::TypedScalar(t0_gcd) = rep_gcd.output else {
             return Err("expected TypedScalar".to_owned());
@@ -3974,7 +3988,7 @@ output $out
         );
 
         // 7. Scalar F64 Newton-Raphson sqrt(2.0) loop (`Tier 0 == ELF64 AOT` bit-exact).
-        let newton_f64_rls = "\
+        let newton_f64_rul = "\
 cap DIVERGE
 node $two = ConstF64 f64x1 fg=0 pol=l1 proof=0 tok=pure const=2.0
 node $half = ConstF64 f64x1 fg=0 pol=l1 proof=0 tok=pure const=0.5
@@ -3995,7 +4009,7 @@ node $res = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $checked = AssertContract f64x1 fg=0 pol=l1 proof=0 tok=pure a=$res b=0
 output $checked
 ";
-        let newton_prog = assemble_rls(newton_f64_rls).map_err(|e| format!("{e:?}"))?;
+        let newton_prog = assemble_rul(newton_f64_rul).map_err(|e| format!("{e:?}"))?;
         let rep_nr = execute_tier0_interpreter(&newton_prog, &[]).map_err(|e| format!("{e:?}"))?;
         let RuntimeValue::Scalar(t0_nr) = rep_nr.output else {
             return Err("expected Scalar".to_owned());
@@ -4011,7 +4025,7 @@ output $checked
 
         // 8. Nested bounded Loops without CAP_DIVERGE: outer `hi=3` (4 runs) x inner `hi=2` (3 runs) = 12 increments.
         //    Verifies inner Loop resets its `bound_hi` fuel on each entry rather than exhausting globally.
-        let nested_bounded_rls = "\
+        let nested_bounded_rul = "\
 cap NONE
 proof 1 rule=loop_bound target=0 lo=0 hi=3 witness=0
 proof 2 rule=loop_bound target=0 lo=0 hi=2 witness=0
@@ -4042,7 +4056,7 @@ node $end_out = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $res_cnt = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $res_cnt
 ";
-        let nb_prog = assemble_rls(nested_bounded_rls).map_err(|e| format!("{e:?}"))?;
+        let nb_prog = assemble_rul(nested_bounded_rul).map_err(|e| format!("{e:?}"))?;
         let rep_nb = execute_tier0_interpreter(&nb_prog, &[]).map_err(|e| format!("{e:?}"))?;
         let RuntimeValue::TypedScalar(t0_nb) = rep_nb.output else {
             return Err("expected TypedScalar".to_owned());
@@ -4065,7 +4079,7 @@ output $res_cnt
 
         // 9. Scalar F64 loop with `Ln`/`Exp` and `f64x8` lane hints on scalar nodes (including `output_node`),
         //    verifying `Tier 0 == ELF64 AOT` via `summary.output_shape == ValueShape::Scalar` AND MCP `rul_test_differential`.
-        let f64_hint_rls = "\
+        let f64_hint_rul = "\
 cap NONE
 proof 1 rule=loop_bound target=0 lo=0 hi=10 witness=0
 node $init_c = ConstF64 f64x8 fg=0 pol=simd proof=0 tok=pure const=0.5
@@ -4091,7 +4105,7 @@ node $res = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $out = Add f64x8 fg=0 pol=simd proof=0 tok=pure a=$res b=$one_c
 output $out
 ";
-        let f64_hint_prog = assemble_rls(f64_hint_rls).map_err(|e| format!("{e:?}"))?;
+        let f64_hint_prog = assemble_rul(f64_hint_rul).map_err(|e| format!("{e:?}"))?;
         let f64_sum = verify_program(&f64_hint_prog).map_err(|e| format!("{e:?}"))?;
         assert_eq!(f64_sum.output_shape, crate::verifier::ValueShape::Scalar);
         assert_eq!(f64_sum.output_elem, crate::bytecode::ElemType::F64);
@@ -4112,10 +4126,10 @@ output $out
         assert!((aot_hint - t0_hint).abs() < 1e-12);
 
         let mcp = crate::mcp::RulMcpServer::new();
-        for rls_case in [nested_bounded_rls, f64_hint_rls] {
-            let escaped = rls_case.replace('\n', "\\n");
+        for rul_case in [nested_bounded_rul, f64_hint_rul] {
+            let escaped = rul_case.replace('\n', "\\n");
             let req = format!(
-                r#"{{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{{"name":"rul_test_differential","arguments":{{"rls_source":"{escaped}"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{{"name":"rul_test_differential","arguments":{{"rul_source":"{escaped}"}}}}}}"#
             );
             let resp = mcp.handle_line(&req);
             assert!(
@@ -4128,13 +4142,13 @@ output $out
     }
 
     #[test]
-    fn test_tc_core1_rls_roundtrip() -> Result<(), String> {
+    fn test_tc_core1_rul_roundtrip() -> Result<(), String> {
         use crate::bytecode::CAP_DIVERGE;
-        use crate::transpiler::{assemble_rls, program_to_rls};
+        use crate::transpiler::{assemble_rul, program_to_rul};
 
         // Program 1: CAP_DIVERGE | CAP_NET_RING, ConstI64 extremes, LocalGet/LocalSet,
         // Block/Loop/If/Else/End/Br/BrIf, BlockSig (value-returning including node #0), and LoopBound.
-        let rls_1 = "\
+        let rul_1 = "\
 cap NET_RING|DIVERGE
 proof 1 rule=block_sig target=0 lo=0 hi=0 witness=33
 proof 2 rule=loop_bound target=0 lo=0 hi=1000 witness=0
@@ -4162,7 +4176,7 @@ node $n20 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $n21 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$n20 b=1
 output $n21
 ";
-        let prog_1 = assemble_rls(rls_1).map_err(|e| format!("{e:?}"))?;
+        let prog_1 = assemble_rul(rul_1).map_err(|e| format!("{e:?}"))?;
         assert_eq!(prog_1.capability_mask, CAP_NET_RING | CAP_DIVERGE);
         verify_program(&prog_1).map_err(|e| format!("{e:?}"))?;
 
@@ -4170,8 +4184,8 @@ output $n21
         let from_bin_1 = RulProgram::from_rl_bytes(&rl_bytes_1).map_err(|e| format!("{e:?}"))?;
         assert_eq!(from_bin_1.to_rl_bytes(), rl_bytes_1);
 
-        let decompiled_1 = program_to_rls(&from_bin_1);
-        let reassembled_1 = assemble_rls(&decompiled_1).map_err(|e| format!("{e:?}"))?;
+        let decompiled_1 = program_to_rul(&from_bin_1);
+        let reassembled_1 = assemble_rul(&decompiled_1).map_err(|e| format!("{e:?}"))?;
         assert_eq!(reassembled_1.to_rl_bytes(), rl_bytes_1);
 
         let disasm_1 = disassemble_rl(&prog_1);
@@ -4180,7 +4194,7 @@ output $n21
         assert!(disasm_1.contains("LoopBound"));
 
         // Program 2: Arena-tracking BlockSig (`target=0 lo=1 hi=2 witness=0`) + void If/Else/End.
-        let rls_2 = "\
+        let rul_2 = "\
 cap NONE
 arena 0 len=8 lane=f64x4 mut=true ver=1
 proof 1 rule=block_sig target=0 lo=1 hi=2 witness=0
@@ -4197,11 +4211,11 @@ node $a_post = ArenaInput f64x4 fg=0 pol=l1 proof=0 tok=read(0,2) a=0 b=0
 node $out = ReduceSum f64x1 fg=0 pol=l1 proof=0 tok=pure a=$a_post b=0
 output $out
 ";
-        let prog_2 = assemble_rls(rls_2).map_err(|e| format!("{e:?}"))?;
+        let prog_2 = assemble_rul(rul_2).map_err(|e| format!("{e:?}"))?;
         verify_program(&prog_2).map_err(|e| format!("{e:?}"))?;
         let rl_bytes_2 = prog_2.to_rl_bytes();
-        let decompiled_2 = program_to_rls(&prog_2);
-        let reassembled_2 = assemble_rls(&decompiled_2).map_err(|e| format!("{e:?}"))?;
+        let decompiled_2 = program_to_rul(&prog_2);
+        let reassembled_2 = assemble_rul(&decompiled_2).map_err(|e| format!("{e:?}"))?;
         assert_eq!(reassembled_2.to_rl_bytes(), rl_bytes_2);
 
         Ok(())
@@ -4209,14 +4223,14 @@ output $out
 
     fn run_tc_core2_scalar_diff(
         tag: &str,
-        rls: &str,
+        rul: &str,
         expected_elem: crate::bytecode::ElemType,
         expected_bits: u64,
     ) -> Result<(), String> {
         use crate::aot::{compile_rl_to_executable, run_compiled_structured_executable};
-        use crate::transpiler::assemble_rls;
+        use crate::transpiler::assemble_rul;
 
-        let prog = assemble_rls(rls).map_err(|e| format!("{tag} assemble: {e:?}"))?;
+        let prog = assemble_rul(rul).map_err(|e| format!("{tag} assemble: {e:?}"))?;
         let summary = verify_program(&prog).map_err(|e| format!("{tag} verify: {e:?}"))?;
         assert_eq!(summary.output_elem, expected_elem, "{tag} output_elem");
         assert_eq!(summary.output_shape, ValueShape::Scalar, "{tag} shape");
@@ -4251,7 +4265,7 @@ output $out
         use crate::aot::{compile_rl_to_executable, run_compiled_structured_executable, AotError};
         use crate::bytecode::ElemType;
         use crate::engine::TypedScalar;
-        use crate::transpiler::assemble_rls;
+        use crate::transpiler::assemble_rul;
 
         // 1. Verifier rejects mixed-type operands, disallowed Cast pairs (including identity),
         //    ShrS/CmpLtU on non-I64, and MaskNot on non-BoolMask.
@@ -4348,7 +4362,7 @@ output $bad
 ",
         ];
         for (i, src) in invalid_cases.iter().enumerate() {
-            let p = assemble_rls(src).map_err(|e| format!("invalid_case[{i}] assemble: {e:?}"))?;
+            let p = assemble_rul(src).map_err(|e| format!("invalid_case[{i}] assemble: {e:?}"))?;
             let err = verify_program(&p);
             assert!(
                 matches!(
@@ -4363,7 +4377,7 @@ output $bad
         }
 
         // 2. Comprehensive I64 bitwise, shifts (& 63), signed Div/Rem, CmpLtU, MaskNot, BoolMask->I64.
-        let i64_ops_rls = "\
+        let i64_ops_rul = "\
 cap NONE
 node $neg100 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-100
 node $c7 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=7
@@ -4403,14 +4417,14 @@ output $out
             .wrapping_add(1);
         run_tc_core2_scalar_diff(
             "ac1_i64_ops",
-            i64_ops_rls,
+            i64_ops_rul,
             ElemType::I64,
             TypedScalar::i64(expected_i64).bits,
         )?;
 
         // 3. Comprehensive U8 wrapping Add/Sub/Mul, unsigned Div/Rem, BitAnd/Or/Xor, Shl (including 8-bit overflow)/ShrU (& 7),
         //    CmpGt/CmpLt/CmpEq, SelectZero, I64->U8 out-of-range truncation (-1 -> 255, 300 -> 44), and U8 typed scalar output.
-        let u8_ops_rls = "\
+        let u8_ops_rul = "\
 cap NONE
 node $c250 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=250
 node $c10 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
@@ -4458,13 +4472,13 @@ output $out
             .wrapping_add(44);
         run_tc_core2_scalar_diff(
             "ac1_u8_ops",
-            u8_ops_rls,
+            u8_ops_rul,
             ElemType::U8,
             u64::from(expected_u8),
         )?;
 
         // 4. All 7 Cast directions including boundary values (-2^63 -> i64::MIN, -0.5 -> 0u8, 255.9 -> 255u8).
-        let cast_f64_min_rls = "\
+        let cast_f64_min_rul = "\
 cap NONE
 node $f = ConstF64 f64x1 fg=0 pol=l1 proof=0 tok=pure const=-9223372036854775808.0
 node $out = Cast i64x1 fg=0 pol=l1 proof=0 tok=pure a=$f b=0
@@ -4472,12 +4486,12 @@ output $out
 ";
         run_tc_core2_scalar_diff(
             "ac1_cast_f64_i64_min",
-            cast_f64_min_rls,
+            cast_f64_min_rul,
             ElemType::I64,
             TypedScalar::i64(i64::MIN).bits,
         )?;
 
-        let cast_f64_u8_neg_half_rls = "\
+        let cast_f64_u8_neg_half_rul = "\
 cap NONE
 node $f = ConstF64 f64x1 fg=0 pol=l1 proof=0 tok=pure const=-0.99
 node $u = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$f b=0
@@ -4488,12 +4502,12 @@ output $out
 ";
         run_tc_core2_scalar_diff(
             "ac1_cast_f64_u8_trunc",
-            cast_f64_u8_neg_half_rls,
+            cast_f64_u8_neg_half_rul,
             ElemType::U8,
             255_u64,
         )?;
 
-        let cast_int_to_f64_rls = "\
+        let cast_int_to_f64_rul = "\
 cap NONE
 node $i = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-42
 node $fi = Cast f64x1 fg=0 pol=l1 proof=0 tok=pure a=$i b=0
@@ -4505,7 +4519,7 @@ output $out
 ";
         run_tc_core2_scalar_diff(
             "ac1_cast_int_to_f64",
-            cast_int_to_f64_rls,
+            cast_int_to_f64_rul,
             ElemType::F64,
             (158.0_f64).to_bits(),
         )?;
@@ -4578,7 +4592,7 @@ output $out
             ),
         ];
         for (tag, src) in div_fault_cases {
-            let p = assemble_rls(src).map_err(|e| format!("{tag}: {e:?}"))?;
+            let p = assemble_rul(src).map_err(|e| format!("{tag}: {e:?}"))?;
             assert!(
                 matches!(
                     execute_tier0_interpreter(&p, &[]),
@@ -4851,7 +4865,7 @@ output $out
     fn test_tc_core2_growable_regions_and_bounds() -> Result<(), String> {
         use crate::aot::{compile_rl_to_executable, run_compiled_structured_executable, AotError};
         use crate::bytecode::ElemType;
-        use crate::transpiler::assemble_rls;
+        use crate::transpiler::assemble_rul;
 
         // 1. Verifier rejects invalid RegionDecl entries and malformed region opcodes.
         let invalid_decl_cases = [
@@ -4923,7 +4937,7 @@ output $out
 ",
         ];
         for (i, src) in invalid_decl_cases.iter().enumerate() {
-            let p = assemble_rls(src).map_err(|e| format!("invalid_decl[{i}] assemble: {e:?}"))?;
+            let p = assemble_rul(src).map_err(|e| format!("invalid_decl[{i}] assemble: {e:?}"))?;
             assert!(
                 verify_program(&p).is_err(),
                 "invalid_decl[{i}] must be rejected by verifier"
@@ -4932,7 +4946,7 @@ output $out
 
         // 2. Full lifecycle across U8, I64, F64 regions (slots 0, 7, 63), growth across 4096B page boundaries
         //    (triggering SYS_mremap), zero-initialization after RegionNew shrink + RegionGrow, and RegionFree.
-        let lifecycle_rls = "\
+        let lifecycle_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=10000 witness=u8:plain
 proof 2 rule=region_decl target=7 lo=4 hi=1000 witness=i64:plain
@@ -4978,7 +4992,7 @@ node $a8 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$a7 b=$u_zero_i
 node $out = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$a8 b=$u_rezero_i
 output $out
 ";
-        let lifecycle_prog = assemble_rls(lifecycle_rls).map_err(|e| format!("{e:?}"))?;
+        let lifecycle_prog = assemble_rul(lifecycle_rul).map_err(|e| format!("{e:?}"))?;
         let summary = verify_program(&lifecycle_prog).map_err(|e| format!("{e:?}"))?;
         assert!(
             !summary.zero_runtime_bounds_checks,
@@ -4993,12 +5007,12 @@ output $out
             Err(ExecError::UnsupportedInColumnarTier)
         );
         // Expected: g1(10) + g2(5010) + g3(10) + len_after_free(0) + i_init_zero(0) + ld_i(5000) + fsum_i(12) + u_old_i(77) + 0 + 0 = 10119
-        run_tc_core2_scalar_diff("ac2_lifecycle", lifecycle_rls, ElemType::I64, 10_119_u64)?;
+        run_tc_core2_scalar_diff("ac2_lifecycle", lifecycle_rul, ElemType::I64, 10_119_u64)?;
 
         // 2b. Exercise 8-byte (I64) RegionGrow across page boundaries, non-zero RegionNew exceeding capacity
         //     (munmap + mmap), non-zero RegionNew within existing capacity (rep stosb zeroing), and
         //     RegionFree followed by re-allocation via RegionGrow from cap_bytes == 0.
-        let i64_reset_realloc_rls = "\
+        let i64_reset_realloc_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=4000 witness=i64:plain
 node $c0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
@@ -5041,7 +5055,7 @@ output $out
         // Expected: 600 + 2222 + 1500 + 0 + 10 + 0 + 5 + 3333 + 0 = 7670
         run_tc_core2_scalar_diff(
             "ac2_i64_reset_realloc",
-            i64_reset_realloc_rls,
+            i64_reset_realloc_rul,
             ElemType::I64,
             7_670_u64,
         )?;
@@ -5083,7 +5097,7 @@ output $g
             ),
         ];
         for (tag, src) in oob_cases {
-            let p = assemble_rls(src).map_err(|e| format!("{tag}: {e:?}"))?;
+            let p = assemble_rul(src).map_err(|e| format!("{tag}: {e:?}"))?;
             assert!(
                 matches!(
                     execute_tier0_interpreter(&p, &[]),
@@ -5155,7 +5169,7 @@ output $out
             ),
         ];
         for (tag, src) in oom_cases {
-            let p = assemble_rls(src).map_err(|e| format!("{tag}: {e:?}"))?;
+            let p = assemble_rul(src).map_err(|e| format!("{tag}: {e:?}"))?;
             assert!(
                 matches!(
                     execute_tier0_interpreter(&p, &[]),
@@ -5178,10 +5192,10 @@ output $out
     }
 
     #[test]
-    fn test_tc_core2_rls_roundtrip() -> Result<(), String> {
-        use crate::transpiler::{assemble_rls, program_to_rls};
+    fn test_tc_core2_rul_roundtrip() -> Result<(), String> {
+        use crate::transpiler::{assemble_rul, program_to_rul};
 
-        let rls = "\
+        let rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
 proof 2 rule=region_decl target=1 lo=0 hi=1024 witness=u8:output
@@ -5216,20 +5230,20 @@ node $s2 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$s1 b=$g1
 node $out = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$s2 b=$i_from_m
 output $out
 ";
-        let prog = assemble_rls(rls).map_err(|e| format!("{e:?}"))?;
+        let prog = assemble_rul(rul).map_err(|e| format!("{e:?}"))?;
         verify_program(&prog).map_err(|e| format!("{e:?}"))?;
 
         let rl_bytes = prog.to_rl_bytes();
         let decoded = RulProgram::from_rl_bytes(&rl_bytes).map_err(|e| format!("{e:?}"))?;
         assert_eq!(decoded.to_rl_bytes(), rl_bytes);
 
-        let decompiled = program_to_rls(&decoded);
+        let decompiled = program_to_rul(&decoded);
         assert!(decompiled.contains("rule=region_decl"));
         assert!(decompiled.contains("witness=u8:input"));
         assert!(decompiled.contains("witness=u8:output"));
         assert!(decompiled.contains("rule=region_index_in_bounds"));
 
-        let reassembled = assemble_rls(&decompiled).map_err(|e| format!("{e:?}"))?;
+        let reassembled = assemble_rul(&decompiled).map_err(|e| format!("{e:?}"))?;
         assert_eq!(reassembled.to_rl_bytes(), rl_bytes);
 
         let disasm = disassemble_rl(&prog);
@@ -5243,7 +5257,7 @@ output $out
     fn test_tc_core2_io_regions() -> Result<(), String> {
         use crate::aot::{compile_rl_to_executable, run_compiled_structured_executable, AotError};
         use crate::engine::execute_tier0_interpreter_with_input;
-        use crate::transpiler::assemble_rls;
+        use crate::transpiler::assemble_rul;
 
         // 1. Verifier rejects invalid input/output region declarations.
         let bad_io_decls = [
@@ -5286,7 +5300,7 @@ output $out
 ",
         ];
         for (i, src) in bad_io_decls.iter().enumerate() {
-            let p = assemble_rls(src).map_err(|e| format!("bad_io[{i}]: {e:?}"))?;
+            let p = assemble_rul(src).map_err(|e| format!("bad_io[{i}]: {e:?}"))?;
             assert!(
                 verify_program(&p).is_err(),
                 "bad_io[{i}] must fail verification"
@@ -5295,7 +5309,7 @@ output $out
 
         // 2. Transform stdin -> reversed XOR 0x5A into output region (max_len = 16384), testing empty,
         //    small, multi-page (> 4096B mremap), exact max_len, and overflow (> max_len -> exit 74, empty stdout).
-        let xform_rls = "\
+        let xform_rul = "\
 cap DIVERGE
 proof 1 rule=region_decl target=0 lo=0 hi=16384 witness=u8:input
 proof 2 rule=region_decl target=1 lo=0 hi=16384 witness=u8:output
@@ -5323,7 +5337,7 @@ node $end_lp = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $end_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $g
 ";
-        let xform_prog = assemble_rls(xform_rls).map_err(|e| format!("{e:?}"))?;
+        let xform_prog = assemble_rul(xform_rul).map_err(|e| format!("{e:?}"))?;
         verify_program(&xform_prog).map_err(|e| format!("{e:?}"))?;
         let exe_xform =
             std::env::temp_dir().join(format!("rul_tc_core2_io_xform_{}", std::process::id()));
@@ -5370,13 +5384,13 @@ output $g
         );
 
         // 3. Input region with max_len == 0: empty input ok, 1-byte input fails with exit 74 (Tier 0 == AOT).
-        let zero_max_rls = "\
+        let zero_max_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=0 witness=u8:input
 node $out = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $out
 ";
-        let zero_prog = assemble_rls(zero_max_rls).map_err(|e| format!("{e:?}"))?;
+        let zero_prog = assemble_rul(zero_max_rul).map_err(|e| format!("{e:?}"))?;
         let t0_zero_ok = execute_tier0_interpreter_with_input(&zero_prog, &[], &[])
             .map_err(|e| format!("t0 zero ok: {e:?}"))?;
         assert_eq!(t0_zero_ok.output.as_typed_scalar().map(|s| s.bits), Some(0));
@@ -5395,7 +5409,7 @@ output $out
         assert!(matches!(fail_zero, Err(AotError::RegionAllocationFailed)));
 
         // 4. Mid-execution trap after writing to output region must fail in Tier 0 and emit ZERO stdout bytes in AOT.
-        let trap_after_write_rls = "\
+        let trap_after_write_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=4 hi=16 witness=u8:output
 node $c0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
@@ -5405,7 +5419,7 @@ node $st = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$c0 c=$u65
 node $trap = Div i64x1 fg=0 pol=l1 proof=0 tok=pure a=$c65 b=$c0
 output $trap
 ";
-        let trap_prog = assemble_rls(trap_after_write_rls).map_err(|e| format!("{e:?}"))?;
+        let trap_prog = assemble_rul(trap_after_write_rul).map_err(|e| format!("{e:?}"))?;
         assert!(matches!(
             execute_tier0_interpreter_with_input(&trap_prog, &[], &[]),
             Err(ExecError::IntegerDivisionError { .. })
@@ -5420,7 +5434,7 @@ output $trap
 
         // 5. Pipe-deadlock regression: output-only program emitting 100 KiB fed 100 KiB of unread stdin
         //    must finish cleanly without blocking.
-        let big_out_only_rls = "\
+        let big_out_only_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=102400 hi=102400 witness=u8:output
 node $c0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
@@ -5429,7 +5443,7 @@ node $u99 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$c99 b=0
 node $st = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$c0 c=$u99
 output $c0
 ";
-        let big_out_prog = assemble_rls(big_out_only_rls).map_err(|e| format!("{e:?}"))?;
+        let big_out_prog = assemble_rul(big_out_only_rul).map_err(|e| format!("{e:?}"))?;
         let exe_big_out =
             std::env::temp_dir().join(format!("rul_tc_core2_io_big_out_{}", std::process::id()));
         compile_rl_to_executable(&big_out_prog, &exe_big_out).map_err(|e| format!("{e:?}"))?;
@@ -5448,11 +5462,11 @@ output $c0
     fn test_tc_core2_region_index_proof_elision() -> Result<(), String> {
         use crate::aot::compile_to_elf64_bytes;
         use crate::bytecode::ElemType;
-        use crate::transpiler::assemble_rls;
+        use crate::transpiler::assemble_rul;
 
         // 1. Valid proven accesses: ConstI64 c (0 <= c < bound_hi <= min_len) AND BitAnd with ConstI64 m
         //    (both operand orders, even with negative runtime LHS), keeping zero_runtime_bounds_checks == true!
-        let proven_rls = "\
+        let proven_rul = "\
 cap NONE
 proof 1 rule=region_decl target=1 lo=16 hi=32 witness=i64:plain
 proof 2 rule=region_index_in_bounds target=1 lo=0 hi=16 witness=0
@@ -5470,17 +5484,17 @@ node $ld2 = RegionLoad i64x1 fg=0 pol=l1 proof=2 tok=pure a=1 b=$idx_lhs
 node $out = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ld1 b=$ld2
 output $out
 ";
-        let proven_prog = assemble_rls(proven_rls).map_err(|e| format!("{e:?}"))?;
+        let proven_prog = assemble_rul(proven_rul).map_err(|e| format!("{e:?}"))?;
         let proven_summary = verify_program(&proven_prog).map_err(|e| format!("{e:?}"))?;
         assert!(
             proven_summary.zero_runtime_bounds_checks,
             "all region accesses proven -> zero_runtime_bounds_checks must be true"
         );
-        run_tc_core2_scalar_diff("ac6_proven", proven_rls, ElemType::I64, 333_u64)?;
+        run_tc_core2_scalar_diff("ac6_proven", proven_rul, ElemType::I64, 333_u64)?;
 
         // Compare emitted code size vs identical unproven program: elided bounds checks emit strictly fewer bytes.
-        let unproven_rls = proven_rls.replace("proof=2", "proof=0");
-        let unproven_prog = assemble_rls(&unproven_rls).map_err(|e| format!("{e:?}"))?;
+        let unproven_rul = proven_rul.replace("proof=2", "proof=0");
+        let unproven_prog = assemble_rul(&unproven_rul).map_err(|e| format!("{e:?}"))?;
         let unproven_summary = verify_program(&unproven_prog).map_err(|e| format!("{e:?}"))?;
         assert!(!unproven_summary.zero_runtime_bounds_checks);
         let (_elf_p, rep_p) = compile_to_elf64_bytes(&proven_prog).map_err(|e| format!("{e:?}"))?;
@@ -5607,7 +5621,7 @@ output $c0
 ",
         ];
         for (i, src) in invalid_proof_cases.iter().enumerate() {
-            let p = assemble_rls(src).map_err(|e| format!("invalid_proof[{i}]: {e:?}"))?;
+            let p = assemble_rul(src).map_err(|e| format!("invalid_proof[{i}]: {e:?}"))?;
             let err = verify_program(&p);
             assert!(
                 matches!(
