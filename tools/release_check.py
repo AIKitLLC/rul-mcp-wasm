@@ -12,8 +12,10 @@ surface of rul-mcp-wasm. It checks, from the repo root:
   3. server.json (MCP Registry manifest, issue #17) is valid JSON with
      the 2025-12-11 registry schema URL, the GitHub-namespace name
      io.github.AIKitLLC/rul-mcp-wasm, a <=100-char description, and the
-     canonical repository URL. A packages entry, when present, must be
-     well-formed and must not carry a placeholder fileSha256.
+     canonical repository URL. Since the v0.1.0 release is published, a
+     packages entry is required; an mcpb entry must carry its real
+     fileSha256 (never a placeholder), its version must equal the crate
+     version, and its identifier must be that version's release-asset URL.
   4. .github/workflows/release.yml exists, triggers on v* tags, and
      packages via tools/package_release.sh with SHA-256 checksums.
   5. tools/package_release.sh exists and is executable.
@@ -101,19 +103,44 @@ if manifest is not None:
         repo == "https://github.com/AIKitLLC/rul-mcp-wasm",
         str(repo),
     )
-    for pkg in manifest.get("packages") or []:
+    packages = manifest.get("packages") or []
+    check(
+        "server.json has a packages entry (v0.1.0 release is published, issue #17)",
+        len(packages) >= 1,
+        f"{len(packages)} entries",
+    )
+    for pkg in packages:
         ok = all(k in pkg for k in ("registryType", "identifier", "transport"))
         sha = pkg.get("fileSha256")
         if sha is not None:
             ok = ok and re.fullmatch(r"[a-f0-9]{64}", sha) is not None and set(sha) != {"0"}
         check("server.json package entry well-formed, no placeholder sha", ok, str(pkg.get("identifier")))
-    if not manifest.get("packages"):
-        print(
-            "NOTE  server.json has no packages entry yet — the mcpb package "
-            "(identifier URL + real fileSha256) is finalized by the release "
-            "workflow once the v0.1.0 bundle exists; registry submission "
-            "stays pending until then (issue #17)."
-        )
+        if pkg.get("registryType") == "mcpb":
+            # MCPB packages: fileSha256 is required by the registry schema,
+            # and the identifier must be the release-asset URL of the
+            # version this manifest declares (issue #17, finalized once the
+            # v0.1.0 GitHub Release existed — sha from the release API).
+            check(
+                "mcpb package carries a fileSha256",
+                sha is not None and re.fullmatch(r"[a-f0-9]{64}", sha) is not None,
+            )
+            check(
+                "mcpb package version == crate version",
+                pkg.get("version") == crate_version,
+                f"package={pkg.get('version')} crate={crate_version}",
+            )
+            check(
+                "mcpb identifier is the v<version> release asset URL",
+                pkg.get("identifier")
+                == "https://github.com/AIKitLLC/rul-mcp-wasm/releases/download/"
+                f"v{crate_version}/rul-mcp-wasm.mcpb",
+                str(pkg.get("identifier")),
+            )
+            check(
+                "mcpb transport is stdio",
+                (pkg.get("transport") or {}).get("type") == "stdio",
+                str(pkg.get("transport")),
+            )
 
 # --- release workflow + packaging tool ---------------------------------------
 wf = read(".github/workflows/release.yml")
