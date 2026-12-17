@@ -6,19 +6,14 @@
 |---|---|
 | Upstream project | Rul — The Rul Programming Language For AI/SI Agents |
 | Upstream repo | https://github.com/rul-lang/rul |
-| Source used | Upstream `rul-lang/rul` (mirrored in `AIKitLLC/rul` `main` / tag `v1.3.1`) |
-| Branch | `main` (tag `v1.3.1`) |
-| **Pinned commit** | **`1ea5e16257e304383fa7b3463037b6bde48da723`** |
-| Vendored on | 2026-12-15 |
+| Source used | Upstream `rul-lang/rul` (mirrored in `AIKitLLC/rul` `main`) |
+| Branch | `main` |
+| **Pinned commit** | **`bf422e18880c55e2b4e1c3bb950ad71a9472b19b`** |
+| Vendored on | 2026-12-17 |
 | Crate version | `rul 1.3.1` |
 | License | MIT OR Apache-2.0 (`vendor/rul/LICENSE-MIT`, `vendor/rul/LICENSE-APACHE`, `vendor/rul/NOTICE` retained) |
 
-Why this commit: official Rul v1.3.1 GA release. Includes upstream
-`wasm32-unknown-unknown` support (PR #74), `.rul` + `.rl` standardization
-(PRs #94–#96), O(N) SSA peephole optimizer (PR #90), CAP_NONE codecs
-(`hex`, `base64`, `sha256`, PR #88), and the official immutable
-`VerifiedProgram` verify-once handle (PR #93/#97) enabling zero per-call
-re-verification inside `guest_execute`.
+Why this commit: latest upstream `rul-lang/rul` `main` building on Rul v1.3.1 GA (`1ea5e162`). Includes upstream `wasm32-unknown-unknown` support (PR #74), `.rul` + `.rl` standardization (PRs #94–#96), O(N) SSA peephole optimizer (PR #90), CAP_NONE codecs (`hex`, `base64`, `sha256`, PR #88), the immutable `VerifiedProgram` verify-once handle (PR #93/#97) enabling zero per-call re-verification inside `guest_execute`, multi-column NaN-aware `ArenaZoneMap` pruning (PR #99), segmented group-by over sorted keys (`stdlib/group_by.rul` + `cas` primitives, PR #101), and OpenSSL TLS error-queue draining (`bf422e18`).
 
 ### What was copied (and what was not)
 
@@ -29,7 +24,7 @@ Copied from upstream rul at the pinned commit:
   the vendored `Cargo.toml` drops the `[[bin]]` targets and
   `default-run`, and adds an empty `[workspace]` table so the crate
   builds purely as a path dependency).
-- `stdlib/` — all 16 `.rul` modules; the library embeds them at
+- `stdlib/` — all 17 `.rul` modules; the library embeds them at
   compile time via `include_str!` (see `src/mcp_catalog.rs`).
 - `docs/rul_isa_card_v1.md` — also embedded via `include_str!`.
 - `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE`, `README.md`.
