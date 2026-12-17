@@ -6,6 +6,32 @@ follow [SemVer](https://semver.org/). The version in this file must
 match `SERVER_VERSION` in `mcp/src/lib.rs` and `server.json` —
 `tools/release_check.py` is the gate that enforces it.
 
+## [Unreleased]
+
+### Changed
+
+- **Rul engine refresh (`1ea5e162` → `bf422e18`).** Refreshed vendored
+  `vendor/rul` to latest upstream `rul-lang/rul` `main`
+  (`bf422e18880c55e2b4e1c3bb950ad71a9472b19b`), picking up multi-column
+  NaN-aware `ArenaZoneMap` pruning (PR #99), segmented group-by over
+  sorted keys (`stdlib/group_by.rul` + `cas` primitives, PR #101;
+  17 embedded stdlib modules), and OpenSSL TLS error-queue draining.
+
+### Fixed
+
+- **JSON-RPC 2.0 conformance & `functions.search` `k` validation (issue #25).**
+  Requests without an `id` member are now treated as JSON-RPC 2.0 §4.1
+  notifications (no response line; HTTP 202); missing or non-`"2.0"`
+  `jsonrpc` and missing/non-string `method` now return `-32600 Invalid Request`;
+  `functions.search` strictly validates `k` as an integer `>= 1` per its
+  inputSchema (`-32602` on `0`, negative, float, string, bool, or `null`).
+- **Batch snapshot isolation under concurrent mutations (issue #26).**
+  Added `Host::batch_snapshot()` (`RegistryBatchGuard`) so
+  `functions.execute_batch` holds the registry read lock for the entire
+  batch, guaranteeing every item observes the exact start-snapshot
+  `registry_version` even under concurrent HTTP `--enable-register`
+  registrations/unregistrations.
+
 ## [0.1.0] — pending publication
 
 First public release. Publication (git tag `v0.1.0` + GitHub Release

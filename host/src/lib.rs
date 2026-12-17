@@ -1022,6 +1022,22 @@ impl Host {
             .collect()
     }
 
+    /// Acquire a consistent read snapshot of the registry for the
+    /// lifetime of a multi-item batch (`functions.execute_batch`,
+    /// issue #26). Holding the registry READ lock across the entire
+    /// batch allows concurrent EXECUTEs and SEARCHes to run in
+    /// parallel across pool guests while preventing a concurrent
+    /// `register_function` / `unregister_function` (WRITE lock) from
+    /// interleaving mid-batch and breaking the start-snapshot promise.
+    /// Lock ordering matches `execute` and `register_function`
+    /// (`state` -> `pool[i]`), so it cannot deadlock.
+    pub fn batch_snapshot(&self) -> RegistryBatchGuard<'_> {
+        RegistryBatchGuard {
+            host: self,
+            state: self.state.read().expect("registry lock poisoned"),
+        }
+    }
+
     /// EXECUTE: run the function `fn_id` inside the WASM guest over the
     /// flat f64 frame. The frame is split across the program's arenas
     /// in arena order (lengths are baked into the program).
@@ -1031,6 +1047,15 @@ impl Host {
         // cannot interleave, so this call runs against exactly the
         // registry snapshot whose version it reports.
         let state = self.state.read().expect("registry lock poisoned");
+        self.execute_locked(&state, fn_id, frame)
+    }
+
+    fn execute_locked(
+        &self,
+        state: &RegistryState,
+        fn_id: u32,
+        frame: &[f64],
+    ) -> Result<ExecuteOutcome, HostError> {
         let meta = state
             .by_id
             .get(&fn_id)
@@ -1055,6 +1080,25 @@ impl Host {
             result,
             registry_version,
         })
+    }
+}
+
+/// Consistent read-locked snapshot of the host registry for running a
+/// batch of executions against a single `registry_version` (issue #26).
+pub struct RegistryBatchGuard<'a> {
+    host: &'a Host,
+    state: std::sync::RwLockReadGuard<'a, RegistryState>,
+}
+
+impl RegistryBatchGuard<'_> {
+    /// The registry version captured when this batch snapshot started.
+    pub fn registry_version(&self) -> u64 {
+        self.state.registry_version
+    }
+
+    /// Execute one function against the captured registry snapshot.
+    pub fn execute(&self, fn_id: u32, frame: &[f64]) -> Result<ExecuteOutcome, HostError> {
+        self.host.execute_locked(&self.state, fn_id, frame)
     }
 }
 
