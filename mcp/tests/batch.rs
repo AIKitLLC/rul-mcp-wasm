@@ -321,3 +321,102 @@ fn batch_is_listed_and_uses_post_registration_snapshot() {
     client.child.kill().unwrap();
     let _ = client.child.wait();
 }
+
+// ---------------------------------------------------------------------------
+// Issue #26: execute_batch snapshot isolation under concurrent mutations.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn batch_snapshot_isolated_from_concurrent_register_and_unregister() {
+    use std::path::PathBuf;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    use rul_mcp_host::{Host, HostError};
+    use rul_mcp_wasm::{register_samples, Server};
+
+    let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/wasm32-unknown-unknown/release/rul_mcp_guest.wasm");
+    let mut host = Host::load_guest_file_with_pool(&wasm_path, 2).expect("load pooled host");
+    register_samples(&mut host);
+    let mut server = Server::new(host);
+    let host = server.shared_host();
+
+    const DOUBLE_SUM: &str = "cap 0x0\narena 0 len=8 lane=f64x8\nnode $v = ArenaInput f64x8 a=0\nnode $t = ConstF64 f64x1 const=2.0\nnode $d = Mul f64x8 a=$v b=$t\nnode $s = ReduceSum f64x1 a=$d\noutput $s\n";
+
+    // Part A: deterministic barrier test on Host::batch_snapshot().
+    // While the batch holds the start snapshot (version 3), a concurrent
+    // thread trying to register fn_id 3 and unregister fn_id 0 MUST NOT
+    // become visible until the batch drops its snapshot.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (mutator_done_tx, mutator_done_rx) = mpsc::channel();
+
+    let host_mut = Arc::clone(&host);
+    let mutator = std::thread::spawn(move || {
+        entered_rx.recv().unwrap();
+        let new_id = host_mut
+            .register_function("double_sum", "Double then sum", &["double"], DOUBLE_SUM)
+            .expect("register");
+        assert_eq!(new_id, 3);
+        host_mut.unregister_function(0).expect("unregister 0");
+        mutator_done_tx.send(()).unwrap();
+    });
+
+    {
+        let snap = host.batch_snapshot();
+        assert_eq!(snap.registry_version(), 3);
+        let first = snap.execute(0, &SUM_INPUTS).expect("item 1");
+        assert_eq!(first.result, 36.0);
+        assert_eq!(first.registry_version, 3);
+
+        // Unblock the mutator thread and give it time to attempt the write lock.
+        entered_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Mutator must still be blocked on the registry write lock.
+        assert!(
+            mutator_done_rx.try_recv().is_err(),
+            "mutator must not commit while batch snapshot is active"
+        );
+
+        // Item 2 sees the EXACT start snapshot: fn_id 0 still exists,
+        // fn_id 3 does not exist yet, and version is still 3.
+        let second = snap.execute(0, &SUM_INPUTS).expect("item 2");
+        assert_eq!(second.result, 36.0);
+        assert_eq!(second.registry_version, 3);
+        assert!(matches!(
+            snap.execute(3, &SUM_INPUTS),
+            Err(HostError::UnknownFunction(3))
+        ));
+    }
+
+    // Once the batch snapshot drops, the mutator completes immediately.
+    mutator_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mutator should finish after batch snapshot drops");
+    mutator.join().unwrap();
+
+    // Part B: through Server::handle_line (functions.execute_batch),
+    // verify the new post-mutation snapshot (version 5) is visible cleanly.
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "functions.execute_batch",
+            "arguments": {
+                "calls": [
+                    {"fn_id": 3, "inputs": SUM_INPUTS},
+                    {"fn_id": 0, "inputs": SUM_INPUTS}
+                ]
+            }
+        }
+    })
+    .to_string();
+    let resp: Value = serde_json::from_str(&server.handle_line(&req).unwrap()).unwrap();
+    let payload = tool_payload(&resp);
+    assert_eq!(payload["registry_version"].as_u64(), Some(5));
+    let results = payload["results"].as_array().unwrap();
+    assert_eq!(results[0]["result"].as_f64(), Some(72.0));
+    assert!(results[1]["error"].is_string(), "fn_id 0 was unregistered");
+}

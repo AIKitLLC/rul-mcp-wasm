@@ -411,8 +411,29 @@ impl Server {
             ));
         }
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        if method.starts_with("notifications/") || method == "initialized" {
+        // FIX(#25): JSON-RPC 2.0 §4.1 requires `"jsonrpc": "2.0"` and a
+        // string `method` on every request/notification object; missing
+        // or wrong values are -32600 Invalid Request, not -32601.
+        if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(error_line(
+                &id,
+                -32600,
+                "invalid request: `jsonrpc` must be \"2.0\"",
+            ));
+        }
+        let Some(method) = req.get("method").and_then(Value::as_str) else {
+            return Some(error_line(
+                &id,
+                -32600,
+                "invalid request: `method` must be a string",
+            ));
+        };
+        // FIX(#25): JSON-RPC 2.0 §4.1 defines any Request object without
+        // an `id` member as a Notification; the server MUST NOT reply.
+        if req.get("id").is_none()
+            || method.starts_with("notifications/")
+            || method == "initialized"
+        {
             return None;
         }
 
@@ -587,8 +608,29 @@ impl Server {
                         0,
                     );
                 };
-                let k = args.get("k").and_then(Value::as_u64).unwrap_or(5) as usize;
-                let hits = self.host.search(query, k.max(1));
+                // FIX(#25): enforce the inputSchema contract for `k`
+                // (`integer`, `minimum: 1`, default 5 when omitted).
+                // Reject k=0, negative, float, string, bool, null with
+                // -32602 instead of silently clamping or defaulting.
+                let k = match args.get("k") {
+                    None => 5usize,
+                    Some(v) => match v.as_u64() {
+                        Some(n) if n >= 1 => usize::try_from(n).unwrap_or(usize::MAX),
+                        _ => {
+                            return (
+                                error_line(
+                                    id,
+                                    -32602,
+                                    "functions.search argument `k` must be an integer >= 1",
+                                ),
+                                Some(TOOL_SEARCH),
+                                1,
+                                0,
+                            );
+                        }
+                    },
+                };
+                let hits = self.host.search(query, k);
                 let results: Vec<Value> = hits
                     .iter()
                     .map(|h| {
@@ -744,11 +786,12 @@ impl Server {
                         0,
                     );
                 }
-                // Snapshot semantics (issue #9): capture the registry
-                // version ONCE, before the first item runs. EXECUTE
-                // never mutates the registry, so every item in this
-                // batch runs against this exact snapshot.
-                let registry_version = self.host.registry_version();
+                // Snapshot semantics (issues #9 & #26): hold the
+                // registry READ lock across the entire batch so
+                // concurrent register/unregister over HTTP
+                // (--enable-register) cannot interleave mid-batch.
+                let snapshot = self.host.batch_snapshot();
+                let registry_version = snapshot.registry_version();
                 // Stats semantics (issue #20): the batch is ONE
                 // request (count += 1 in the wrapper), but its
                 // error/trap counts are PER-ITEM sums — per-item
@@ -758,12 +801,13 @@ impl Server {
                 let results: Vec<Value> = calls
                     .iter()
                     .map(|item| {
-                        let (item_result, e, t) = self.execute_batch_item(item);
+                        let (item_result, e, t) = Self::execute_batch_item(&snapshot, item);
                         error_count += e;
                         trap_count += t;
                         item_result
                     })
                     .collect();
+                drop(snapshot);
                 (
                     tool_result(
                         id,
@@ -968,7 +1012,10 @@ impl Server {
     /// Returns the per-item result value plus its stats outcome
     /// (issue #20): `(value, errors, traps)` with errors/traps 0/1 —
     /// the batch arm sums them into the batch's per-item counts.
-    fn execute_batch_item(&mut self, item: &Value) -> (Value, u64, u64) {
+    fn execute_batch_item(
+        snapshot: &rul_mcp_host::RegistryBatchGuard<'_>,
+        item: &Value,
+    ) -> (Value, u64, u64) {
         let fail = |fn_id: Value, message: String| -> (Value, u64, u64) {
             (json!({"fn_id": fn_id, "error": message}), 1, 0)
         };
@@ -1003,7 +1050,7 @@ impl Server {
                 "`inputs` must contain only numbers".to_string(),
             );
         }
-        match self.host.execute(fn_id, &frame) {
+        match snapshot.execute(fn_id, &frame) {
             // Same rule as single EXECUTE (#2): a non-finite result
             // is an error, never a silent `"result": null`.
             Ok(outcome) if !outcome.result.is_finite() => fail(

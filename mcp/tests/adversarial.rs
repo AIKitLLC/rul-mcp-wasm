@@ -495,3 +495,91 @@ fn handler_level_adversarial_cases() {
     );
     assert!(resp["result"]["supportedVersions"].is_array());
 }
+
+// ---------------------------------------------------------------------------
+// Issue #25: JSON-RPC 2.0 conformance & functions.search `k` validation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jsonrpc_conformance_and_search_k_validation() {
+    let mut host = Host::load_guest_file(&guest_wasm_path()).expect("load guest");
+    register_samples(&mut host);
+    let mut server = Server::new(host);
+
+    // 1. JSON-RPC 2.0 §4.1: any valid Request object without an `id`
+    //    member is a Notification and MUST NOT receive a response.
+    for notif in [
+        r#"{"jsonrpc":"2.0","method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","method":"server/discover"}"#,
+        r#"{"jsonrpc":"2.0","method":"unknown/notification"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+    ] {
+        assert!(
+            server.handle_line(notif).is_none(),
+            "notification without id must not produce a response: {notif}"
+        );
+    }
+
+    // 2. Missing or wrong `jsonrpc` version -> -32600 Invalid Request.
+    for bad_version in [
+        r#"{"id":1,"method":"tools/list"}"#,
+        r#"{"method":"tools/list"}"#,
+        r#"{"jsonrpc":"1.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":2.0,"id":3,"method":"tools/list"}"#,
+        r#"{"jsonrpc":null,"id":4,"method":"tools/list"}"#,
+    ] {
+        let resp = call_raw(&mut server, bad_version);
+        assert_eq!(error_code(&resp), -32600, "bad jsonrpc: {bad_version}");
+    }
+
+    // 3. Missing or non-string `method` -> -32600 Invalid Request (not -32601).
+    for bad_method in [
+        r#"{"jsonrpc":"2.0","id":5}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":123}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":null}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":["tools/list"]}"#,
+    ] {
+        let resp = call_raw(&mut server, bad_method);
+        assert_eq!(error_code(&resp), -32600, "bad method: {bad_method}");
+    }
+
+    // 4. `functions.search` `k` must strictly satisfy its inputSchema
+    //    (integer >= 1). Reject 0, negative, float, string, bool, null.
+    for bad_k in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("x"),
+        json!(true),
+        Value::Null,
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "functions.search",
+                "arguments": {"query": "sum", "k": bad_k}
+            }
+        })
+        .to_string();
+        let resp = call_raw(&mut server, &req);
+        assert_eq!(error_code(&resp), -32602, "bad k={bad_k}: {resp}");
+    }
+
+    // Omitted `k` (default 5) and valid `k=1` continue to succeed.
+    for good_args in [json!({"query": "sum"}), json!({"query": "sum", "k": 1})] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "functions.search", "arguments": good_args}
+        })
+        .to_string();
+        let resp = call_raw(&mut server, &req);
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "good args={good_args}: {resp}"
+        );
+    }
+}
