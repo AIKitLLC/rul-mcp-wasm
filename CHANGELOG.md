@@ -10,12 +10,15 @@ match `SERVER_VERSION` in `mcp/src/lib.rs` and `server.json` —
 
 ### Changed
 
-- **Rul engine refresh (`1ea5e162` → `bf422e18`).** Refreshed vendored
+- **Rul engine refresh (`1ea5e162` → `bd5af990`).** Refreshed vendored
   `vendor/rul` to latest upstream `rul-lang/rul` `main`
-  (`bf422e18880c55e2b4e1c3bb950ad71a9472b19b`), picking up multi-column
+  (`bd5af9906d32abcb6c21cfef3bcbdf03f9902278`), picking up multi-column
   NaN-aware `ArenaZoneMap` pruning (PR #99), segmented group-by over
-  sorted keys (`stdlib/group_by.rul` + `cas` primitives, PR #101;
-  17 embedded stdlib modules), and OpenSSL TLS error-queue draining.
+  sorted keys with `-0.0`/NaN polish (`stdlib/group_by.rul`, PR #101/#105;
+  17 embedded stdlib modules), pair-emitting hash join + constant-set
+  membership (PR #107/#113), opt-in per-tile Bloom filters for `CmpEq`
+  pruning (PR #108), transpiler import/export name preservation (PR #110),
+  and OpenSSL TLS error-queue draining.
 
 ### Fixed
 

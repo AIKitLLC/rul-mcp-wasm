@@ -10,11 +10,11 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # Vendored rul library (vendor/rul), pinned at upstream rul-lang/rul
-# main commit bf422e18880c55e2b4e1c3bb950ad71a9472b19b (rul 1.3.1 +
-# multi-column ArenaZoneMap PR #99 + segmented group-by PR #101 +
-# TLS error-queue drain), including upstream wasm32-unknown-unknown
-# library support (PR #74) and the immutable VerifiedProgram
-# verify-once handle (PR #93/#97). The repo is self-contained: no path
-# outside this tree is referenced.
+# main commit bd5af9906d32abcb6c21cfef3bcbdf03f9902278 (rul 1.3.1 +
+# multi-column ArenaZoneMap PR #99 + group-by PR #101/#105 + cas join
+# PR #107/#113 + per-tile Bloom filters PR #108 + transpiler PR #110),
+# including upstream wasm32-unknown-unknown library support (PR #74)
+# and the immutable VerifiedProgram verify-once handle (PR #93/#97).
+# The repo is self-contained: no path outside this tree is referenced.
 # See vendor/PROVENANCE.md and docs/ADR-003.md.
 rul = { path = "../vendor/rul" }
