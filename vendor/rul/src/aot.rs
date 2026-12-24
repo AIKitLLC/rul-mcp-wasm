@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -1737,6 +1737,25 @@ pub fn run_compiled_executable_with_io(
     stdin_bytes: &[u8],
     cwd: Option<&Path>,
 ) -> Result<AotProcessOutput, AotError> {
+    run_compiled_executable_with_io_timeout(exe_path, args, stdin_bytes, cwd, None)
+}
+
+/// Like [`run_compiled_executable_with_io`], but kills the child and fails with
+/// [`AotError::ExecutionFailed`] when it is still running after `timeout` (`None` waits forever).
+///
+/// Tests use this so a program that blocks forever (for example on a missing socket event) fails
+/// fast instead of hanging the whole test run.
+///
+/// # Errors
+/// Returns [`AotError`] on fail-closed ISA trap codes `70..=76`, signal termination, I/O errors,
+/// or when `timeout` expires.
+pub fn run_compiled_executable_with_io_timeout(
+    exe_path: impl AsRef<Path>,
+    args: &[Vec<u8>],
+    stdin_bytes: &[u8],
+    cwd: Option<&Path>,
+    timeout: Option<std::time::Duration>,
+) -> Result<AotProcessOutput, AotError> {
     let exe_ref = exe_path.as_ref();
     let mut attempt = 0u32;
     let mut child = loop {
@@ -1769,6 +1788,8 @@ pub fn run_compiled_executable_with_io(
     };
 
     let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
     let (write_res, wait_res) = std::thread::scope(|s| {
         let writer = child_stdin.map(|mut stdin| {
             s.spawn(move || -> Result<(), std::io::Error> {
@@ -1780,7 +1801,35 @@ pub fn run_compiled_executable_with_io(
                 Ok(())
             })
         });
-        let wait_out = child.wait_with_output();
+        let out_reader = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = child_stdout {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_reader = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = child_stderr {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) => {}
+                Err(e) => break Err(e),
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                // Killing closes the pipes, which lets the reader threads finish.
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
         let write_out = match writer {
             Some(handle) => match handle.join() {
                 Ok(res) => res,
@@ -1788,10 +1837,25 @@ pub fn run_compiled_executable_with_io(
             },
             None => Ok(()),
         };
-        (write_out, wait_out)
+        let stdout = out_reader.join().unwrap_or_default();
+        let stderr = err_reader.join().unwrap_or_default();
+        (
+            write_out,
+            status.map(|st| st.map(|st| (st, stdout, stderr))),
+        )
     });
     write_res.map_err(AotError::Io)?;
-    let output = wait_res.map_err(AotError::Io)?;
+    let Some((status, stdout, stderr)) = wait_res.map_err(AotError::Io)? else {
+        return Err(AotError::ExecutionFailed(format!(
+            "standalone binary still running after {:?}; killed (blocked on an I/O event that never arrived?)",
+            timeout.unwrap_or_default()
+        )));
+    };
+    let output = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
 
     match output.status.code() {
         Some(code) if (0..=63).contains(&code) => Ok(AotProcessOutput {
@@ -3725,7 +3789,9 @@ fn patch_rel8(out: &mut [u8], disp_pos: usize, target_pos: usize) -> Result<(), 
 ///
 /// Self-contained: handles 0-trips (`CF=1`), normal non-overlapping 32B SSE2 + 8B + 1B copy
 /// (`CF=0, rax=limit`), same-slot forward-overlapping 1B copy (`CF=0, rax=limit`), and exact
-/// `Tier 0` trap priority (`71` OOB vs `70` `LoopBound`), allowing callers to omit the scalar loop.
+/// `Tier 0` traps, allowing callers to omit the scalar loop. A trapping copy first writes the same
+/// prefix the scalar loop would, then raises `71` (OOB) or `70` (`LoopBound`), because library
+/// callers can still read the destination after a trap.
 ///
 /// Calling convention (caller saves `{rsi, rdi, rcx, rdx}` and wrapper pushes `dst_len`, `dst_ptr`):
 /// - Inputs: `rdi = i_init`, `rcx = limit`, `rsi = base_a`, `rdx = base_b`, `r10 = src_base_ptr`,
@@ -3761,24 +3827,22 @@ fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     out.extend_from_slice(&[0x4D, 0x39, 0xDA]); // cmp r10, r11
     out.extend_from_slice(&[0x4D, 0x0F, 0x42, 0xDA]); // cmovb r11, r10 (first_oob)
 
-    // 5. Exact Tier 0 trap priority:
-    //    - If first_oob < trips: trap 70 if bound_hi < first_oob, else trap 71 (OOB checked before Br 0 fuel).
-    //    - Else if trips > bound_hi: trap 70.
+    // 5. rcx = bytes Tier 0 writes, r10d = pending trap code (0 = none):
+    //    - first_oob < trips: iterations before first_oob store, then trap 71.
+    //    - bound_hi < rcx: iteration bound_hi still stores before its back-edge traps 70.
+    out.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
     out.extend_from_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx (first_oob vs trips)
     out.extend_from_slice(&[0x73, 0x00]); // jae no_oob
     let no_oob_patch = out.len() - 1;
-    out.extend_from_slice(&[0x4C, 0x39, 0xD8]); // cmp rax, r11 (bound_hi vs first_oob)
-    out.extend_from_slice(&[0x72, 0x00]); // jb trap_bound_70
-    let jb_trap70_patch = out.len() - 1;
-    emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+    emit_mov_gpr_gpr(out, REG_RCX, REG_R11);
+    out.extend_from_slice(&[0x41, 0xB2, AOT_EXIT_GATHER_OOB as u8]); // mov r10b, 71
     let no_oob_pos = out.len();
     patch_rel8(out, no_oob_patch, no_oob_pos)?;
-    out.extend_from_slice(&[0x48, 0x39, 0xC1]); // cmp rcx, rax (trips vs bound_hi)
-    out.extend_from_slice(&[0x76, 0x00]); // jbe bounds_ok
+    out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx (bound_hi vs bytes)
+    out.extend_from_slice(&[0x73, 0x00]); // jae bounds_ok
     let bounds_ok_patch = out.len() - 1;
-    let trap70_pos = out.len();
-    patch_rel8(out, jb_trap70_patch, trap70_pos)?;
-    emit_sys_exit(out, AOT_EXIT_CONTRACT_FAILED as u32);
+    out.extend_from_slice(&[0x48, 0x8D, 0x48, 0x01]); // lea rcx, [rax + 1]
+    out.extend_from_slice(&[0x41, 0xB2, AOT_EXIT_CONTRACT_FAILED as u8]); // mov r10b, 70
     let bounds_ok_pos = out.len();
     patch_rel8(out, bounds_ok_patch, bounds_ok_pos)?;
 
@@ -3852,8 +3916,17 @@ fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     let done_pos = out.len();
     patch_rel8(out, skip1_patch, done_pos)?;
 
-    // Success: CF=0, rax=limit.
-    out.extend_from_slice(&[0xF8, 0xC3]); // clc; ret
+    // 11. Raise the pending trap now that the prefix is written.
+    out.extend_from_slice(&[0x45, 0x84, 0xD2]); // test r10b, r10b
+    out.extend_from_slice(&[0x75, 0x02]); // jnz trap
+    out.extend_from_slice(&[0xF8, 0xC3]); // clc; ret (success: CF=0, rax=limit)
+    out.extend_from_slice(&[0x41, 0x80, 0xFA, AOT_EXIT_GATHER_OOB as u8]); // cmp r10b, 71
+    out.extend_from_slice(&[0x75, 0x00]); // jne trap_bound_70
+    let trap70_patch = out.len() - 1;
+    emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+    let trap70_pos = out.len();
+    patch_rel8(out, trap70_patch, trap70_pos)?;
+    emit_sys_exit(out, AOT_EXIT_CONTRACT_FAILED as u32);
     Ok(())
 }
 
@@ -6502,38 +6575,9 @@ fn emit_sc_sys_bind_or_connect(
             let eintr_patch = code.len() - 4;
             patch_rel32(code, eintr_patch, retry_pos)?;
 
-            // Match Tier 0 blocking-connect semantics on SOCK_NONBLOCK TCP sockets:
-            // when connect(2) returns -EINPROGRESS (-115), wait via poll(fd, POLLOUT, -1)
-            // (retrying on -EINTR) and read getsockopt(fd, SOL_SOCKET, SO_ERROR).
-            code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x8D, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -115; jne done
-            done_patches.push(code.len() - 4);
-
-            emit_mov_gpr_gpr(code, REG_R12, REG_RDI); // r12 = os_fd
-            emit_lea_r15_disp(code, REG_RDI, SC_NET_SCRATCH_OFF); // rdi = &pollfd
-            code.extend_from_slice(&[0x44, 0x89, 0x27]); // mov dword ptr [rdi], r12d (pollfd.fd)
-            code.extend_from_slice(&[0xC7, 0x47, 0x04, 0x04, 0x00, 0x00, 0x00]); // mov dword ptr [rdi+4], POLLOUT(4)
-            code.extend_from_slice(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1 (nfds)
-            code.extend_from_slice(&[0x48, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rdx, -1 (timeout)
-            let poll_retry_pos = code.len();
-            code.extend_from_slice(&[0xB8, 7, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 7 (SYS_poll); syscall
-            code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -4; je poll_retry
-            let poll_eintr_patch = code.len() - 4;
-            patch_rel32(code, poll_eintr_patch, poll_retry_pos)?;
-            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; js done
-            done_patches.push(code.len() - 4);
-
-            emit_mov_gpr_gpr(code, REG_RDI, REG_R12);
-            code.extend_from_slice(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1 (SOL_SOCKET)
-            code.extend_from_slice(&[0xBA, 0x04, 0x00, 0x00, 0x00]); // mov edx, 4 (SO_ERROR)
-            emit_lea_r15_disp(code, REG_R10, SC_NET_SCRATCH_OFF + 8); // r10 = &optval
-            emit_lea_r15_disp(code, REG_R8, SC_NET_SCRATCH_OFF + 12); // r8 = &optlen
-            code.extend_from_slice(&[0x41, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00]); // mov dword ptr [r10], 0
-            code.extend_from_slice(&[0x41, 0xC7, 0x00, 0x04, 0x00, 0x00, 0x00]); // mov dword ptr [r8], 4
-            code.extend_from_slice(&[0xB8, 55, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 55 (SYS_getsockopt); syscall
-            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; js done
-            done_patches.push(code.len() - 4);
-            code.extend_from_slice(&[0x49, 0x63, 0x02]); // movsxd rax, dword ptr [r10]
-            code.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
+            // `SOCK_NONBLOCK` TCP sockets return -EINPROGRESS (-115) straight from the kernel
+            // (docs/rul_spec_v1.md `SysConnect`): the caller waits with a bounded `SysEpollWait`
+            // and re-issues `SysConnect` to collect the result. Blocking sockets block in-kernel.
         }
         code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
         done_patches.push(code.len() - 4);
