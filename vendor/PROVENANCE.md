@@ -6,11 +6,11 @@
 |---|---|
 | Upstream project | Rul — The Rul Programming Language For AI/SI Agents |
 | Upstream repo | https://github.com/rul-lang/rul |
-| Source used | Upstream `rul-lang/rul` (mirrored in `AIKitLLC/rul` `main`) |
+| Source used | Official upstream `rul-lang/rul` `main` |
 | Branch | `main` |
-| **Pinned commit** | **`bd5af9906d32abcb6c21cfef3bcbdf03f9902278`** |
-| Vendored on | 2026-12-20 |
-| Crate version | `rul 1.3.1` |
+| **Pinned commit** | **`e63c76b5af0c539a3f598c9ca81a812d28ad1fe4`** |
+| Vendored on | 2026-12-24 |
+| Crate version | `rul 1.3.3` |
 | License | MIT OR Apache-2.0 (`vendor/rul/LICENSE-MIT`, `vendor/rul/LICENSE-APACHE`, `vendor/rul/NOTICE` retained) |
 
 Why this commit: latest upstream `rul-lang/rul` `main` building on Rul v1.3.1 GA (`1ea5e162`). Includes upstream `wasm32-unknown-unknown` support (PR #74), `.rul` + `.rl` standardization (PRs #94–#96), O(N) SSA peephole optimizer (PR #90), CAP_NONE codecs (`hex`, `base64`, `sha256`, PR #88), the immutable `VerifiedProgram` verify-once handle (PR #93/#97) enabling zero per-call re-verification inside `guest_execute`, multi-column NaN-aware `ArenaZoneMap` pruning (PR #99), segmented group-by over sorted keys with `-0.0`/NaN polish (`stdlib/group_by.rul`, PR #101/#105), pair-emitting hash join & constant-set membership (PR #107/#113), opt-in per-tile Bloom filters for `CmpEq` pruning (PR #108), transpiler import/export name preservation (PR #110), and OpenSSL TLS error-queue draining (`bf422e18`).

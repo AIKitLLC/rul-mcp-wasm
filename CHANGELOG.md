@@ -10,6 +10,14 @@ match `SERVER_VERSION` in `mcp/src/lib.rs` and `server.json` —
 
 ### Changed
 
+- **Rul engine refresh (`bd5af990` → `e63c76b5`, `v1.3.3`).** Refreshed
+  vendored `vendor/rul` to official upstream `rul-lang/rul` `main`
+  (`e63c76b5af0c539a3f598c9ca81a812d28ad1fe4`), picking up `#114`–`#128`
+  including Gap E `TileDecodeProvider` (`#115`), decompile numeric output fix
+  (`#117`), `rul-mcp` protocol negotiation / `server/discover` (`#121`),
+  `SysConnect` `-EINPROGRESS` (`#120`), x86_64 bulk u8 copy trap parity
+  (`#126`), and verifier inherited-lease write check (`#127`).
+
 - **Rul engine refresh (`1ea5e162` → `bd5af990`).** Refreshed vendored
   `vendor/rul` to latest upstream `rul-lang/rul` `main`
   (`bd5af9906d32abcb6c21cfef3bcbdf03f9902278`), picking up multi-column
