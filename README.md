@@ -14,6 +14,12 @@ natively.
                                           assemble → CAP_NONE gate → verify → execute)
 ```
 
+## Live Hosted MCP `2026-07-28` Showcase
+
+[![Change Atlas](https://github-atlas.com/badge/AIKitLLC/rul-sqlite.svg?style=freshness)](https://github-atlas.com/agents.html?utm_source=github)
+
+See this stateless dual-era MCP pattern running in production on **[Change Atlas (`github-atlas.com`)](https://github-atlas.com/agents.html?utm_source=github)** — zero token required, `server/discover` + `tools/list` + `tools/call` across `115+` public repositories, `463`-repo OSS Ecosystem Compare ([`/compare.html`](https://github-atlas.com/compare.html?utm_source=github)), and Agent Coding Q&A ([`/qa.html`](https://github-atlas.com/qa.html?utm_source=github)). Client configs & verifier: [`AIKitLLC/github-atlas`](https://github.com/AIKitLLC/github-atlas).
+
 ## Why a standalone repo (not a plugin inside rul-lang)
 
 - The rul kernel is **0-dependency** by discipline; a WASM runtime +
