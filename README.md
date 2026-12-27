@@ -1,5 +1,7 @@
 # rul-mcp-wasm
 
+> **Onboard via your AI agent:** Feed [`https://github-atlas.com/onboard.md`](https://github-atlas.com/onboard.md) into Claude Code, Codex, Cursor, or ChatGPT (or view [`rul-mcp-wasm` on Change Atlas](https://github-atlas.com/AIKitLLC/rul-mcp-wasm?utm_source=github)) — it routes you to the right WASM/MCP tool or graph.
+
 A compact Rust library + MCP server that exposes **rul** through MCP
 with two primitives — **SEARCH** and **EXECUTE** — where rul programs
 run **inside a WebAssembly guest** under a real WASM runtime, not
