@@ -6,6 +6,7 @@
 //! **zero `libc`**, and **zero Rul runtime** at execution time.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
@@ -19,17 +20,21 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use crate::aot_cpu::format_sha256_hex;
+pub use crate::aot_cpu::{AotCompileOptions, AotCpuFeatures, TargetCpu};
+use crate::aot_fma::{emit_fma, FmaGate, FmaGateGuard, FmaSrc};
 use crate::bytecode::{
     chan_block_bytes, columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
     ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode,
     FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
-    ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
-    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS,
-    FFI_IMPORT_WORKER_SAFE, MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_FFI_ARITY,
-    MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS, RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS,
-    RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP, RUL_ABI_OK, SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC,
-    SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
+    ProofRuleKind, RegionRole, RulProgram, SimdWidth, ALLOWED_EPOLL_CREATE_FLAGS,
+    ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
+    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
+    COLUMNAR_MATH_TOTAL_SLOTS, FFI_IMPORT_WORKER_SAFE, MAX_CALL_DEPTH, MAX_CHAN_SLOTS,
+    MAX_C_EXPORT_ARITY, MAX_FFI_ARITY, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
+    RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS, RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP,
+    RUL_ABI_OK, SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND,
+    SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
 use crate::verifier::{
     verify_program, verify_shared_library, ValueShape, VerifiedSummary, VerifyDiagnostic,
@@ -172,6 +177,18 @@ impl AotTarget {
         matches!(self, Self::X86_64Windows)
     }
 
+    /// Returns `true` when this target uses the `x86_64` instruction set.
+    #[must_use]
+    pub const fn is_x86_64(self) -> bool {
+        matches!(self, Self::X86_64Linux | Self::X86_64Windows)
+    }
+
+    /// Returns `true` when this target uses the `AArch64` instruction set.
+    #[must_use]
+    pub const fn is_aarch64(self) -> bool {
+        matches!(self, Self::AArch64Linux | Self::AArch64Macos)
+    }
+
     /// Returns the ELF64 `e_machine` constant (`EM_X86_64 = 62`, `EM_AARCH64 = 183`).
     #[must_use]
     pub const fn elf_machine(self) -> u16 {
@@ -222,6 +239,20 @@ pub struct AotCompileReport {
     pub codegen_ns: u64,
     /// Total compile latency (`verify_ns + codegen_ns`) in nanoseconds.
     pub total_compile_ns: u64,
+    /// Deterministic SHA-256 digest of the canonical `.rl` program bytes compiled into this artifact.
+    pub rl_sha256: [u8; 32],
+    /// Requested target CPU specialization profile (`baseline`, `native`, or explicit profile).
+    pub target_cpu: TargetCpu,
+    /// Resolved static CPU ISA features assumed during code generation.
+    pub cpu_features: AotCpuFeatures,
+}
+
+impl AotCompileReport {
+    /// Returns [`Self::rl_sha256`] formatted as a 64-character lowercase hex string.
+    #[must_use]
+    pub fn rl_sha256_hex(&self) -> String {
+        format_sha256_hex(&self.rl_sha256)
+    }
 }
 
 /// Errors that can occur during AOT compilation or standalone native execution.
@@ -229,6 +260,8 @@ pub struct AotCompileReport {
 pub enum AotError {
     /// Static $O(N)$ verification failed prior to codegen.
     VerificationFailed(VerifyDiagnostic),
+    /// Invalid or target-incompatible `--target-cpu` profile or feature override.
+    InvalidTargetCpu(String),
     /// Program structure is invalid or unsupported for AOT emission.
     UnsupportedGraph(&'static str),
     /// File or process I/O error.
@@ -255,6 +288,7 @@ impl fmt::Display for AotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::VerificationFailed(d) => write!(f, "AOT verification failed: {d}"),
+            Self::InvalidTargetCpu(msg) => write!(f, "invalid target CPU: {msg}"),
             Self::UnsupportedGraph(msg) => write!(f, "unsupported AOT graph: {msg}"),
             Self::Io(e) => write!(f, "AOT I/O error: {e}"),
             Self::ContractAssertionFailed => {
@@ -375,15 +409,42 @@ pub fn compile_to_elf64_bytes_for_target(
     program: &RulProgram,
     target: AotTarget,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    compile_to_elf64_bytes_with_options(program, AotCompileOptions::for_target(target))
+}
+
+/// Compiles a verified [`RulProgram`] into an in-memory native executable image using explicit
+/// target and deploy-time CPU specialization [`AotCompileOptions`].
+///
+/// # Errors
+/// Returns [`AotError`] if `options` fail validation (fail-closed), $O(N)$ verification fails,
+/// or the graph structure is unsupported on `options.target`.
+pub fn compile_to_elf64_bytes_with_options(
+    program: &RulProgram,
+    options: AotCompileOptions,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    let cpu_features = options
+        .resolve_features()
+        .map_err(AotError::InvalidTargetCpu)?;
+    let target = options.target;
+    let target_cpu = options.target_cpu;
     let t_ver = Instant::now();
     let summary = verify_program(program).map_err(AotError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let rl_sha256 = crate::aot_macos::sha256_digest(&program.to_rl_bytes());
 
     let t_cg = Instant::now();
     match target {
         AotTarget::X86_64Linux => {
             if program.uses_structured_control_or_locals() {
-                return compile_structured_to_elf64_bytes(program, &summary, verify_ns, t_cg);
+                return compile_structured_to_elf64_bytes(
+                    program,
+                    &summary,
+                    verify_ns,
+                    t_cg,
+                    target_cpu,
+                    cpu_features,
+                    rl_sha256,
+                );
             }
             let analysis = analyze_columnar_program(program)?;
             let avx2_vectorized = !analysis.has_gather
@@ -407,6 +468,7 @@ pub fn compile_to_elf64_bytes_for_target(
                 avx2_vectorized,
                 &analysis.arena_byte_offsets,
                 analysis.total_arena_bytes,
+                cpu_features,
             )?;
 
             let machine_code_bytes = code.len();
@@ -425,13 +487,24 @@ pub fn compile_to_elf64_bytes_for_target(
                 verify_ns,
                 codegen_ns,
                 total_compile_ns: verify_ns.saturating_add(codegen_ns),
+                rl_sha256,
+                target_cpu,
+                cpu_features,
             };
 
             Ok((elf, report))
         }
         AotTarget::X86_64Windows => {
             if program.uses_structured_control_or_locals() {
-                return compile_structured_to_pe64_bytes(program, &summary, verify_ns, t_cg);
+                return compile_structured_to_pe64_bytes(
+                    program,
+                    &summary,
+                    verify_ns,
+                    t_cg,
+                    target_cpu,
+                    cpu_features,
+                    rl_sha256,
+                );
             }
             let analysis = analyze_columnar_program(program)?;
             let avx2_vectorized = !analysis.has_gather
@@ -456,6 +529,7 @@ pub fn compile_to_elf64_bytes_for_target(
                 avx2_vectorized,
                 &analysis.arena_byte_offsets,
                 analysis.total_arena_bytes,
+                cpu_features,
             )?;
             let (win_iat, win_data) = win64_finalize_helpers(&mut code, false)?;
             let machine_code_bytes = code.len();
@@ -485,12 +559,22 @@ pub fn compile_to_elf64_bytes_for_target(
                 verify_ns,
                 codegen_ns,
                 total_compile_ns: verify_ns.saturating_add(codegen_ns),
+                rl_sha256,
+                target_cpu,
+                cpu_features,
             };
             Ok((pe, report))
         }
         AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
             crate::aot_aarch64::compile_aarch64_to_elf64_bytes(
-                program, &summary, verify_ns, t_cg, target,
+                program,
+                &summary,
+                verify_ns,
+                t_cg,
+                target,
+                target_cpu,
+                cpu_features,
+                rl_sha256,
             )
         }
     }
@@ -692,17 +776,36 @@ pub fn compile_shared_lib_elf64_bytes_for_target(
     program: &RulProgram,
     target: AotTarget,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
-    compile_shared_lib_elf64_bytes_for_target_with_id(program, target, None)
+    compile_shared_lib_elf64_bytes_with_options(program, AotCompileOptions::for_target(target))
 }
 
-fn compile_shared_lib_elf64_bytes_for_target_with_id(
+/// Compiles a verified shared-library [`RulProgram`] (`Section 5d RLFX` v1) into an in-memory
+/// position-independent shared library image using explicit [`AotCompileOptions`].
+///
+/// # Errors
+/// Returns [`AotError`] if `options` fail validation, verification fails, `export_meta` is
+/// empty/invalid, or the graph uses `SysExit`.
+pub fn compile_shared_lib_elf64_bytes_with_options(
     program: &RulProgram,
-    target: AotTarget,
+    options: AotCompileOptions,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    compile_shared_lib_elf64_bytes_with_options_and_id(program, options, None)
+}
+
+fn compile_shared_lib_elf64_bytes_with_options_and_id(
+    program: &RulProgram,
+    options: AotCompileOptions,
     dylib_id: Option<&str>,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    let cpu_features = options
+        .resolve_features()
+        .map_err(AotError::InvalidTargetCpu)?;
+    let target = options.target;
+    let target_cpu = options.target_cpu;
     let t_ver = Instant::now();
     let summary = verify_shared_library(program).map_err(AotError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let rl_sha256 = crate::aot_macos::sha256_digest(&program.to_rl_bytes());
 
     for frame in &program.nodes {
         if frame.opcode == Opcode::SysExit {
@@ -721,6 +824,9 @@ fn compile_shared_lib_elf64_bytes_for_target_with_id(
             t_cg,
             AotTarget::X86_64Linux,
             None,
+            target_cpu,
+            cpu_features,
+            rl_sha256,
         ),
         AotTarget::X86_64Windows => compile_shared_lib_x86_64_bytes(
             program,
@@ -729,10 +835,21 @@ fn compile_shared_lib_elf64_bytes_for_target_with_id(
             t_cg,
             AotTarget::X86_64Windows,
             dylib_id,
+            target_cpu,
+            cpu_features,
+            rl_sha256,
         ),
         AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
             crate::aot_aarch64::compile_shared_lib_aarch64_elf64_bytes(
-                program, &summary, verify_ns, t_cg, target, dylib_id,
+                program,
+                &summary,
+                verify_ns,
+                t_cg,
+                target,
+                dylib_id,
+                target_cpu,
+                cpu_features,
+                rl_sha256,
             )
         }
     }
@@ -748,6 +865,23 @@ pub fn compile_shared_lib_elf64_for_target(
     output_path: &Path,
     target: AotTarget,
 ) -> Result<AotCompileReport, AotError> {
+    compile_shared_lib_elf64_with_options(
+        program,
+        output_path,
+        AotCompileOptions::for_target(target),
+    )
+}
+
+/// Compiles a verified shared-library [`RulProgram`] to disk using explicit [`AotCompileOptions`].
+///
+/// # Errors
+/// Returns [`AotError`] if `options` fail validation, verification/codegen fails, or writing fails.
+pub fn compile_shared_lib_elf64_with_options(
+    program: &RulProgram,
+    output_path: &Path,
+    options: AotCompileOptions,
+) -> Result<AotCompileReport, AotError> {
+    let target = options.target;
     let dylib_id = if target.is_macho() {
         output_path
             .file_name()
@@ -764,7 +898,7 @@ pub fn compile_shared_lib_elf64_for_target(
         None
     };
     let (elf_bytes, report) =
-        compile_shared_lib_elf64_bytes_for_target_with_id(program, target, dylib_id.as_deref())?;
+        compile_shared_lib_elf64_bytes_with_options_and_id(program, options, dylib_id.as_deref())?;
     let mut file = File::create(output_path).map_err(AotError::Io)?;
     file.write_all(&elf_bytes).map_err(AotError::Io)?;
     file.sync_all().map_err(AotError::Io)?;
@@ -777,6 +911,10 @@ pub fn compile_shared_lib_elf64_for_target(
     Ok(report)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal x86_64 shared-library entrypoint threads target, CPU features, and rl_sha256"
+)]
 fn compile_shared_lib_x86_64_bytes(
     program: &RulProgram,
     summary: &VerifiedSummary,
@@ -784,6 +922,9 @@ fn compile_shared_lib_x86_64_bytes(
     t_cg: Instant,
     target: AotTarget,
     dll_name: Option<&str>,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if !program.arenas.is_empty() {
         return Err(AotError::UnsupportedGraph(
@@ -819,6 +960,7 @@ fn compile_shared_lib_x86_64_bytes(
         &scan.func_spans,
         Some(&export_meta),
         dll_name,
+        cpu_features,
     )?;
 
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
@@ -832,6 +974,9 @@ fn compile_shared_lib_x86_64_bytes(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
@@ -1521,7 +1666,24 @@ pub fn compile_rl_to_executable_for_target(
     output_path: impl AsRef<Path>,
     target: AotTarget,
 ) -> Result<AotCompileReport, AotError> {
-    let (elf_bytes, report) = compile_to_elf64_bytes_for_target(program, target)?;
+    compile_rl_to_executable_with_options(
+        program,
+        output_path,
+        AotCompileOptions::for_target(target),
+    )
+}
+
+/// Compiles a `.rl` program using explicit [`AotCompileOptions`] and writes the standalone
+/// executable (`chmod 0755` on Unix) atomically to `output_path`.
+///
+/// # Errors
+/// Returns [`AotError`] if `options` fail validation, verification/codegen fails, or writing fails.
+pub fn compile_rl_to_executable_with_options(
+    program: &RulProgram,
+    output_path: impl AsRef<Path>,
+    options: AotCompileOptions,
+) -> Result<AotCompileReport, AotError> {
+    let (elf_bytes, report) = compile_to_elf64_bytes_with_options(program, options)?;
     let path = output_path.as_ref();
 
     // Write to a temporary sibling file first and atomically rename to avoid `ETXTBSY` on Linux.
@@ -1927,6 +2089,15 @@ pub(crate) const SC_SHARED_ZERO_ARGC_OFF: i32 = 3624;
 pub(crate) const SC_WORKER_SLOT_PTR_OFF: i32 = 3632;
 const SC_WIN_TEB_STACK_BASE_OFF: i32 = 3640;
 const SC_WIN_TEB_STACK_LIMIT_OFF: i32 = 3648;
+/// Cached Linux `vDSO` `clock_gettime` function pointer (`0` when unavailable -> syscall fallback).
+pub(crate) const SC_VDSO_CLOCK_GETTIME_OFF: i32 = 3656;
+/// Cached runtime CPU feature bitmask (`bit 0 = probed`, `bit 1 = SHA-256 hardware acceleration`).
+pub(crate) const SC_CPU_FEATURES_OFF: i32 = 3664;
+/// `SC_CPU_FEATURES_OFF` bit 0: host CPU features have been probed.
+pub(crate) const SC_CPU_FEAT_PROBED: u64 = 1 << 0;
+/// `SC_CPU_FEATURES_OFF` bit 1: hardware SHA-256 acceleration available
+/// (`x86_64` `SSSE3 + SSE4.1 + SHA-NI`, or `AArch64` `ARMv8 Crypto SHA2`).
+pub(crate) const SC_CPU_FEAT_SHA256: u64 = 1 << 1;
 pub(crate) const SC_PATH_SCRATCH_OFF: i32 = 4096;
 const SC_VFD_TABLE_OFF: i32 = 8192;
 const SC_VFD_MAX_FDS: i32 = 1024;
@@ -2092,6 +2263,92 @@ impl ScHome {
     }
 }
 
+pub(crate) const MAX_LOOP_CACHE_REGS: usize = 6;
+const MIN_LOOP_SCRATCH_GPRS_X64: u32 = 2;
+const MAX_LOOP_CACHE_X64: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopCachedLocal {
+    pub(crate) slot: u8,
+    pub(crate) reg: u8,
+    pub(crate) slot_disp: i32,
+    pub(crate) dirty: bool,
+}
+
+impl LoopCachedLocal {
+    pub(crate) const EMPTY: Self = Self {
+        slot: 0,
+        reg: 0,
+        slot_disp: 0,
+        dirty: false,
+    };
+}
+
+/// Fixed-capacity inline record of stack-slot locals temporarily promoted into GPRs across a `Loop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopCacheSet {
+    pub(crate) entries: [LoopCachedLocal; MAX_LOOP_CACHE_REGS],
+    pub(crate) len: u8,
+    pub(crate) has_dirty: bool,
+}
+
+impl LoopCacheSet {
+    pub(crate) const EMPTY: Self = Self {
+        entries: [LoopCachedLocal::EMPTY; MAX_LOOP_CACHE_REGS],
+        len: 0,
+        has_dirty: false,
+    };
+
+    #[inline]
+    pub(crate) fn push(&mut self, entry: LoopCachedLocal) {
+        let idx = usize::from(self.len);
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = entry;
+            self.len = self.len.saturating_add(1);
+            if entry.dirty {
+                self.has_dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[LoopCachedLocal] {
+        self.entries.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+}
+
+/// Per-loop local usage and barrier summary computed in a single O(N) pass during `sc_analyze_unit`.
+#[derive(Clone, Copy)]
+pub(crate) struct ScLoopInfo {
+    pub(crate) loop_node_idx: u32,
+    pub(crate) end_node_idx: u32,
+    pub(crate) has_barrier: bool,
+    pub(crate) has_ssa_barrier_span: bool,
+    pub(crate) has_inner_loop: bool,
+    pub(crate) peak_ssa_gprs: u8,
+    entry_if_depth: u16,
+    pub(crate) used_mask: u64,
+    pub(crate) dirty_mask: u64,
+    pub(crate) access_weight: [u16; 64],
+}
+
+impl ScLoopInfo {
+    const fn new(loop_node_idx: u32, entry_if_depth: u16) -> Self {
+        Self {
+            loop_node_idx,
+            end_node_idx: 0,
+            has_barrier: false,
+            has_ssa_barrier_span: false,
+            has_inner_loop: false,
+            peak_ssa_gprs: 0,
+            entry_if_depth,
+            used_mask: 0,
+            dirty_mask: 0,
+            access_weight: [0; 64],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScLocalHome {
     Unused,
@@ -2109,6 +2366,8 @@ enum AotCtrlKind {
         body_start_offset: usize,
         loop_node_idx: usize,
         bounded: bool,
+        cache: LoopCacheSet,
+        exit_wb_patches: Vec<usize>,
     },
     If {
         end_node_idx: usize,
@@ -2244,9 +2503,20 @@ enum RuntimeStubKind {
     BulkCopyConstRegU8 = 16,
     BulkEqRegU8 = 17,
     BulkEqConstRegU8 = 18,
+    BulkScanU8x1 = 19,
+    BulkScanU8x2 = 20,
+    BulkScanU8x3 = 21,
+    BulkScanU8x4 = 22,
+    IoUringCreate = 23,
+    IoUringCtl = 24,
+    IoUringWait = 25,
+    IoUringRead = 26,
+    IoUringWrite = 27,
+    IoUringClose = 28,
+    IoUringFlushAll = 29,
 }
 
-const RUNTIME_STUB_COUNT: usize = 19;
+const RUNTIME_STUB_COUNT: usize = 30;
 
 struct AotPatchLists {
     call_patches: Vec<(usize, usize)>,
@@ -2274,6 +2544,7 @@ pub(crate) struct ScProgramFlags {
     pub(crate) has_any_ffi_op: bool,
     pub(crate) needs_path_scratch: bool,
     pub(crate) needs_vfd_table: bool,
+    pub(crate) has_epoll_create: bool,
 }
 
 pub(crate) struct ScProgramScan {
@@ -2292,6 +2563,7 @@ impl ScProgramFlags {
         let mut has_any_ffi_op = !program.ffi_meta.is_empty();
         let mut needs_path_scratch = false;
         let mut needs_vfd_table = false;
+        let mut has_epoll_create = false;
 
         let mut func_spans: Vec<(usize, usize, usize, bool)> = Vec::new();
         let mut depth = 0usize;
@@ -2337,6 +2609,9 @@ impl ScProgramFlags {
                 if op.allocates_vfd() {
                     needs_vfd_table = true;
                 }
+                if op == Opcode::SysEpollCreate {
+                    has_epoll_create = true;
+                }
             }
             if op.is_chan_op() {
                 has_any_chan_op = true;
@@ -2374,9 +2649,93 @@ impl ScProgramFlags {
                 has_any_ffi_op,
                 needs_path_scratch,
                 needs_vfd_table,
+                has_epoll_create,
             },
             func_spans,
         })
+    }
+}
+
+/// Recognized 1-pass `O(1)` SWAR 4/8-byte peephole plan attached to an emit root node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwarPlanKind {
+    /// Pattern 1: `W` consecutive constant `u8x1` stores to `slot` at `[min_addr .. min_addr + width)`.
+    ConstStore {
+        slot: u16,
+        width: u8,
+        min_addr_node: u32,
+        packed_imm: u64,
+        all_proven: bool,
+        /// Original IR store order `(rel_off 0..W, byte_val)` for bit-exact cold trap `71`.
+        orig_order: [(u8, u8); 8],
+    },
+    /// Pattern 2a: `W` consecutive `RegionLoad u8x1 -> (Cast i64) -> CmpEq c_k` joined by `MaskAnd`.
+    LiteralMatch {
+        slot: u16,
+        width: u8,
+        min_addr_node: u32,
+        packed_imm: u64,
+        all_proven: bool,
+    },
+    /// Pattern 2b: `W` consecutive `RegionLoad u8x1 -> Cast i64 -> Shl 8*k` joined by `BitOr`.
+    LeWordLoad {
+        slot: u16,
+        width: u8,
+        min_addr_node: u32,
+        all_proven: bool,
+    },
+    /// Pattern 3: `W` consecutive byte copies `src[s..s+W) -> dst[d..d+W)`.
+    ByteCopy {
+        src_slot: u16,
+        dst_slot: u16,
+        width: u8,
+        src_min_addr_node: u32,
+        dst_min_addr_node: u32,
+        all_src_proven: bool,
+        all_dst_proven: bool,
+        batched_loads_first: bool,
+        orig_load_order: [u8; 8],
+        orig_store_order: [u8; 8],
+    },
+}
+
+/// Summary of 4/8-byte SWAR peephole sites fused in a single scalar compilation unit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SwarUnitStats {
+    pub(crate) const_store_4: usize,
+    pub(crate) const_store_8: usize,
+    pub(crate) literal_match_4: usize,
+    pub(crate) literal_match_8: usize,
+    pub(crate) le_load_4: usize,
+    pub(crate) le_load_8: usize,
+    pub(crate) copy_4: usize,
+    pub(crate) copy_8: usize,
+}
+
+#[cfg(test)]
+impl SwarUnitStats {
+    #[inline]
+    pub(crate) const fn total(self) -> usize {
+        self.const_store_4
+            + self.const_store_8
+            + self.literal_match_4
+            + self.literal_match_8
+            + self.le_load_4
+            + self.le_load_8
+            + self.copy_4
+            + self.copy_8
+    }
+
+    #[inline]
+    pub(crate) fn add_assign(&mut self, other: Self) {
+        self.const_store_4 += other.const_store_4;
+        self.const_store_8 += other.const_store_8;
+        self.literal_match_4 += other.literal_match_4;
+        self.literal_match_8 += other.literal_match_8;
+        self.le_load_4 += other.le_load_4;
+        self.le_load_8 += other.le_load_8;
+        self.copy_4 += other.copy_4;
+        self.copy_8 += other.copy_8;
     }
 }
 
@@ -2388,19 +2747,46 @@ pub(crate) struct ScUnitScratch {
     has_any_ffi_op: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
+    has_epoll_create: bool,
     pub(crate) nodes: Vec<ScNodeInfo>,
     pub(crate) fused_branch_cmp: Vec<u32>,
     pub(crate) fused_branch_not: Vec<u32>,
     pub(crate) fused_into_branch: Vec<u32>,
     pub(crate) barrier_positions: Vec<u32>,
     pub(crate) has_any_loop: bool,
+    /// Per-node rotate lowering code: `0` none, `1..=31` the `ShrU` that emits `ror r32, k`,
+    /// [`SC_ROT_DEAD`] its paired `Shl`, [`SC_ROT_JOIN`] the joining `BitOr`.
+    pub(crate) rot: Vec<u8>,
+    /// Per-node flag set when a node is folded into a fused 4/8-byte SWAR plan and skipped.
+    pub(crate) swar_skip: Vec<bool>,
+    /// Per-node index into `swar_plans` (`u32::MAX` when node is not a SWAR emit root).
+    pub(crate) swar_plan_idx: Vec<u32>,
+    /// SWAR plans recognized for the current scalar unit (x86_64 only).
+    pub(crate) swar_plans: Vec<SwarPlanKind>,
+    /// Reusable per-node basic-block epoch arrays for O(N) SWAR analysis.
+    swar_bb_id: Vec<u32>,
+    swar_load_epoch: Vec<u32>,
+    swar_store_epoch: Vec<u32>,
+    swar_const_u8: Vec<Option<u8>>,
+    /// Exact operand use count per node (`ScNodeInfo` only keeps a saturated one).
+    total_uses: Vec<u32>,
+    /// Uses that discard bits `32..64` of the operand.
+    low_uses: Vec<u32>,
     local_get_head: [u32; 64],
     loop_stack: Vec<u32>,
+    pub(crate) loop_infos: Vec<ScLoopInfo>,
+    loop_info_stack: Vec<usize>,
+    /// Per-open-loop `(entry_live, peak_cur_live, min_span_bar)` for strict `O(N)` pressure/barrier analysis.
+    loop_live_stack: Vec<(u16, u16, u32)>,
+    live_dec: Vec<u16>,
     ctrl_scan: Vec<(Opcode, u32)>,
     pub(crate) spill_expire_head: Vec<u32>,
     pub(crate) spill_entries: Vec<(u32, u32)>,
     pub(crate) free_spill_slots: Vec<u32>,
     ctrl_stack: Vec<AotCtrlFrame>,
+    /// Indices into the active control stack of open `Loop` frames with `cache.has_dirty == true`.
+    /// Bounded statically by the allocatable GPR count (`<= 10` x86_64, `<= 16` AArch64) -> `O(1)` queries.
+    pub(crate) dirty_loop_indices: Vec<usize>,
     epilogue_patches: Vec<usize>,
     fn_body: Vec<u8>,
 }
@@ -2415,19 +2801,35 @@ impl ScUnitScratch {
             has_any_ffi_op: flags.has_any_ffi_op,
             needs_path_scratch: flags.needs_path_scratch,
             needs_vfd_table: flags.needs_vfd_table,
+            has_epoll_create: flags.has_epoll_create,
             nodes: Vec::new(),
             fused_branch_cmp: Vec::new(),
             fused_branch_not: Vec::new(),
             fused_into_branch: Vec::new(),
             barrier_positions: Vec::new(),
             has_any_loop: false,
+            rot: Vec::new(),
+            swar_skip: Vec::new(),
+            swar_plan_idx: Vec::new(),
+            swar_plans: Vec::new(),
+            swar_bb_id: Vec::new(),
+            swar_load_epoch: Vec::new(),
+            swar_store_epoch: Vec::new(),
+            swar_const_u8: Vec::new(),
+            total_uses: Vec::new(),
+            low_uses: Vec::new(),
             local_get_head: [u32::MAX; 64],
             loop_stack: Vec::new(),
+            loop_infos: Vec::new(),
+            loop_info_stack: Vec::new(),
+            loop_live_stack: Vec::new(),
+            live_dec: Vec::new(),
             ctrl_scan: Vec::new(),
             spill_expire_head: Vec::new(),
             spill_entries: Vec::new(),
             free_spill_slots: Vec::new(),
             ctrl_stack: Vec::new(),
+            dirty_loop_indices: Vec::new(),
             epilogue_patches: Vec::new(),
             fn_body: Vec::new(),
         }
@@ -2441,6 +2843,7 @@ impl ScUnitScratch {
         self.has_any_ffi_op = flags.has_any_ffi_op;
         self.needs_path_scratch = flags.needs_path_scratch;
         self.needs_vfd_table = flags.needs_vfd_table;
+        self.has_epoll_create = flags.has_epoll_create;
     }
 
     fn reset_for_unit(&mut self, len: usize) {
@@ -2454,13 +2857,25 @@ impl ScUnitScratch {
         self.fused_into_branch.resize(len, u32::MAX);
         self.barrier_positions.clear();
         self.has_any_loop = false;
+        self.rot.clear();
+        self.rot.resize(len, 0);
+        self.swar_skip.clear();
+        self.swar_plan_idx.clear();
+        self.swar_plans.clear();
+        self.total_uses.clear();
+        self.total_uses.resize(len, 0);
         self.local_get_head = [u32::MAX; 64];
         self.loop_stack.clear();
+        self.loop_infos.clear();
+        self.loop_info_stack.clear();
+        self.loop_live_stack.clear();
+        self.live_dec.clear();
         self.ctrl_scan.clear();
         self.spill_expire_head.clear();
         self.spill_entries.clear();
         self.free_spill_slots.clear();
         self.ctrl_stack.clear();
+        self.dirty_loop_indices.clear();
         self.epilogue_patches.clear();
     }
 
@@ -2610,6 +3025,9 @@ pub(crate) fn compile_structured_to_elf64_bytes(
     summary: &VerifiedSummary,
     verify_ns: u64,
     t_cg: Instant,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if !program.arenas.is_empty() {
         return Err(AotError::UnsupportedGraph(
@@ -2639,7 +3057,14 @@ pub(crate) fn compile_structured_to_elf64_bytes(
         rodata_segment,
         headers_written,
         avx2_vectorized,
-    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans, None, None)?;
+    } = emit_x86_64_scalar_control_flow(
+        program,
+        flags,
+        &scan.func_spans,
+        None,
+        None,
+        cpu_features,
+    )?;
     let total_elf_size = elf.len();
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
     if !headers_written {
@@ -2665,6 +3090,9 @@ pub(crate) fn compile_structured_to_elf64_bytes(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
@@ -2674,6 +3102,9 @@ fn compile_structured_to_pe64_bytes(
     summary: &VerifiedSummary,
     verify_ns: u64,
     t_cg: Instant,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if !program.arenas.is_empty() {
         return Err(AotError::UnsupportedGraph(
@@ -2703,7 +3134,14 @@ fn compile_structured_to_pe64_bytes(
         rodata_segment: _,
         headers_written: _,
         avx2_vectorized,
-    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans, None, None)?;
+    } = emit_x86_64_scalar_control_flow(
+        program,
+        flags,
+        &scan.func_spans,
+        None,
+        None,
+        cpu_features,
+    )?;
 
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
     let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -2716,6 +3154,9 @@ fn compile_structured_to_pe64_bytes(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
@@ -3078,7 +3519,28 @@ fn emit_vex_fma213_xmm_rr(code: &mut Vec<u8>, dst: u8, src1: u8, src2: u8) {
     let vvvv_inv = (!src1) & 0x0F;
     let byte2 = 0x80 | (vvvv_inv << 3) | 0x01;
     let modrm = 0xC0 | ((dst & 7) << 3) | (src2 & 7);
-    code.extend_from_slice(&[0xC4, byte1, byte2, 0xA9, modrm]);
+    let srcs = [FmaSrc::Reg(src1), FmaSrc::Reg(dst), FmaSrc::Reg(src2)];
+    emit_fma(code, dst, srcs, 1, &[0xC4, byte1, byte2, 0xA9, modrm]);
+}
+
+/// `vfmadd213sd dst, src1, [rsp]`.
+fn emit_vex_fma213_xmm_rm_rsp(code: &mut Vec<u8>, dst: u8, src1: u8) {
+    let r_inv = if (dst & 8) == 0 { 0x80 } else { 0x00 };
+    let byte1 = r_inv | 0x62;
+    let byte2 = 0x80 | (((!src1) & 0x0F) << 3) | 0x01;
+    let modrm = 0x04 | ((dst & 7) << 3);
+    let srcs = [FmaSrc::Reg(src1), FmaSrc::Reg(dst), FmaSrc::StackTop];
+    emit_fma(code, dst, srcs, 1, &[0xC4, byte1, byte2, 0xA9, modrm, 0x24]);
+}
+
+/// Operands of a `213` (`dst = src1 * dst + src2`) or `231` (`dst = src1 * src2 + dst`)
+/// form, in `x * y + z` order.
+fn fma_form_srcs(opcode: u8, dst: u8, src1: u8, src2: FmaSrc) -> [FmaSrc; 3] {
+    if opcode == 0xB8 {
+        [FmaSrc::Reg(src1), src2, FmaSrc::Reg(dst)]
+    } else {
+        [FmaSrc::Reg(src1), FmaSrc::Reg(dst), src2]
+    }
 }
 
 fn emit_load_reg_r15(code: &mut Vec<u8>, reg: u8, disp: i32) {
@@ -3318,6 +3780,9 @@ pub(crate) enum BulkByteSrc {
     ConstData(usize),
 }
 
+/// Largest `Loop..End` span (in nodes) either matcher inspects.
+pub(crate) const BULK_LOOP_MAX_NODES: usize = 64;
+
 /// Recognized canonical bounded `u8x1` bulk loop kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BulkU8LoopKind {
@@ -3335,6 +3800,103 @@ pub(crate) enum BulkU8LoopKind {
         src_b: BulkByteSrc,
         b_base: BulkLoopVal,
     },
+    /// Byte scan: `if src[base + i] <test> { <exit> }` for `i in i_init..limit`, one to
+    /// [`BULK_SCAN_MAX_TESTS`] tests on the same byte.
+    Scan {
+        src: BulkByteSrc,
+        base: BulkLoopVal,
+        tests: [BulkScanTest; BULK_SCAN_MAX_TESTS],
+        count: u8,
+    },
+}
+
+/// Most byte tests one scan loop may carry.
+pub(crate) const BULK_SCAN_MAX_TESTS: usize = 4;
+
+/// One "stop here" test of a byte scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BulkScanTest {
+    /// Matches bytes in `lo..=lo + span` (`span <= 254`).
+    Range { lo: u8, span: u8 },
+    /// Matches a byte equal to a loop-invariant `I64`; values outside `0..=255` never match.
+    Needle(BulkLoopVal),
+}
+
+/// Classification of a constant byte comparison `byte <op> k` (byte zero-extended to `I64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstScanTest {
+    /// Matches bytes in the returned [`BulkScanTest::Range`].
+    Range(BulkScanTest),
+    /// No byte in `0..=255` can satisfy the comparison.
+    Never,
+    /// Every byte in `0..=255` satisfies the comparison (exits on iteration 0).
+    Always,
+}
+
+impl BulkScanTest {
+    /// Classifies `byte <op> k`, with the byte zero-extended to `I64`.
+    ///
+    /// Returns `None` only when `op` is not one of `CmpEq`, `CmpLt`, `CmpGt`.
+    pub(crate) fn from_const(op: Opcode, k: i64, byte_on_left: bool) -> Option<ConstScanTest> {
+        match (op, byte_on_left) {
+            (Opcode::CmpEq, _) => match u8::try_from(k) {
+                Ok(b) => Some(ConstScanTest::Range(Self::Range { lo: b, span: 0 })),
+                Err(_) => Some(ConstScanTest::Never),
+            },
+            (Opcode::CmpLt, true) | (Opcode::CmpGt, false) => {
+                if k <= 0 {
+                    Some(ConstScanTest::Never)
+                } else if k > i64::from(u8::MAX) {
+                    Some(ConstScanTest::Always)
+                } else {
+                    let hi = u8::try_from(k - 1).ok()?;
+                    Some(ConstScanTest::Range(Self::Range { lo: 0, span: hi }))
+                }
+            }
+            (Opcode::CmpGt, true) | (Opcode::CmpLt, false) => {
+                if k < 0 {
+                    Some(ConstScanTest::Always)
+                } else if k >= i64::from(u8::MAX) {
+                    Some(ConstScanTest::Never)
+                } else {
+                    let lo = u8::try_from(k + 1).ok()?;
+                    Some(ConstScanTest::Range(Self::Range {
+                        lo,
+                        span: u8::MAX - lo,
+                    }))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Resolves the value of a byte store through a redundant `u8 -> i64 -> u8` cast pair.
+pub(crate) fn peel_u8_cast_pair(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    loop_idx: usize,
+    val_node: usize,
+    elem_of: impl Fn(usize) -> Option<ElemType>,
+    used_once: impl Fn(usize) -> bool,
+) -> usize {
+    let cast_to = |idx: usize, elem: ElemType| {
+        unit_nodes
+            .get(idx)
+            .filter(|f| idx > loop_idx && f.opcode == Opcode::Cast && f.type_lane.elem == elem)
+    };
+    let Some(narrow) = cast_to(val_node, ElemType::U8) else {
+        return val_node;
+    };
+    let mid = narrow.in_a as usize;
+    let Some(wide) = cast_to(mid, ElemType::I64) else {
+        return val_node;
+    };
+    let src = wide.in_a as usize;
+    if used_once(mid) && elem_of(src) == Some(ElemType::U8) {
+        src
+    } else {
+        val_node
+    }
 }
 
 /// Metadata extracted in $O(1)$ per loop for a canonical `u8x1` bulk copy or equality loop.
@@ -3356,7 +3918,7 @@ pub(crate) struct BulkU8LoopInfo {
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "exhaustive structural matcher for canonical copy and equality u8x1 loop idioms"
+    reason = "exhaustive structural matcher for canonical copy, equality and scan u8x1 loop idioms"
 )]
 pub(crate) fn detect_bulk_u8_loop(
     unit_nodes: &[crate::bytecode::NodeFrame],
@@ -3368,8 +3930,10 @@ pub(crate) fn detect_bulk_u8_loop(
     loop_idx: usize,
     end_idx: usize,
 ) -> Option<BulkU8LoopInfo> {
-    // Strictly O(1) per loop: canonical copy/eq loops are tiny (<= 40 nodes).
-    if end_idx <= loop_idx.saturating_add(5) || end_idx.saturating_sub(loop_idx) > 40 {
+    // Strictly O(1) per loop: canonical loops are tiny (<= BULK_LOOP_MAX_NODES).
+    if end_idx <= loop_idx.saturating_add(5)
+        || end_idx.saturating_sub(loop_idx) > BULK_LOOP_MAX_NODES
+    {
         return None;
     }
     let loop_frame = unit_nodes.get(loop_idx)?;
@@ -3530,13 +4094,17 @@ pub(crate) fn detect_bulk_u8_loop(
         return None;
     }
 
-    // Classify body `(brif_idx + 1)..lset_idx` into either Copy or Eq idiom.
+    // Classify body `(brif_idx + 1)..lset_idx` into a Copy, Eq or Scan idiom.
     let mut load1: Option<(usize, BulkByteSrc, BulkLoopVal)> = None;
     let mut load2: Option<(usize, BulkByteSrc, BulkLoopVal)> = None;
     let mut store: Option<(usize, BulkLoopVal, usize)> = None;
-    let mut cmp_eq_node: Option<(usize, usize, usize)> = None;
+    let mut cmps = [None::<(usize, Opcode, usize, usize)>; BULK_SCAN_MAX_TESTS];
+    let mut cmp_count = 0usize;
     let mut mask_not_eq: Option<(usize, usize)> = None;
-    let mut if_span: Option<(usize, usize, usize)> = None; // (if_idx, cond_idx, if_end_idx)
+    let mut if_conds = [None::<usize>; BULK_SCAN_MAX_TESTS];
+    let mut if_count = 0usize;
+    let mut casts = 0usize;
+    let mut widen: Option<(usize, usize)> = None; // (cast_idx, src_idx) of `Cast i64x1`
 
     let mut cur = brif_idx + 1;
     while cur < lset_idx {
@@ -3593,11 +4161,25 @@ pub(crate) fn detect_bulk_u8_loop(
                 store = Some((slot, dst_base, val_node as usize));
                 cur += 1;
             }
-            Opcode::CmpEq => {
-                if cmp_eq_node.is_some() {
+            Opcode::Cast => {
+                // Only the integer casts, which can never trap, may be skipped over.
+                if !matches!(
+                    scratch.node_elem(f.in_a as usize),
+                    ElemType::U8 | ElemType::I64
+                ) {
                     return None;
                 }
-                cmp_eq_node = Some((cur, f.in_a as usize, f.in_b as usize));
+                if f.type_lane.elem == ElemType::I64 {
+                    widen = Some((cur, f.in_a as usize));
+                } else if f.type_lane.elem != ElemType::U8 {
+                    return None;
+                }
+                casts += 1;
+                cur += 1;
+            }
+            Opcode::CmpEq | Opcode::CmpLt | Opcode::CmpGt => {
+                *cmps.get_mut(cmp_count)? = Some((cur, f.opcode, f.in_a as usize, f.in_b as usize));
+                cmp_count += 1;
                 cur += 1;
             }
             Opcode::MaskNot => {
@@ -3608,9 +4190,6 @@ pub(crate) fn detect_bulk_u8_loop(
                 cur += 1;
             }
             Opcode::If => {
-                if if_span.is_some() {
-                    return None;
-                }
                 let if_info = scratch.nodes.get(cur)?;
                 if (if_info.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0 {
                     return None;
@@ -3670,19 +4249,28 @@ pub(crate) fn detect_bulk_u8_loop(
                 if !unconditionally_exits_loop {
                     return None;
                 }
-                if_span = Some((cur, f.in_a as usize, if_end));
+                *if_conds.get_mut(if_count)? = Some(f.in_a as usize);
+                if_count += 1;
                 cur = if_end + 1;
             }
             _ => return None,
         }
     }
 
-    // Match Pattern A: Copy (`load1 -> RegionStore`).
+    // Pattern A: Copy (`load1 -> [Cast i64 -> Cast u8] -> RegionStore`).
     if let (Some((ld_idx, src, src_base)), None, Some((dst_slot, dst_base, val_node))) =
         (load1, load2, store)
     {
-        if cmp_eq_node.is_none() && mask_not_eq.is_none() && if_span.is_none() && val_node == ld_idx
-        {
+        let peeled = peel_u8_cast_pair(
+            unit_nodes,
+            loop_idx,
+            val_node,
+            |n| Some(scratch.node_elem(n)),
+            |n| scratch.nodes.get(n).is_some_and(|i| i.use_count() == 1),
+        );
+        let casts_ok = (peeled == val_node && casts == 0) || (peeled != val_node && casts == 2);
+        let plain = cmp_count == 0 && mask_not_eq.is_none() && if_count == 0;
+        if plain && casts_ok && peeled == ld_idx {
             return Some(BulkU8LoopInfo {
                 i_slot,
                 limit,
@@ -3695,20 +4283,28 @@ pub(crate) fn detect_bulk_u8_loop(
                 },
             });
         }
+        return None;
     }
 
-    // Match Pattern B: Byte equality (`load1`, `load2`, `CmpEq`, `MaskNot`, `If(!eq) { ... }`).
+    // Pattern B: Byte equality (`load1`, `load2`, `CmpEq`, `MaskNot`, `If(!eq) { ... }`).
     if let (
         Some((ld_a, src_a, a_base)),
         Some((ld_b, src_b, b_base)),
         None,
-        Some((eq_idx, eq_a, eq_b)),
+        Some((eq_idx, Opcode::CmpEq, eq_a, eq_b)),
         Some((neq_idx, neq_in)),
-        Some((_if_idx, if_cond, _if_end)),
-    ) = (load1, load2, store, cmp_eq_node, mask_not_eq, if_span)
-    {
+        Some(if_cond),
+    ) = (
+        load1,
+        load2,
+        store,
+        cmps.first().copied().flatten(),
+        mask_not_eq,
+        if_conds.first().copied().flatten(),
+    ) {
         let operands_match = (eq_a == ld_a && eq_b == ld_b) || (eq_a == ld_b && eq_b == ld_a);
-        if operands_match && neq_in == eq_idx && if_cond == neq_idx {
+        let single = cmp_count == 1 && if_count == 1 && casts == 0;
+        if single && operands_match && neq_in == eq_idx && if_cond == neq_idx {
             return Some(BulkU8LoopInfo {
                 i_slot,
                 limit,
@@ -3721,9 +4317,114 @@ pub(crate) fn detect_bulk_u8_loop(
                 },
             });
         }
+        return None;
     }
 
-    None
+    // Pattern C: Byte scan (`load`, `Cast i64`, then 1..=4 x { `Cmp*`, `If(cmp) { ... }` }).
+    let (Some((ld_idx, src, base)), None, None, None, Some((cast_idx, cast_src))) =
+        (load1, load2, store, mask_not_eq, widen)
+    else {
+        return None;
+    };
+    if casts != 1 || cast_src != ld_idx || cmp_count == 0 || cmp_count != if_count {
+        return None;
+    }
+    let mut tests = [BulkScanTest::Range { lo: 0, span: 0 }; BULK_SCAN_MAX_TESTS];
+    let mut count = 0usize;
+    for (cmp, if_cond) in cmps.iter().zip(if_conds.iter()).take(cmp_count) {
+        let (cmp_at, op, a, b) = (*cmp)?;
+        if *if_cond != Some(cmp_at) {
+            return None;
+        }
+        let (other, byte_on_left) = if a == cast_idx {
+            (b, true)
+        } else if b == cast_idx {
+            (a, false)
+        } else {
+            return None;
+        };
+        let other_val = resolve_bulk_val(other)?;
+        match other_val {
+            BulkLoopVal::ConstI64(k) => match BulkScanTest::from_const(op, k, byte_on_left)? {
+                ConstScanTest::Range(t) => {
+                    *tests.get_mut(count)? = t;
+                    count += 1;
+                }
+                ConstScanTest::Never => {}
+                ConstScanTest::Always => return None,
+            },
+            BulkLoopVal::Local(_) | BulkLoopVal::PreNode(_) if op == Opcode::CmpEq => {
+                *tests.get_mut(count)? = BulkScanTest::Needle(other_val);
+                count += 1;
+            }
+            _ => return None,
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(BulkU8LoopInfo {
+        i_slot,
+        limit,
+        loop_bound,
+        kind: BulkU8LoopKind::Scan {
+            src,
+            base,
+            tests,
+            count: u8::try_from(count).ok()?,
+        },
+    })
+}
+
+fn sc_load_bulk_val_gpr(
+    out: &mut Vec<u8>,
+    dst: u8,
+    val: BulkLoopVal,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    spill_base_slot: u32,
+) {
+    match val {
+        BulkLoopVal::Zero => {
+            emit_mov_gpr_imm64(out, dst, 0);
+        }
+        BulkLoopVal::ConstI64(c) => {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "two's-complement 64-bit constant bit pattern"
+            )]
+            emit_mov_gpr_imm64(out, dst, c as u64);
+        }
+        BulkLoopVal::Local(slot) => {
+            match local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused) {
+                ScLocalHome::Gpr(r) => emit_mov_gpr_gpr(out, dst, r),
+                ScLocalHome::Slot(disp) => emit_load_gpr_rbp(out, dst, disp),
+                ScLocalHome::Xmm(x) => emit_movq_gpr_xmm(out, dst, x),
+                ScLocalHome::Unused => emit_mov_gpr_imm64(out, dst, 0),
+            }
+        }
+        BulkLoopVal::PreNode(v) => {
+            let home = scratch.get_home(v, unit_nodes);
+            emit_load_home_into_gpr(out, dst, home, spill_base_slot);
+        }
+    }
+}
+
+fn sc_bulk_val_src_gpr(
+    val: BulkLoopVal,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+) -> Option<u8> {
+    match val {
+        BulkLoopVal::Zero | BulkLoopVal::ConstI64(_) => None,
+        BulkLoopVal::Local(slot) => match local_home.get(slot).copied() {
+            Some(ScLocalHome::Gpr(r)) => Some(r),
+            _ => None,
+        },
+        BulkLoopVal::PreNode(v) => scratch.get_home(v, unit_nodes).gpr_reg(),
+    }
 }
 
 fn sc_load_bulk_val_rax(
@@ -3734,30 +4435,15 @@ fn sc_load_bulk_val_rax(
     local_home: &[ScLocalHome; 64],
     spill_base_slot: u32,
 ) {
-    match val {
-        BulkLoopVal::Zero => {
-            emit_mov_gpr_imm64(out, REG_RAX, 0);
-        }
-        BulkLoopVal::ConstI64(c) => {
-            #[expect(
-                clippy::cast_sign_loss,
-                reason = "two's-complement 64-bit constant bit pattern"
-            )]
-            emit_mov_gpr_imm64(out, REG_RAX, c as u64);
-        }
-        BulkLoopVal::Local(slot) => {
-            match local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused) {
-                ScLocalHome::Gpr(r) => emit_mov_gpr_gpr(out, REG_RAX, r),
-                ScLocalHome::Slot(disp) => emit_load_gpr_rbp(out, REG_RAX, disp),
-                ScLocalHome::Xmm(x) => emit_movq_gpr_xmm(out, REG_RAX, x),
-                ScLocalHome::Unused => emit_mov_gpr_imm64(out, REG_RAX, 0),
-            }
-        }
-        BulkLoopVal::PreNode(v) => {
-            let home = scratch.get_home(v, unit_nodes);
-            emit_load_home_into_gpr(out, REG_RAX, home, spill_base_slot);
-        }
-    }
+    sc_load_bulk_val_gpr(
+        out,
+        REG_RAX,
+        val,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
 }
 
 fn sc_store_rax_into_local(out: &mut Vec<u8>, lh: ScLocalHome) {
@@ -3785,9 +4471,102 @@ fn patch_rel8(out: &mut [u8], disp_pos: usize, target_pos: usize) -> Result<(), 
     Ok(())
 }
 
-/// Shared out-of-line `x86_64` SSE2 32B/8B/1B bulk `u8x1` copy helper stub.
+/// Emits `vzeroupper` (`0xC5 0xF8 0x77`) to clear the upper 128 bits of all `YMM` registers
+/// before transitioning back to legacy `SSE2` / `SHA-NI` code.
+#[inline]
+fn emit_vzeroupper(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0xC5, 0xF8, 0x77]);
+}
+
+/// Emits 3-byte VEX `66 0F op /r` (`vpsubb`/`vpminub`/`vpcmpeqb`/`vpor`) over `XMM` (`l256=false`)
+/// or `YMM` (`l256=true`) registers (`dst = src1 op src2`).
+#[inline]
+fn emit_avx2_rrr(out: &mut Vec<u8>, op: u8, dst: u8, src1: u8, src2: u8, l256: bool) {
+    let r_bit = (!(dst >> 3) & 1) << 7;
+    let b_bit = (!(src2 >> 3) & 1) << 5;
+    let vvvv = ((!src1) & 0x0F) << 3;
+    let l_bit = u8::from(l256) << 2;
+    out.extend_from_slice(&[
+        0xC4,
+        r_bit | 0x40 | b_bit | 0x01,
+        vvvv | l_bit | 0x01,
+        op,
+        0xC0 | ((dst & 7) << 3) | (src2 & 7),
+    ]);
+}
+
+/// Emits `vpbroadcastb ymm(dst), xmm(src)` (`VEX.256.66.0F38.W0 78 /r`).
+#[inline]
+fn emit_avx2_vpbroadcastb_ymm_xmm(out: &mut Vec<u8>, dst: u8, src: u8) {
+    let r_bit = (!(dst >> 3) & 1) << 7;
+    let b_bit = (!(src >> 3) & 1) << 5;
+    out.extend_from_slice(&[
+        0xC4,
+        r_bit | 0x40 | b_bit | 0x02,
+        0x7D,
+        0x78,
+        0xC0 | ((dst & 7) << 3) | (src & 7),
+    ]);
+}
+
+/// Emits `vpmovmskb r11d, xmm/ymm(src)` (`VEX.{128|256}.66.0F.WIG D7 /r`).
+#[inline]
+fn emit_avx2_vpmovmskb_r11(out: &mut Vec<u8>, src: u8, l256: bool) {
+    let b_bit = (!(src >> 3) & 1) << 5;
+    let l_bit = u8::from(l256) << 2;
+    out.extend_from_slice(&[
+        0xC4,
+        0x40 | b_bit | 0x01,
+        0x78 | l_bit | 0x01,
+        0xD7,
+        0xC0 | ((REG_R11 & 7) << 3) | (src & 7),
+    ]);
+}
+
+/// Emits `BMI2` `rorx r32(dst), r32(src), imm8` (`VEX.LZ.F2.0F3A.W0 F0 /r ib`).
 ///
-/// Self-contained: handles 0-trips (`CF=1`), normal non-overlapping 32B SSE2 + 8B + 1B copy
+/// Non-destructive 3-operand 32-bit rotate right (zero-extends to 64 bits, preserves `RFLAGS`).
+#[inline]
+fn emit_bmi2_rorx32_rri(out: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
+    let r_bit = (!(dst >> 3) & 1) << 7;
+    let b_bit = (!(src >> 3) & 1) << 5;
+    out.extend_from_slice(&[
+        0xC4,
+        r_bit | 0x40 | b_bit | 0x03,
+        0x7B,
+        0xF0,
+        0xC0 | ((dst & 7) << 3) | (src & 7),
+        imm8,
+    ]);
+}
+
+/// Emits `BMI2` flag-free variable shift `shlx` / `shrx` / `sarx` (`VEX.LZ.{66|F2|F3}.0F38.W{0|1} F7 /r`).
+///
+/// Computes `dst = val <op> (cnt & (31|63))` without using `rcx` or modifying `RFLAGS`.
+#[inline]
+fn emit_bmi2_shift_rrr(out: &mut Vec<u8>, opcode: Opcode, is_64: bool, dst: u8, val: u8, cnt: u8) {
+    let r_bit = (!(dst >> 3) & 1) << 7;
+    let b_bit = (!(val >> 3) & 1) << 5;
+    let w_bit = u8::from(is_64) << 7;
+    let vvvv = ((!cnt) & 0x0F) << 3;
+    let pp = match opcode {
+        Opcode::Shl => 0x01,  // 66 -> shlx
+        Opcode::ShrU => 0x03, // F2 -> shrx
+        _ => 0x02,            // F3 -> sarx
+    };
+    out.extend_from_slice(&[
+        0xC4,
+        r_bit | 0x40 | b_bit | 0x02,
+        w_bit | vvvv | pp,
+        0xF7,
+        0xC0 | ((dst & 7) << 3) | (val & 7),
+    ]);
+}
+
+/// Shared out-of-line `x86_64` bulk `u8x1` copy helper stub (32B SSE2 baseline or 64B/32B `AVX2`
+/// with `vzeroupper` when `use_avx2` is statically enabled).
+///
+/// Self-contained: handles 0-trips (`CF=1`), normal non-overlapping vector + 8B + 1B copy
 /// (`CF=0, rax=limit`), same-slot forward-overlapping 1B copy (`CF=0, rax=limit`), and exact
 /// `Tier 0` traps, allowing callers to omit the scalar loop. A trapping copy first writes the same
 /// prefix the scalar loop would, then raises `71` (OOB) or `70` (`LoopBound`), because library
@@ -3798,7 +4577,7 @@ fn patch_rel8(out: &mut [u8], disp_pos: usize, target_pos: usize) -> Result<(), 
 ///   `r11 = src_len`, `rax = bound_hi` (`u64::MAX` when unbounded), `[rsp + 8] = dst_base_ptr`,
 ///   `[rsp + 16] = dst_len`.
 /// - Returns: `CF = 0, rax = limit` if copy completed; `CF = 1` if 0 trips (`i_init >= limit`).
-fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
+fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>, use_avx2: bool) -> Result<(), AotError> {
     // 1. i_init >= limit -> 0 trips, return CF=1 immediately.
     out.extend_from_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
     out.extend_from_slice(&[0x7C, 0x02]); // jl +2 (has_trips)
@@ -3858,65 +4637,147 @@ fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     let no_overlap_patch = out.len() - 1;
     out.extend_from_slice(&[0x4C, 0x8D, 0x1C, 0x0E]); // lea r11, [rsi + rcx]
     out.extend_from_slice(&[0x49, 0x39, 0xFB]); // cmp r11, rdi
-    out.extend_from_slice(&[0x77, 0x00]); // ja loop1 (forward overlap -> byte-by-byte)
-    let overlap_to_loop1_patch = out.len() - 1;
+    let overlap_to_loop1_patch = emit_jump32(out, &[0x0F, 0x87]); // ja loop1 (forward overlap)
     let fast_copy_pos = out.len();
     patch_rel8(out, no_overlap_patch, fast_copy_pos)?;
 
-    // 8. 32-byte unrolled SSE2 copy loop (`xmm0`/`xmm1` are reserved scratch registers).
+    // 8. Vector copy loop (`ymm0`/`ymm1` 64B/32B AVX2 + `vzeroupper`, or `xmm0`/`xmm1` 32B SSE2).
+    //    `rcx < 32` skips both the vector loop and `vzeroupper`, going straight to loop-free short copy.
     out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
-    out.extend_from_slice(&[0x72, 0x00]); // jb skip32
+    out.extend_from_slice(&[0x72, 0x00]); // jb short_copy
     let skip32_patch = out.len() - 1;
-    let loop32_pos = out.len();
-    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
-    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x4E, 0x10]); // movdqu xmm1, [rsi + 16]
-    out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x07]); // movdqu [rdi], xmm0
-    out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x4F, 0x10]); // movdqu [rdi + 16], xmm1
-    out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
-    out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
-    out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
-    out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
-    out.extend_from_slice(&[0x73, 0x00]); // jae loop32
-    let back32_patch = out.len() - 1;
-    patch_rel8(out, back32_patch, loop32_pos)?;
+    if use_avx2 {
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 64]); // cmp rcx, 64
+        out.extend_from_slice(&[0x72, 0x00]); // jb tail32
+        let skip64_patch = out.len() - 1;
+        let loop64_pos = out.len();
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x06]); // vmovdqu ymm0, [rsi]
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x4E, 0x20]); // vmovdqu ymm1, [rsi + 32]
+        out.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x07]); // vmovdqu [rdi], ymm0
+        out.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x4F, 0x20]); // vmovdqu [rdi + 32], ymm1
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 64]); // add rsi, 64
+        out.extend_from_slice(&[0x48, 0x83, 0xC7, 64]); // add rdi, 64
+        out.extend_from_slice(&[0x48, 0x83, 0xE9, 64]); // sub rcx, 64
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 64]); // cmp rcx, 64
+        out.extend_from_slice(&[0x73, 0x00]); // jae loop64
+        let back64_patch = out.len() - 1;
+        patch_rel8(out, back64_patch, loop64_pos)?;
+        let tail32_pos = out.len();
+        patch_rel8(out, skip64_patch, tail32_pos)?;
+
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+        out.extend_from_slice(&[0x72, 0x00]); // jb after_tail32
+        let skip_tail32_patch = out.len() - 1;
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x06]); // vmovdqu ymm0, [rsi]
+        out.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x07]); // vmovdqu [rdi], ymm0
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
+        let after_tail32_pos = out.len();
+        patch_rel8(out, skip_tail32_patch, after_tail32_pos)?;
+        emit_vzeroupper(out);
+    } else {
+        let loop32_pos = out.len();
+        out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
+        out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x4E, 0x10]); // movdqu xmm1, [rsi + 16]
+        out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x07]); // movdqu [rdi], xmm0
+        out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x4F, 0x10]); // movdqu [rdi + 16], xmm1
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+        out.extend_from_slice(&[0x73, 0x00]); // jae loop32
+        let back32_patch = out.len() - 1;
+        patch_rel8(out, back32_patch, loop32_pos)?;
+    }
     let skip32_pos = out.len();
     patch_rel8(out, skip32_patch, skip32_pos)?;
 
-    // 9. 8-byte word copy loop.
-    out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
-    out.extend_from_slice(&[0x72, 0x00]); // jb skip8
-    let skip8_patch = out.len() - 1;
-    let loop8_pos = out.len();
-    out.extend_from_slice(&[0x4C, 0x8B, 0x1E]); // mov r11, [rsi]
-    out.extend_from_slice(&[0x4C, 0x89, 0x1F]); // mov [rdi], r11
-    out.extend_from_slice(&[0x48, 0x83, 0xC6, 8]); // add rsi, 8
-    out.extend_from_slice(&[0x48, 0x83, 0xC7, 8]); // add rdi, 8
-    out.extend_from_slice(&[0x48, 0x83, 0xE9, 8]); // sub rcx, 8
-    out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
-    out.extend_from_slice(&[0x73, 0x00]); // jae loop8
-    let back8_patch = out.len() - 1;
-    patch_rel8(out, back8_patch, loop8_pos)?;
-    let skip8_pos = out.len();
-    patch_rel8(out, skip8_patch, skip8_pos)?;
+    // 9. Loop-free short copy for `0 <= rcx < 32` (never touches `ymm` or `vzeroupper`;
+    //    loads both overlapping endpoints before storing so backward overlap is also exact).
+    let mut done_patches = [0usize; 5];
+    let mut dp_len = 0usize;
 
-    // 10. 1-byte tail / forward-overlap loop.
+    // 16..=31 bytes: 2x SSE2 16B unaligned load -> 2x store.
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 16]); // cmp rcx, 16
+    out.extend_from_slice(&[0x72, 0x00]); // jb lt16
+    let lt16_patch = out.len() - 1;
+    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
+    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x4C, 0x0E, 0xF0]); // movdqu xmm1, [rsi + rcx - 16]
+    out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x07]); // movdqu [rdi], xmm0
+    out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x4C, 0x0F, 0xF0]); // movdqu [rdi + rcx - 16], xmm1
+    out.extend_from_slice(&[0xEB, 0x00]); // jmp done
+    if let Some(s) = done_patches.get_mut(dp_len) {
+        *s = out.len() - 1;
+        dp_len += 1;
+    }
+
+    // 8..=15 bytes: 2x 8B load -> 2x store.
+    let lt16_pos = out.len();
+    patch_rel8(out, lt16_patch, lt16_pos)?;
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
+    out.extend_from_slice(&[0x72, 0x00]); // jb lt8
+    let lt8_patch = out.len() - 1;
+    out.extend_from_slice(&[0x4C, 0x8B, 0x1E]); // mov r11, [rsi]
+    out.extend_from_slice(&[0x48, 0x8B, 0x54, 0x0E, 0xF8]); // mov rdx, [rsi + rcx - 8]
+    out.extend_from_slice(&[0x4C, 0x89, 0x1F]); // mov [rdi], r11
+    out.extend_from_slice(&[0x48, 0x89, 0x54, 0x0F, 0xF8]); // mov [rdi + rcx - 8], rdx
+    out.extend_from_slice(&[0xEB, 0x00]); // jmp done
+    if let Some(s) = done_patches.get_mut(dp_len) {
+        *s = out.len() - 1;
+        dp_len += 1;
+    }
+
+    // 4..=7 bytes: 2x 4B load -> 2x store.
+    let lt8_pos = out.len();
+    patch_rel8(out, lt8_patch, lt8_pos)?;
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 4]); // cmp rcx, 4
+    out.extend_from_slice(&[0x72, 0x00]); // jb lt4
+    let lt4_patch = out.len() - 1;
+    out.extend_from_slice(&[0x44, 0x8B, 0x1E]); // mov r11d, [rsi]
+    out.extend_from_slice(&[0x8B, 0x54, 0x0E, 0xFC]); // mov edx, [rsi + rcx - 4]
+    out.extend_from_slice(&[0x44, 0x89, 0x1F]); // mov [rdi], r11d
+    out.extend_from_slice(&[0x89, 0x54, 0x0F, 0xFC]); // mov [rdi + rcx - 4], edx
+    out.extend_from_slice(&[0xEB, 0x00]); // jmp done
+    if let Some(s) = done_patches.get_mut(dp_len) {
+        *s = out.len() - 1;
+        dp_len += 1;
+    }
+
+    // 2..=3 bytes: 2x 2B load -> 2x store.
+    let lt4_pos = out.len();
+    patch_rel8(out, lt4_patch, lt4_pos)?;
+    out.extend_from_slice(&[0x48, 0x83, 0xF9, 2]); // cmp rcx, 2
+    out.extend_from_slice(&[0x72, 0x00]); // jb lt2
+    let lt2_patch = out.len() - 1;
+    out.extend_from_slice(&[0x44, 0x0F, 0xB7, 0x1E]); // movzx r11d, word ptr [rsi]
+    out.extend_from_slice(&[0x0F, 0xB7, 0x54, 0x0E, 0xFE]); // movzx edx, word ptr [rsi + rcx - 2]
+    out.extend_from_slice(&[0x66, 0x44, 0x89, 0x1F]); // mov word ptr [rdi], r11w
+    out.extend_from_slice(&[0x66, 0x89, 0x54, 0x0F, 0xFE]); // mov word ptr [rdi + rcx - 2], dx
+    out.extend_from_slice(&[0xEB, 0x00]); // jmp done
+    if let Some(s) = done_patches.get_mut(dp_len) {
+        *s = out.len() - 1;
+        dp_len += 1;
+    }
+
+    // 0..=1 bytes.
+    let lt2_pos = out.len();
+    patch_rel8(out, lt2_patch, lt2_pos)?;
     out.extend_from_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
     out.extend_from_slice(&[0x74, 0x00]); // jz done
-    let skip1_patch = out.len() - 1;
-    let loop1_pos = out.len();
-    patch_rel8(out, overlap_to_loop1_patch, loop1_pos)?;
+    if let Some(s) = done_patches.get_mut(dp_len) {
+        *s = out.len() - 1;
+        dp_len += 1;
+    }
     out.extend_from_slice(&[0x44, 0x0F, 0xB6, 0x1E]); // movzx r11d, byte ptr [rsi]
     out.extend_from_slice(&[0x44, 0x88, 0x1F]); // mov byte ptr [rdi], r11b
-    out.extend_from_slice(&[0x48, 0xFF, 0xC6]); // inc rsi
-    out.extend_from_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
-    out.extend_from_slice(&[0x48, 0xFF, 0xC9]); // dec rcx
-    out.extend_from_slice(&[0x75, 0x00]); // jnz loop1
-    let back1_patch = out.len() - 1;
-    patch_rel8(out, back1_patch, loop1_pos)?;
-    let done_pos = out.len();
-    patch_rel8(out, skip1_patch, done_pos)?;
 
-    // 11. Raise the pending trap now that the prefix is written.
+    // 10. Pending trap check & return (placed before cold forward-overlap `loop1` so all `done`
+    //     jumps stay compact `rel8`).
+    let done_pos = out.len();
+    for &p in done_patches.iter().take(dp_len) {
+        patch_rel8(out, p, done_pos)?;
+    }
     out.extend_from_slice(&[0x45, 0x84, 0xD2]); // test r10b, r10b
     out.extend_from_slice(&[0x75, 0x02]); // jnz trap
     out.extend_from_slice(&[0xF8, 0xC3]); // clc; ret (success: CF=0, rax=limit)
@@ -3927,15 +4788,33 @@ fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     let trap70_pos = out.len();
     patch_rel8(out, trap70_patch, trap70_pos)?;
     emit_sys_exit(out, AOT_EXIT_CONTRACT_FAILED as u32);
+
+    // 11. Cold 1-byte forward-overlap loop (`dst > src && src + rcx > dst` guarantees `rcx >= 1`).
+    let loop1_pos = out.len();
+    patch_rel32(out, overlap_to_loop1_patch, loop1_pos)?;
+    out.extend_from_slice(&[0x44, 0x0F, 0xB6, 0x1E]); // movzx r11d, byte ptr [rsi]
+    out.extend_from_slice(&[0x44, 0x88, 0x1F]); // mov byte ptr [rdi], r11b
+    out.extend_from_slice(&[0x48, 0xFF, 0xC6]); // inc rsi
+    out.extend_from_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+    out.extend_from_slice(&[0x48, 0xFF, 0xC9]); // dec rcx
+    out.extend_from_slice(&[0x75, 0x00]); // jnz loop1
+    let back1_patch = out.len() - 1;
+    patch_rel8(out, back1_patch, loop1_pos)?;
+    out.extend_from_slice(&[0xEB, 0x00]); // jmp done
+    let overlap_done_patch = out.len() - 1;
+    patch_rel8(out, overlap_done_patch, done_pos)?;
     Ok(())
 }
 
-/// Shared out-of-line `x86_64` 8B/1B bulk `u8x1` equality helper stub (`RuntimeStubKind::BulkEqU8`).
+/// Shared out-of-line `x86_64` bulk `u8x1` equality helper stub (`RuntimeStubKind::BulkEq*`).
+///
+/// Uses 8B/1B portable compare by default, or adds a 32-byte `AVX2` (`vmovdqu`/`vpcmpeqb`/
+/// `vpmovmskb` + `vzeroupper` at every exit) main loop when `use_avx2` is statically enabled.
 ///
 /// Same input convention as [`emit_sc_bulk_copy_u8_stub`].
 /// - Returns: `CF=0, ZF=1, rax=limit` if all bytes equal; `CF=0, ZF=0, rax=chunk_start` on mismatch;
 ///   `CF=1` on guard/0-trip fallback (caller leaves `local[i]` untouched and enters scalar loop).
-fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
+fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>, use_avx2: bool) -> Result<(), AotError> {
     let mut fail_patches: Vec<usize> = Vec::new();
     let mut mismatch_patches: Vec<usize> = Vec::new();
     let emit_jcc8 = |buf: &mut Vec<u8>, cc: u8, list: &mut Vec<usize>| {
@@ -3989,6 +4868,34 @@ fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     out.extend_from_slice(&[0x48, 0x87, 0xFA]); // xchg rdi, rdx (rdx = i_init, rdi = b_start)
     out.extend_from_slice(&[0x48, 0x03, 0x7C, 0x24, 0x08]); // add rdi, [rsp + 8] (ptr_b)
 
+    // 5b. Optional 32-byte AVX2 compare loop (`vzeroupper` emitted on both completion and mismatch).
+    let avx_mismatch_patch = if use_avx2 {
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+        out.extend_from_slice(&[0x72, 0x00]); // jb skip32
+        let skip32_patch = out.len() - 1;
+        let loop32_pos = out.len();
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x06]); // vmovdqu ymm0, [rsi]
+        out.extend_from_slice(&[0xC5, 0xFD, 0x74, 0x07]); // vpcmpeqb ymm0, ymm0, [rdi]
+        emit_avx2_vpmovmskb_r11(out, 0, true); // vpmovmskb r11d, ymm0
+        out.extend_from_slice(&[0x41, 0x83, 0xFB, 0xFF]); // cmp r11d, -1
+        out.extend_from_slice(&[0x75, 0x00]); // jne mismatch_avx
+        let mismatch_avx_p = out.len() - 1;
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC2, 32]); // add rdx, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+        out.extend_from_slice(&[0x73, 0x00]); // jae loop32
+        let back32_patch = out.len() - 1;
+        patch_rel8(out, back32_patch, loop32_pos)?;
+        emit_vzeroupper(out);
+        let skip32_pos = out.len();
+        patch_rel8(out, skip32_patch, skip32_pos)?;
+        Some(mismatch_avx_p)
+    } else {
+        None
+    };
+
     // 6. 8-byte word compare loop.
     out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
     out.extend_from_slice(&[0x72, 0x00]); // jb skip8
@@ -4029,7 +4936,17 @@ fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     // All equal: CF=0, ZF=1, rax=limit.
     out.extend_from_slice(&[0x45, 0x31, 0xDB, 0xC3]); // xor r11d, r11d; ret
 
-    // Mismatch: CF=0, ZF=0, rax=rdx (chunk start).
+    // AVX2 mismatch exit: resolve exact first differing byte and clear upper YMM before returning.
+    if let Some(p) = avx_mismatch_patch {
+        let mismatch_avx_pos = out.len();
+        patch_rel8(out, p, mismatch_avx_pos)?;
+        out.extend_from_slice(&[0x41, 0xF7, 0xD3]); // not r11d
+        out.extend_from_slice(&[0x45, 0x0F, 0xBC, 0xDB]); // bsf r11d, r11d
+        out.extend_from_slice(&[0x4C, 0x01, 0xDA]); // add rdx, r11
+        emit_vzeroupper(out);
+    }
+
+    // Mismatch: CF=0, ZF=0, rax=rdx (chunk start or exact byte index).
     let mismatch_pos = out.len();
     for p in mismatch_patches {
         patch_rel8(out, p, mismatch_pos)?;
@@ -4082,6 +4999,575 @@ fn emit_sc_bulk_const_reg_wrapper(out: &mut Vec<u8>, core_off: usize) -> Result<
     Ok(())
 }
 
+/// Below this many remaining iterations a scan stays in the scalar loop: the call and its
+/// vector setup would cost more than they save.
+pub(crate) const BULK_SCAN_MIN_TRIPS: u8 = 16;
+
+/// `SSE2` register-register instruction `66 [REX] 0F op /r` (`dst` in `ModRM.reg`).
+fn emit_sse2_rr(out: &mut Vec<u8>, op: u8, dst: u8, src: u8) {
+    out.push(0x66);
+    if dst >= 8 || src >= 8 {
+        out.push(0x40 | ((dst >> 3) << 2) | (src >> 3));
+    }
+    out.extend_from_slice(&[0x0F, op, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+/// `movdqu` between `xmm` and `[rsp + disp]` (`op` `0x6F` loads, `0x7F` stores).
+fn emit_movdqu_rsp(out: &mut Vec<u8>, op: u8, xmm: u8, disp: u32) {
+    out.push(0xF3);
+    if xmm >= 8 {
+        out.push(0x44);
+    }
+    out.extend_from_slice(&[0x0F, op, 0x84 | ((xmm & 7) << 3), 0x24]);
+    out.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// Emits a `rel32` jump (`opcode` is `E9` or `0F 8x`) and returns the displacement position.
+fn emit_jump32(out: &mut Vec<u8>, opcode: &[u8]) -> usize {
+    out.extend_from_slice(opcode);
+    out.extend_from_slice(&[0; 4]);
+    out.len() - 4
+}
+
+#[inline]
+const fn bulk_scan_stub_xmm_count(tests: u8) -> u8 {
+    if tests == 1 {
+        5
+    } else {
+        4 + 2 * tests
+    }
+}
+
+/// Shared out-of-line `x86_64` byte scan stub, specialised by test count (`SSE2` 16B portable or
+/// `AVX2` 32B main loop when `n_cap >= 32` + zero-`vzeroupper` `SSE2` 16B path when `n_cap < 32`).
+///
+/// Zero XMM stack spills on Linux (`SysV` ABI) for `tests <= 4`; callers save only live `f64` XMMs
+/// intersecting this stub's registers. On `Win64`, preserves non-volatile `xmm6..` touched by the
+/// stub (`0` saved for `tests == 1`).
+///
+/// - Inputs: `rdi = i_init`, `rcx = limit`, `rsi = base`, `r10 = src_ptr`, `r11 = src_len`,
+///   `rax = bound_hi` (`u64::MAX` when unbounded), `rdx` = `lo` bytes (bits `8t`) and `span`
+///   bytes (bits `32 + 8t`) of each test `t`.
+/// - Returns `rax` = new `i`. Clobbers `rcx`, `rdx`, `rsi`, `r10`, `r11`, `xmm0..xmm(count-1)`
+///   (preserving `xmm6..` on `Win64`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "emits zero-spill SSE2 16B scanner and >=32B AVX2 scanner with zero-vzeroupper <32B path"
+)]
+fn emit_sc_bulk_scan_u8_stub(out: &mut Vec<u8>, tests: u8, use_avx2: bool) -> Result<(), AotError> {
+    const DATA: u8 = 0;
+    const TMP: u8 = 1;
+    const ACC: u8 = 2;
+    const HIT: u8 = 3;
+    let first_lo: u8 = if tests == 1 { 3 } else { 4 };
+    let first_span: u8 = first_lo + tests;
+    let total_xmms = bulk_scan_stub_xmm_count(tests);
+    let win64_saved: u32 = if is_win64_target() {
+        u32::from(total_xmms.saturating_sub(6))
+    } else {
+        0
+    };
+    let mut keep_patches = Vec::new();
+
+    out.extend_from_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x8D])); // jge keep
+    out.extend_from_slice(&[0x48, 0x29, 0xF9]); // sub rcx, rdi (trips)
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x80])); // jo keep
+    out.extend_from_slice(&[0x48, 0x01, 0xFE]); // add rsi, rdi (start)
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x80])); // jo keep
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x88])); // js keep
+    out.extend_from_slice(&[0x49, 0x83, 0xFB, 16]); // cmp r11, 16
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x82])); // jb keep
+    out.extend_from_slice(&[0x4C, 0x39, 0xDE]); // cmp rsi, r11
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x83])); // jae keep
+
+    // Compute `rsi = cursor`, `r10 = src_end`, `r11 = n_cap`, `rcx = no_match_result`
+    // BEFORE touching any XMM/YMM register (`rdx` still carries packed `lo`/`span`).
+    // Note `n_cap <= bytes_left <= src_len`, so `n_cap >= 32` guarantees `src_len >= 32`.
+    // When `bytes_left < 16` (`src_len - pos < 16`), fall back to scalar so we never read
+    // past `src_end` and trap `71`/`70` remain bit-exact with Tier 0.
+    out.extend_from_slice(&[0x4C, 0x01, 0xD6]); // add rsi, r10 (cursor)
+    out.extend_from_slice(&[0x4F, 0x8D, 0x14, 0x1A]); // lea r10, [r10 + r11] (src_end)
+    out.extend_from_slice(&[0x4D, 0x89, 0xD3]); // mov r11, r10
+    out.extend_from_slice(&[0x49, 0x29, 0xF3]); // sub r11, rsi (bytes_left)
+    out.extend_from_slice(&[0x49, 0x83, 0xFB, 16]); // cmp r11, 16
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x82])); // jb keep
+    out.extend_from_slice(&[0x49, 0x39, 0xC3]); // cmp r11, rax
+    out.extend_from_slice(&[0x4C, 0x0F, 0x47, 0xD8]); // cmova r11, rax (bound_hi)
+    out.extend_from_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx
+    out.extend_from_slice(&[0x4C, 0x0F, 0x47, 0xD9]); // cmova r11, rcx (n_cap)
+    out.extend_from_slice(&[0x4D, 0x85, 0xDB]); // test r11, r11
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x84])); // jz keep (bound_hi == 0)
+    out.extend_from_slice(&[0x48, 0x8D, 0x04, 0x0F]); // lea rax, [rdi + rcx]
+    out.extend_from_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx
+    out.extend_from_slice(&[0x48, 0x0F, 0x45, 0xC7]); // cmovne rax, rdi
+    out.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax (no_match_result)
+
+    if win64_saved > 0 {
+        out.extend_from_slice(&[0x48, 0x81, 0xEC]); // sub rsp, imm32
+        out.extend_from_slice(&(16 * win64_saved).to_le_bytes());
+        for (xmm, slot) in (6u8..).zip(0..win64_saved) {
+            emit_movdqu_rsp(out, 0x7F, xmm, 16 * slot);
+        }
+    }
+
+    let mut epilogue_patches: Vec<usize> = Vec::new();
+    let mut nomatch_patches: Vec<usize> = Vec::new();
+
+    // Always broadcast `lo` and `span` into legacy SSE2 XMM registers FIRST (0 `ymm`, 0 `vzeroupper`).
+    // Short HTTP/JSON matches in the first 16 bytes return straight from SSE2 without touching `ymm`
+    // or triggering AVX2 turbo downclocking / `vzeroupper` overhead.
+    for first in [first_lo, first_span] {
+        out.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xCA]); // movd xmm1, edx
+        emit_sse2_rr(out, 0x60, TMP, TMP); // punpcklbw
+        emit_sse2_rr(out, 0x61, TMP, TMP); // punpcklwd: dword t = byte t x4
+        for t in 0..tests {
+            emit_sse2_rr(out, 0x70, first + t, TMP); // pshufd
+            out.push(t * 0x55);
+        }
+        out.extend_from_slice(&[0x48, 0xC1, 0xEA, 32]); // shr rdx, 32
+    }
+
+    // `mask` bit `j` of r11d is set when chunk byte `j` satisfies any test.
+    let emit_match_mask = |buf: &mut Vec<u8>| {
+        for t in 0..tests {
+            let dst = if t == 0 { ACC } else { HIT };
+            emit_sse2_rr(buf, 0x6F, TMP, DATA); // movdqa
+            emit_sse2_rr(buf, 0xF8, TMP, first_lo + t); // psubb (byte - lo)
+            emit_sse2_rr(buf, 0x6F, dst, TMP);
+            emit_sse2_rr(buf, 0xDA, dst, first_span + t); // pminub
+            emit_sse2_rr(buf, 0x74, dst, TMP); // pcmpeqb: (byte - lo) <=u span
+            if t != 0 {
+                emit_sse2_rr(buf, 0xEB, ACC, HIT); // por
+            }
+        }
+        emit_sse2_rr(buf, 0xD7, REG_R11, ACC); // pmovmskb r11d
+    };
+
+    // Unified First-16B Pure SSE2 Fast Probe (`bytes_left >= 16` guaranteed, `n_cap >= 1`):
+    // - `n_cap >= 16` & hit in `[0..16)`: straight-line `bsf` + `ret` (0 `ymm`, 0 `vzeroupper`).
+    // - `1 <= n_cap <= 15`: mask with `(1 << n_cap) - 1`, `bsf` + `ret` (0 `ymm`, 0 `vzeroupper`).
+    out.extend_from_slice(&[0x4C, 0x89, 0xDA]); // mov rdx, r11 (n_cap >= 1)
+    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
+    emit_match_mask(out); // 16-bit mask -> r11d
+    out.extend_from_slice(&[0x48, 0x83, 0xFA, 16]); // cmp rdx, 16
+    let probe_short_patch = emit_jump32(out, &[0x0F, 0x82]); // jb probe_short (1..=15)
+
+    out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+    out.extend_from_slice(&[0x74, 0x00]); // jz probe16_miss
+    let probe16_miss_patch = out.len() - 1;
+    out.extend_from_slice(&[0x45, 0x0F, 0xBC, 0xDB]); // bsf r11d, r11d
+    out.extend_from_slice(&[0x4A, 0x8D, 0x04, 0x1F]); // lea rax, [rdi + r11]
+    if win64_saved == 0 {
+        out.push(0xC3); // ret
+    } else {
+        epilogue_patches.push(emit_jump32(out, &[0xE9]));
+    }
+
+    // First 16 bytes did not match. Advance by 16; if `n_cap == 16`, finish with `no_match_result`.
+    let probe16_miss_pos = out.len();
+    patch_rel8(out, probe16_miss_patch, probe16_miss_pos)?;
+    out.extend_from_slice(&[0x48, 0x83, 0xFA, 16]); // cmp rdx, 16
+    nomatch_patches.push(emit_jump32(out, &[0x0F, 0x84])); // je nomatch
+    out.extend_from_slice(&[0x48, 0x83, 0xC6, 16]); // add rsi, 16
+    out.extend_from_slice(&[0xB8, 0x10, 0x00, 0x00, 0x00]); // mov eax, 16 (k = 16)
+
+    // Optional AVX2 32B continuation: entered ONLY after the first 16 bytes missed AND
+    // `remaining = n_cap - 16 >= 32` (`n_cap >= 48`, so `src_len >= 48 >= 32` guaranteed).
+    // Promotes already-broadcast `xmm(first+t)` -> `ymm(first+t)` with 1 `vpbroadcastb` each.
+    let sse2_cont_patch = if use_avx2 {
+        out.extend_from_slice(&[0x48, 0x83, 0xFA, 48]); // cmp rdx, 48
+        let jb_sse2_cont = emit_jump32(out, &[0x0F, 0x82]); // jb sse2_cont
+
+        for first in [first_lo, first_span] {
+            for t in 0..tests {
+                emit_avx2_vpbroadcastb_ymm_xmm(out, first + t, first + t);
+            }
+        }
+        out.extend_from_slice(&[0x49, 0x83, 0xEA, 32]); // sub r10, 32 (last32)
+
+        let emit_avx2_match_mask = |buf: &mut Vec<u8>| {
+            for t in 0..tests {
+                let dst = if t == 0 { ACC } else { HIT };
+                emit_avx2_rrr(buf, 0xF8, TMP, DATA, first_lo + t, true); // vpsubb
+                emit_avx2_rrr(buf, 0xDA, dst, TMP, first_span + t, true); // vpminub
+                emit_avx2_rrr(buf, 0x74, dst, dst, TMP, true); // vpcmpeqb
+                if t != 0 {
+                    emit_avx2_rrr(buf, 0xEB, ACC, ACC, HIT, true); // vpor
+                }
+            }
+            emit_avx2_vpmovmskb_r11(buf, ACC, true); // vpmovmskb r11d, ymm2
+        };
+
+        let loop32_pos = out.len();
+        out.extend_from_slice(&[0x4C, 0x39, 0xD6]); // cmp rsi, r10
+        let tail32_patch = emit_jump32(out, &[0x0F, 0x87]); // ja tail32
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x06]); // vmovdqu ymm0, [rsi]
+        emit_avx2_match_mask(out);
+        out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+        let mut avx_found = vec![emit_jump32(out, &[0x0F, 0x85])]; // jnz found32
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC0, 32]); // add rax, 32
+        out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        let again32_patch = emit_jump32(out, &[0x0F, 0x82]); // jb loop32
+        patch_rel32(out, again32_patch, loop32_pos)?;
+        let mut avx_nomatch = vec![emit_jump32(out, &[0xE9])];
+
+        let tail32_pos = out.len();
+        patch_rel32(out, tail32_patch, tail32_pos)?;
+        out.extend_from_slice(&[0xC4, 0xC1, 0x7E, 0x6F, 0x02]); // vmovdqu ymm0, [r10]
+        emit_avx2_match_mask(out);
+        out.push(0x51); // push rcx
+        out.extend_from_slice(&[0x89, 0xF1]); // mov ecx, esi
+        out.extend_from_slice(&[0x44, 0x29, 0xD1]); // sub ecx, r10d (1..=31)
+        out.extend_from_slice(&[0x41, 0xD3, 0xEB]); // shr r11d, cl
+        out.push(0x59); // pop rcx
+        out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+        avx_nomatch.push(emit_jump32(out, &[0x0F, 0x84])); // jz nomatch32
+
+        let found32_pos = out.len();
+        for p in avx_found.drain(..) {
+            patch_rel32(out, p, found32_pos)?;
+        }
+        out.extend_from_slice(&[0x45, 0x0F, 0xBC, 0xDB]); // bsf r11d, r11d
+        out.extend_from_slice(&[0x4C, 0x01, 0xD8]); // add rax, r11
+        out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        avx_nomatch.push(emit_jump32(out, &[0x0F, 0x83])); // jae nomatch32
+        out.extend_from_slice(&[0x48, 0x01, 0xF8]); // add rax, rdi
+        let done32_patch = emit_jump32(out, &[0xE9]);
+
+        let nomatch32_pos = out.len();
+        for p in avx_nomatch {
+            patch_rel32(out, p, nomatch32_pos)?;
+        }
+        out.extend_from_slice(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+
+        let done32_pos = out.len();
+        patch_rel32(out, done32_patch, done32_pos)?;
+        emit_vzeroupper(out);
+        if win64_saved == 0 {
+            out.push(0xC3); // ret
+        } else {
+            epilogue_patches.push(emit_jump32(out, &[0xE9]));
+        }
+        Some(jb_sse2_cont)
+    } else {
+        None
+    };
+
+    // Pure legacy SSE2 16B continuation (`!use_avx2` or `17 <= n_cap <= 47` — zero `ymm`/`vzeroupper`).
+    if let Some(p) = sse2_cont_patch {
+        let sse2_cont_pos = out.len();
+        patch_rel32(out, p, sse2_cont_pos)?;
+    }
+    out.extend_from_slice(&[0x49, 0x83, 0xEA, 16]); // sub r10, 16 (last16)
+
+    let loop_pos = out.len();
+    out.extend_from_slice(&[0x4C, 0x39, 0xD6]); // cmp rsi, r10
+    let tail_patch = emit_jump32(out, &[0x0F, 0x87]); // ja tail
+    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
+    emit_match_mask(out);
+    out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+    let found_patch = emit_jump32(out, &[0x0F, 0x85]); // jnz found
+    out.extend_from_slice(&[0x48, 0x83, 0xC6, 16]); // add rsi, 16
+    out.extend_from_slice(&[0x48, 0x83, 0xC0, 16]); // add rax, 16
+    out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+    let again_patch = emit_jump32(out, &[0x0F, 0x82]); // jb loop
+    patch_rel32(out, again_patch, loop_pos)?;
+    nomatch_patches.push(emit_jump32(out, &[0xE9]));
+
+    let tail_pos = out.len();
+    patch_rel32(out, tail_patch, tail_pos)?;
+    out.extend_from_slice(&[0xF3, 0x41, 0x0F, 0x6F, 0x02]); // movdqu xmm0, [r10]
+    emit_match_mask(out);
+    out.push(0x51); // push rcx
+    out.extend_from_slice(&[0x89, 0xF1]); // mov ecx, esi
+    out.extend_from_slice(&[0x44, 0x29, 0xD1]); // sub ecx, r10d (1..=15)
+    out.extend_from_slice(&[0x41, 0xD3, 0xEB]); // shr r11d, cl
+    out.push(0x59); // pop rcx
+    out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+    nomatch_patches.push(emit_jump32(out, &[0x0F, 0x84])); // jz nomatch
+
+    let found_pos = out.len();
+    patch_rel32(out, found_patch, found_pos)?;
+    out.extend_from_slice(&[0x45, 0x0F, 0xBC, 0xDB]); // bsf r11d, r11d
+    out.extend_from_slice(&[0x4C, 0x01, 0xD8]); // add rax, r11
+    out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+    nomatch_patches.push(emit_jump32(out, &[0x0F, 0x83])); // jae nomatch
+    out.extend_from_slice(&[0x48, 0x01, 0xF8]); // add rax, rdi
+    if win64_saved == 0 {
+        out.push(0xC3); // ret
+    } else {
+        epilogue_patches.push(emit_jump32(out, &[0xE9]));
+    }
+
+    // Masked 1..=15 byte SSE2 finish (`r11d` already holds the 16-bit probe mask, `rdx` = `n_cap`).
+    let probe_short_pos = out.len();
+    patch_rel32(out, probe_short_patch, probe_short_pos)?;
+    out.extend_from_slice(&[0x49, 0x89, 0xCA]); // mov r10, rcx (save no_match_result)
+    out.extend_from_slice(&[0x89, 0xD1]); // mov ecx, edx (n_cap in 1..=15)
+    out.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    out.extend_from_slice(&[0xD3, 0xE0]); // shl eax, cl
+    out.extend_from_slice(&[0xFF, 0xC8]); // dec eax ((1 << n_cap) - 1)
+    out.extend_from_slice(&[0x41, 0x21, 0xC3]); // and r11d, eax
+    out.extend_from_slice(&[0x74, 0x00]); // jz short_nomatch
+    let short_nomatch_patch = out.len() - 1;
+    out.extend_from_slice(&[0x45, 0x0F, 0xBC, 0xDB]); // bsf r11d, r11d
+    out.extend_from_slice(&[0x4A, 0x8D, 0x04, 0x1F]); // lea rax, [rdi + r11]
+    if win64_saved == 0 {
+        out.push(0xC3); // ret
+    } else {
+        epilogue_patches.push(emit_jump32(out, &[0xE9]));
+    }
+    let short_nomatch_pos = out.len();
+    patch_rel8(out, short_nomatch_patch, short_nomatch_pos)?;
+    out.extend_from_slice(&[0x4C, 0x89, 0xD0]); // mov rax, r10
+    if win64_saved == 0 {
+        out.push(0xC3); // ret
+    } else {
+        epilogue_patches.push(emit_jump32(out, &[0xE9]));
+    }
+
+    let nomatch_pos = out.len();
+    for p in nomatch_patches {
+        patch_rel32(out, p, nomatch_pos)?;
+    }
+    out.extend_from_slice(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+
+    let epilogue_pos = out.len();
+    for p in epilogue_patches {
+        patch_rel32(out, p, epilogue_pos)?;
+    }
+    if win64_saved > 0 {
+        for (xmm, slot) in (6u8..).zip(0..win64_saved) {
+            emit_movdqu_rsp(out, 0x6F, xmm, 16 * slot);
+        }
+        out.extend_from_slice(&[0x48, 0x81, 0xC4]); // add rsp, imm32
+        out.extend_from_slice(&(16 * win64_saved).to_le_bytes());
+    }
+    out.push(0xC3);
+
+    let keep_pos = out.len();
+    for p in keep_patches {
+        patch_rel32(out, p, keep_pos)?;
+    }
+    out.extend_from_slice(&[0x48, 0x89, 0xF8, 0xC3]); // mov rax, rdi; ret
+    Ok(())
+}
+
+/// Emits the call to the shared byte scan in front of a scalar scan `Loop`. Clobbers only `rax`
+/// and `r11`; short segments skip the call altogether.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "x86_64 bulk scan emitter needs code buffer, tables, homes, patches and the kernel"
+)]
+fn emit_sc_bulk_scan_u8(
+    out: &mut Vec<u8>,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    tables: &AotDispatchTables,
+    spill_base_slot: u32,
+    patches: &mut AotPatchLists,
+    info: BulkU8LoopInfo,
+    src: BulkByteSrc,
+    base: BulkLoopVal,
+    tests: &[BulkScanTest],
+    live_xmm_mask: u16,
+) -> Result<(), AotError> {
+    let count = u8::try_from(tests.len()).unwrap_or(u8::MAX);
+    let kind = match count {
+        1 => RuntimeStubKind::BulkScanU8x1,
+        2 => RuntimeStubKind::BulkScanU8x2,
+        3 => RuntimeStubKind::BulkScanU8x3,
+        4 => RuntimeStubKind::BulkScanU8x4,
+        _ => return Ok(()),
+    };
+    let const_seg = match src {
+        BulkByteSrc::ConstData(seg_id) => {
+            let seg = tables
+                .const_segs
+                .get(seg_id)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+            if seg.len < u32::from(BULK_SCAN_MIN_TRIPS) {
+                return Ok(());
+            }
+            Some(seg)
+        }
+        BulkByteSrc::Region(_) => None,
+    };
+    let load_rax = |buf: &mut Vec<u8>, val: BulkLoopVal| {
+        sc_load_bulk_val_rax(buf, val, unit_nodes, scratch, local_home, spill_base_slot);
+    };
+    let mut skip_patches = Vec::new();
+
+    load_rax(out, BulkLoopVal::Local(info.i_slot));
+    emit_mov_gpr_gpr(out, REG_R11, REG_RAX);
+    load_rax(out, info.limit);
+    out.extend_from_slice(&[0x4C, 0x29, 0xD8]); // sub rax, r11 (trips; SF/OF/ZF exact for signed limit <= i)
+    skip_patches.push(emit_jump32(out, &[0x0F, 0x8E])); // jle skip (trips <= 0)
+                                                        // A needle outside `0..=255` never matches: leave the whole loop to the scalar code.
+    for test in tests {
+        if let BulkScanTest::Needle(val) = *test {
+            load_rax(out, val);
+            out.extend_from_slice(&[0x48, 0x3D, 0xFF, 0, 0, 0]); // cmp rax, 255
+            skip_patches.push(emit_jump32(out, &[0x0F, 0x87])); // ja skip
+        }
+    }
+
+    for reg in [REG_RSI, REG_RDI, REG_RCX, REG_RDX, REG_R10] {
+        emit_push_gpr(out, reg);
+    }
+    out.extend_from_slice(&[0x48, 0x83, 0xEC, 8]); // sub rsp, 8 (keep 16-byte alignment)
+
+    let limit_src = sc_bulk_val_src_gpr(info.limit, unit_nodes, scratch, local_home);
+    let base_src = sc_bulk_val_src_gpr(base, unit_nodes, scratch, local_home);
+    let mut pack = 0u64;
+    let mut needle_conflict = false;
+    for (shift, test) in (0u8..).step_by(8).zip(tests) {
+        match *test {
+            BulkScanTest::Range { lo, span } => {
+                pack |= (u64::from(lo) << shift) | (u64::from(span) << (32 + shift));
+            }
+            BulkScanTest::Needle(val) => {
+                if matches!(
+                    sc_bulk_val_src_gpr(val, unit_nodes, scratch, local_home),
+                    Some(REG_RDI | REG_RCX | REG_RSI | REG_RDX | REG_RAX)
+                ) {
+                    needle_conflict = true;
+                }
+            }
+        }
+    }
+    let can_load_direct = limit_src != Some(REG_RDI)
+        && !matches!(base_src, Some(REG_RDI | REG_RCX))
+        && !needle_conflict;
+
+    if can_load_direct {
+        // Direct argument setup without stack push/pop traffic (`r11` already holds `i_init`).
+        emit_mov_gpr_gpr(out, REG_RDI, REG_R11);
+        sc_load_bulk_val_gpr(
+            out,
+            REG_RCX,
+            info.limit,
+            unit_nodes,
+            scratch,
+            local_home,
+            spill_base_slot,
+        );
+        sc_load_bulk_val_gpr(
+            out,
+            REG_RSI,
+            base,
+            unit_nodes,
+            scratch,
+            local_home,
+            spill_base_slot,
+        );
+        emit_mov_gpr_imm64(out, REG_RDX, pack);
+        for (shift, test) in (0u8..).step_by(8).zip(tests) {
+            if let BulkScanTest::Needle(val) = *test {
+                load_rax(out, val);
+                if shift != 0 {
+                    out.extend_from_slice(&[0x48, 0xC1, 0xE0, shift]); // shl rax, shift
+                }
+                out.extend_from_slice(&[0x48, 0x09, 0xC2]); // or rdx, rax
+            }
+        }
+    } else {
+        for val in [BulkLoopVal::Local(info.i_slot), info.limit, base] {
+            load_rax(out, val);
+            emit_push_gpr(out, REG_RAX);
+        }
+        let mut needle_shifts = Vec::new();
+        for (shift, test) in (0u8..).step_by(8).zip(tests) {
+            if let BulkScanTest::Needle(val) = *test {
+                load_rax(out, val);
+                emit_push_gpr(out, REG_RAX);
+                needle_shifts.push(shift);
+            }
+        }
+        emit_mov_gpr_imm64(out, REG_RDX, pack);
+        for shift in needle_shifts.into_iter().rev() {
+            emit_pop_gpr(out, REG_RAX);
+            if shift != 0 {
+                out.extend_from_slice(&[0x48, 0xC1, 0xE0, shift]); // shl rax, shift
+            }
+            out.extend_from_slice(&[0x48, 0x09, 0xC2]); // or rdx, rax
+        }
+        emit_pop_gpr(out, REG_RSI);
+        emit_pop_gpr(out, REG_RCX);
+        emit_pop_gpr(out, REG_RDI);
+    }
+
+    if let (Some(seg), BulkByteSrc::ConstData(_)) = (const_seg, src) {
+        out.extend_from_slice(&[0x4C, 0x8D, 0x15, 0, 0, 0, 0]); // lea r10, [rip+disp32]
+        patches.rodata_patches.push((out.len() - 4, seg.offset));
+        emit_mov_gpr_imm64(out, REG_R11, u64::from(seg.len));
+    } else if let BulkByteSrc::Region(slot) = src {
+        let disp = u32::try_from(slot.saturating_mul(32))
+            .map_err(|_e| AotError::UnsupportedGraph("region slot out of range"))?;
+        out.extend_from_slice(&[0x4D, 0x8B, 0x97]); // mov r10, [r15 + disp32]
+        out.extend_from_slice(&disp.to_le_bytes());
+        out.extend_from_slice(&[0x4D, 0x8B, 0x9F]); // mov r11, [r15 + disp32 + 8]
+        out.extend_from_slice(&disp.saturating_add(8).to_le_bytes());
+    }
+    if let Some(bound) = info.loop_bound {
+        emit_mov_gpr_imm64(out, REG_RAX, u64::from(bound));
+    } else {
+        out.extend_from_slice(&[0x48, 0x83, 0xC8, 0xFF]); // or rax, -1
+    }
+    let total_xmms = bulk_scan_stub_xmm_count(count);
+    let mut stub_clobber_mask: u16 = 0;
+    for x in 2..total_xmms {
+        if is_win64_target() && x >= 6 {
+            continue;
+        }
+        stub_clobber_mask |= 1u16 << x;
+    }
+    let save_xmm_mask = live_xmm_mask & stub_clobber_mask;
+    let save_xmm_count = save_xmm_mask.count_ones();
+    if save_xmm_count > 0 {
+        out.extend_from_slice(&[0x48, 0x81, 0xEC]); // sub rsp, imm32
+        out.extend_from_slice(&(16 * save_xmm_count).to_le_bytes());
+        let mut slot = 0u32;
+        for x in 2..total_xmms {
+            if (save_xmm_mask & (1u16 << x)) != 0 {
+                emit_movdqu_rsp(out, 0x7F, x, 16 * slot);
+                slot += 1;
+            }
+        }
+    }
+    emit_call_runtime_stub(out, patches, kind);
+    if save_xmm_count > 0 {
+        let mut slot = 0u32;
+        for x in 2..total_xmms {
+            if (save_xmm_mask & (1u16 << x)) != 0 {
+                emit_movdqu_rsp(out, 0x6F, x, 16 * slot);
+                slot += 1;
+            }
+        }
+        out.extend_from_slice(&[0x48, 0x81, 0xC4]); // add rsp, imm32
+        out.extend_from_slice(&(16 * save_xmm_count).to_le_bytes());
+    }
+
+    out.extend_from_slice(&[0x48, 0x83, 0xC4, 8]); // add rsp, 8
+    for reg in [REG_R10, REG_RDX, REG_RCX, REG_RDI, REG_RSI] {
+        emit_pop_gpr(out, reg);
+    }
+    let i_lh = local_home
+        .get(info.i_slot)
+        .copied()
+        .unwrap_or(ScLocalHome::Unused);
+    sc_store_rax_into_local(out, i_lh);
+    let skip_pos = out.len();
+    for p in skip_patches {
+        patch_rel32(out, p, skip_pos)?;
+    }
+    Ok(())
+}
+
 /// Emits a compact `x86_64` call to the shared out-of-line bulk `u8x1` copy/eq stub right before
 /// the original scalar `Loop`. Never clobbers allocated registers (including `r10`), and any trap
 /// (`LoopBound` / `OOB`), overflow, forward same-slot overlap, or equality mismatch falls through
@@ -4102,12 +5588,37 @@ fn emit_sc_bulk_u8_loop(
     spill_base_slot: u32,
     patches: &mut AotPatchLists,
     info: BulkU8LoopInfo,
+    live_xmm_mask: u16,
 ) -> Result<(Vec<usize>, bool), AotError> {
     let i_lh = local_home
         .get(info.i_slot)
         .copied()
         .unwrap_or(ScLocalHome::Unused);
     if !matches!(i_lh, ScLocalHome::Gpr(_) | ScLocalHome::Slot(_)) {
+        return Ok((Vec::new(), false));
+    }
+    if let BulkU8LoopKind::Scan {
+        src,
+        base,
+        tests,
+        count,
+    } = info.kind
+    {
+        let tests = tests.get(..usize::from(count)).unwrap_or_default();
+        emit_sc_bulk_scan_u8(
+            out,
+            unit_nodes,
+            scratch,
+            local_home,
+            tables,
+            spill_base_slot,
+            patches,
+            info,
+            src,
+            base,
+            tests,
+            live_xmm_mask,
+        )?;
         return Ok((Vec::new(), false));
     }
 
@@ -4129,6 +5640,7 @@ fn emit_sc_bulk_u8_loop(
             }
             (a_base, b_base, src_a, src_b, false)
         }
+        BulkU8LoopKind::Scan { .. } => return Ok((Vec::new(), false)),
     };
 
     // For symmetric `Eq`, normalize `(Region, ConstData)` to `(ConstData, Region)`.
@@ -4345,8 +5857,39 @@ pub(crate) fn sc_region_off(slot: usize, field_off: i32) -> i32 {
     slot_i32.saturating_mul(32).saturating_add(field_off)
 }
 
+/// Linux `madvise` syscall number on `x86_64` (`__NR_madvise`).
+const LINUX_X86_SYS_MADVISE: u32 = 28;
+/// Linux `MADV_NOHUGEPAGE` advice constant (`<asm-generic/mman-common.h>`).
+const LINUX_MADV_NOHUGEPAGE: u32 = 15;
+/// Minimum anonymous mapping size (`2 MiB`, the Linux THP hugepage size) that receives
+/// `MADV_NOHUGEPAGE` to prevent sparse/stack VMAs from inflating RSS via 2 MiB THP promotion.
+const LINUX_NOHUGEPAGE_THRESHOLD_BYTES: u32 = 2 * 1024 * 1024;
+
+/// Best-effort Linux `SYS_madvise(rax=addr, rsi=len, MADV_NOHUGEPAGE)` when `rsi >= 2 MiB`.
+/// Unconditionally restores `rax = addr` so kernel `EINVAL` (e.g. kernels without THP) is ignored.
+fn emit_sc_sys_madvise_nohugepage_if_large(code: &mut Vec<u8>) {
+    // cmp rsi, 2 MiB
+    code.extend_from_slice(&[0x48, 0x81, 0xFE]);
+    code.extend_from_slice(&LINUX_NOHUGEPAGE_THRESHOLD_BYTES.to_le_bytes());
+    // jb skip
+    code.extend_from_slice(&[0x72, 0x00]);
+    let jb_disp_idx = code.len().saturating_sub(1);
+    code.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+    code.push(0xBA); // mov edx, MADV_NOHUGEPAGE
+    code.extend_from_slice(&LINUX_MADV_NOHUGEPAGE.to_le_bytes());
+    code.push(0xB8); // mov eax, SYS_madvise
+    code.extend_from_slice(&LINUX_X86_SYS_MADVISE.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0x48, 0x89, 0xF8]); // mov rax, rdi (restore mapped base)
+    let skip_bytes = code.len().saturating_sub(jb_disp_idx.saturating_add(1));
+    if let (Some(slot), Ok(disp)) = (code.get_mut(jb_disp_idx), u8::try_from(skip_bytes)) {
+        *slot = disp;
+    }
+}
+
 /// Emits `SYS_mmap(NULL, rsi, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`
 /// and fails closed with exit `74` if the kernel returns an error (`rax >= -4095`).
+/// On Linux, advises `MADV_NOHUGEPAGE` (best-effort) whenever `rsi >= 2 MiB`.
 fn emit_sc_sys_mmap_anon(code: &mut Vec<u8>) {
     if is_win64_target() {
         win64_call_helper(
@@ -4364,6 +5907,7 @@ fn emit_sc_sys_mmap_anon(code: &mut Vec<u8>) {
     code.extend_from_slice(&[0x0F, 0x05]); // syscall
     code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
     emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+    emit_sc_sys_madvise_nohugepage_if_large(code);
 }
 
 /// Emits `SYS_mremap(rdi, rsi, rdx, MREMAP_MAYMOVE=1, 0)` and fails closed with exit `74` on error.
@@ -4396,6 +5940,8 @@ fn emit_sc_sys_mremap(code: &mut Vec<u8>) {
     code.extend_from_slice(&[0x0F, 0x05]); // syscall
     code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
     emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+    emit_mov_gpr_gpr(code, REG_RSI, REG_RDX); // rsi = new_cap
+    emit_sc_sys_madvise_nohugepage_if_large(code);
 }
 
 /// Emits `SYS_munmap(rdi, rsi)`.
@@ -4916,11 +6462,13 @@ fn emit_sc_sys_read(
     code: &mut Vec<u8>,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     dst_slot: usize,
     fd_home: ScHome,
     dst_off_home: ScHome,
     len_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, fd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -4929,14 +6477,23 @@ fn emit_sc_sys_read(
     emit_load_home_into_gpr(code, REG_RAX, len_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG2_OFF);
 
-    emit_sc_sys_read_body(code, cap, has_vfd_table, Some(dst_slot))
+    emit_sc_sys_read_body(
+        code,
+        cap,
+        has_vfd_table,
+        has_epoll_create,
+        Some(dst_slot),
+        patches,
+    )
 }
 
 fn emit_sc_sys_read_body(
     code: &mut Vec<u8>,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     dst_slot_opt: Option<usize>,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
@@ -5103,6 +6660,23 @@ fn emit_sc_sys_read_body(
         code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx]
     }
 
+    let mut io_uring_done_patch: Option<usize> = None;
+    if has_vfd_table && has_epoll_create && (cap & CAP_NET) != 0 {
+        // Check Linux io_uring buffered read fast path before falling through to SYS_read.
+        code.push(0x57); // push rdi (save os_fd)
+        emit_mov_gpr_gpr(code, REG_RCX, REG_RAX); // rcx = vfd tag_flags
+        emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // rdi = guest vfd
+        emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+        emit_alu64_rr(code, 0x03, REG_RSI, REG_R12); // rsi = dst_ptr
+        emit_mov_gpr_gpr(code, REG_RDX, REG_R13); // rdx = len
+        emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringRead);
+        code.push(0x5F); // pop rdi (restore os_fd)
+        emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+        emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11); // cmp rax, IOURING_FALLTHROUGH
+        code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+        io_uring_done_patch = Some(code.len() - 4);
+    }
+
     if let Some(p) = do_syscall_patch {
         let do_sys_pos = code.len();
         patch_rel32(code, p, do_sys_pos)?;
@@ -5117,6 +6691,9 @@ fn emit_sc_sys_read_body(
     patch_rel32(code, eintr_patch, retry_pos)?;
     code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
     let mut done_patches = vec![code.len() - 4];
+    if let Some(p) = io_uring_done_patch {
+        done_patches.push(p);
+    }
 
     if !ebadf_patches.is_empty() {
         let pos = code.len();
@@ -5175,11 +6752,13 @@ fn emit_sc_sys_write(
     code: &mut Vec<u8>,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     src_slot: usize,
     fd_home: ScHome,
     src_off_home: ScHome,
     len_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, fd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -5188,14 +6767,23 @@ fn emit_sc_sys_write(
     emit_load_home_into_gpr(code, REG_RAX, len_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG2_OFF);
 
-    emit_sc_sys_write_body(code, cap, has_vfd_table, Some(src_slot))
+    emit_sc_sys_write_body(
+        code,
+        cap,
+        has_vfd_table,
+        has_epoll_create,
+        Some(src_slot),
+        patches,
+    )
 }
 
 fn emit_sc_sys_write_body(
     code: &mut Vec<u8>,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     src_slot_opt: Option<usize>,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
@@ -5358,8 +6946,26 @@ fn emit_sc_sys_write_body(
 
     // Route socket VFDs to SYS_sendto(..., MSG_NOSIGNAL, NULL, 0) so peer-closed / unconnected
     // TCP writes return -EPIPE (-32) instead of killing the standalone binary with SIGPIPE.
+    let mut io_uring_done_patch: Option<usize> = None;
     let mut socket_sendto_patch: Option<usize> = None;
     if has_vfd_table && (cap & CAP_NET) != 0 {
+        if has_epoll_create {
+            code.push(0x57); // push rdi (os_fd)
+            code.push(0x50); // push rax (tag_flags)
+            emit_mov_gpr_gpr(code, REG_RCX, REG_RAX);
+            emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // guest vfd
+            emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+            emit_alu64_rr(code, 0x03, REG_RSI, REG_R12); // src_ptr
+            emit_mov_gpr_gpr(code, REG_RDX, REG_R13); // len
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringWrite);
+            code.push(0x59); // pop rcx (saved tag_flags)
+            code.push(0x5F); // pop rdi (saved os_fd)
+            emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+            io_uring_done_patch = Some(code.len() - 4);
+            emit_mov_gpr_gpr(code, REG_RAX, REG_RCX); // restore tag_flags
+        }
         code.extend_from_slice(&[
             0x89,
             0xC2,
@@ -5393,6 +6999,9 @@ fn emit_sc_sys_write_body(
     patch_rel32(code, eintr_patch, retry_pos)?;
     code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
     let mut done_patches = vec![code.len() - 4];
+    if let Some(p) = io_uring_done_patch {
+        done_patches.push(p);
+    }
 
     if let Some(p) = socket_sendto_patch {
         let do_sendto_pos = code.len();
@@ -5462,23 +7071,46 @@ fn emit_sc_sys_write_body(
 /// When closing an `EVENTFD` VFD in a program that uses `ChanBindEventfd`, clears any matching
 /// `CHAN_OFF_WAKEUP_FD` under each channel lock BEFORE calling `SYS_close` so a reused OS fd can
 /// never receive a stale eventfd wakeup write.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained SysClose x86_64 emitter"
+)]
 fn emit_sc_sys_close(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     has_chan_bind_eventfd: bool,
     chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
     fd_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RDI, fd_home, spill_base_slot);
-    emit_sc_sys_close_body(code, has_vfd_table, has_chan_bind_eventfd, chans)
+    emit_sc_sys_close_body(
+        code,
+        has_vfd_table,
+        has_epoll_create,
+        has_chan_bind_eventfd,
+        chans,
+        patches,
+    )
+}
+
+/// Turns the `IoUringClose` result in `rax` into the value `SysClose` adds to it: `-EIO` when
+/// bytes already acknowledged to the guest could not be sent, else 0.
+fn emit_io_uring_close_error(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x48, 0xD1, 0xE8]); // shr rax, 1
+    code.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
+    code.extend_from_slice(&[0x48, 0x83, 0xE0, 0xFB]); // and rax, -5
 }
 
 fn emit_sc_sys_close_body(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     has_chan_bind_eventfd: bool,
     chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     if is_win64_target() {
         emit_sc_save_callee_to_r15(code);
@@ -5596,22 +7228,55 @@ fn emit_sc_sys_close_body(
         code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ebadf
         ebadf_patches.push(code.len() - 4);
 
-        // rcx = &vfd_table[vfd]; atomically claim & clear [os_fd, tag_flags] via lock cmpxchg
-        // to prevent double-close races across concurrent worker threads.
+        // rcx = &vfd_table[vfd]; atomically claim slot before teardown so concurrent threads
+        // cannot double-close or reuse `vfd` while io_uring DMA/CQE ops are draining.
         emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
         code.extend_from_slice(&[0x48, 0x8D, 0x0C, 0xF9]); // lea rcx, [rcx + rdi*8]
-        let close_retry = code.len();
-        code.extend_from_slice(&[0x48, 0x8B, 0x01]); // mov rax, qword ptr [rcx]
-        code.extend_from_slice(&[0x48, 0x89, 0xC2]); // mov rdx, rax
-        code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]); // sar rdx, 32 (signed tag_flags)
-        code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test edx, edx; jle ebadf
-        ebadf_patches.push(code.len() - 4);
-        code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
-        code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x31]); // lock cmpxchg qword ptr [rcx], rsi
-        code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jnz close_retry
-        let close_retry_patch = code.len() - 4;
-        patch_rel32(code, close_retry_patch, close_retry)?;
-        code.extend_from_slice(&[0x48, 0x63, 0xF8]); // movsxd rdi, eax (os_fd)
+        if has_epoll_create {
+            code.extend_from_slice(&[0xBA, 0x00, 0x00, 0x00, 0x80]); // mov edx, VFD_TAG_CLAIMING
+            let claim_lp = code.len();
+            code.extend_from_slice(&[0x8B, 0x41, 0x04]); // mov eax, dword ptr [rcx + 4]
+            code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test eax, eax; jle ebadf
+            ebadf_patches.push(code.len() - 4);
+            code.extend_from_slice(&[0xF0, 0x0F, 0xB1, 0x51, 0x04]); // lock cmpxchg dword ptr [rcx + 4], edx
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jnz claim_lp
+            let claim_back = code.len() - 4;
+            patch_rel32(code, claim_back, claim_lp)?;
+            // Save &vfd_table[vfd] (rcx) and old tag_flags (eax) across IoUringClose.
+            code.push(0x51); // push rcx
+            code.push(0x50); // push rax
+            code.extend_from_slice(&[0x89, 0xC6]); // mov esi, eax (old tag_flags)
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringClose);
+            code.push(0x5A); // pop rdx (old tag_flags)
+            code.push(0x59); // pop rcx (&vfd_table[vfd])
+            code.extend_from_slice(&[0xA8, crate::aot_io_uring::IOURING_CLOSE_SKIP_OS]); // test al, 1
+            code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz do_os_close
+            let do_os_close_patch = code.len() - 4;
+            // IoUringClose already closed ring_fd: release VFD slot & return 0 or -EIO.
+            emit_io_uring_close_error(code);
+            code.extend_from_slice(&[0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00]); // mov qword ptr [rcx], 0
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
+            done_patches.push(code.len() - 4);
+            let do_os_close_pos = code.len();
+            patch_rel32(code, do_os_close_patch, do_os_close_pos)?;
+            emit_io_uring_close_error(code);
+            code.push(0x50); // push rax (0 or -EIO) across SYS_close
+            code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx] (os_fd)
+            code.push(0x51); // push rcx (&vfd_table[vfd]) across SYS_close
+        } else {
+            let close_retry = code.len();
+            code.extend_from_slice(&[0x48, 0x8B, 0x01]); // mov rax, qword ptr [rcx]
+            code.extend_from_slice(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+            code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]); // sar rdx, 32 (signed tag_flags)
+            code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test edx, edx; jle ebadf
+            ebadf_patches.push(code.len() - 4);
+            code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
+            code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x31]); // lock cmpxchg qword ptr [rcx], rsi
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jnz close_retry
+            let close_retry_patch = code.len() - 4;
+            patch_rel32(code, close_retry_patch, close_retry)?;
+            code.extend_from_slice(&[0x48, 0x63, 0xF8]); // movsxd rdi, eax (os_fd)
+        }
         if has_chan_bind_eventfd && chans.iter().any(Option::is_some) {
             // If closing an eventfd VFD, clear any channel WAKEUP_FD matching edi under each
             // channel lock BEFORE SYS_close(rdi) so no stale wakeup can ever hit a reused OS fd.
@@ -5645,7 +7310,15 @@ fn emit_sc_sys_close_body(
             patch_rel32(code, skip_unbind_patch, skip_unbind_pos)?;
         }
         code.extend_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 3 (SYS_close); syscall
-                                                                             // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
+        if has_epoll_create {
+            code.push(0x59); // pop rcx (&vfd_table[vfd])
+            code.extend_from_slice(&[0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00]);
+            // mov qword ptr [rcx], 0 (release slot)
+            code.push(0x5A); // pop rdx (0 or -EIO from IoUringClose)
+            code.extend_from_slice(&[0x48, 0x85, 0xD2]); // test rdx, rdx
+            code.extend_from_slice(&[0x48, 0x0F, 0x45, 0xC2]); // cmovnz rax, rdx
+        }
+        // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
         code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -4; jne done
         done_patches.push(code.len() - 4);
         code.extend_from_slice(&[0x31, 0xC0, 0xE9, 0x00, 0x00, 0x00, 0x00]); // xor eax, eax; jmp done
@@ -5950,7 +7623,2170 @@ fn emit_sc_sys_stat(
     Ok(())
 }
 
-/// Emits `SysClockGettime(clock_id)` with result in `REG_RAX` (uses only caller-saved GPRs).
+/// Emits an inline check/normalization of a `vDSO` address in `reg` given:
+/// - `REG_RBX` = `ehdr` (base of mapped vDSO ELF64 image)
+/// - `REG_R8`  = `load_bias` (`ehdr + pt_load.p_offset - pt_load.p_vaddr`)
+/// - `REG_R9`  = `ehdr_end` (`ehdr + img_len`)
+///
+/// Accepts both already-relocated absolute pointers inside `[ehdr, ehdr_end)` and
+/// relative/link-time virtual addresses (`reg + load_bias` inside `[ehdr, ehdr_end)`).
+/// Jumps to `bail_patches` if the resulting address lies outside `[ehdr, ehdr_end)`.
+fn emit_sc_vdso_normalize_ptr(
+    code: &mut Vec<u8>,
+    reg: u8,
+    bail_patches: &mut Vec<usize>,
+) -> Result<(), AotError> {
+    // if reg >= rbx && reg < r9 { goto ok; }
+    emit_alu64_rr(code, 0x3B, reg, REG_RBX); // cmp reg, rbx
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb add_bias
+    let add_bias_p = code.len() - 4;
+    emit_alu64_rr(code, 0x3B, reg, REG_R9); // cmp reg, r9
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb ok
+    let ok_p = code.len() - 4;
+
+    let add_bias_pos = code.len();
+    patch_rel32(code, add_bias_p, add_bias_pos)?;
+    emit_alu64_rr(code, 0x03, reg, REG_R8); // add reg, r8
+    emit_alu64_rr(code, 0x3B, reg, REG_RBX); // cmp reg, rbx
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, reg, REG_R9); // cmp reg, r9
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae bail
+    bail_patches.push(code.len() - 4);
+
+    let ok_pos = code.len();
+    patch_rel32(code, ok_p, ok_pos)?;
+    Ok(())
+}
+
+/// Emits fail-safe Linux `x86_64` ELF64 `vDSO` symbol resolution at `_start`.
+///
+/// Walks `init_rsp` (`[r15 + SC_INIT_RSP_OFF]`): `argc -> argv[NULL] -> envp[NULL] -> auxv`
+/// looking for `AT_SYSINFO_EHDR (33)`, validates the mapped `ELF64` header, program headers
+/// (`PT_LOAD`, `PT_DYNAMIC`), `DT_STRTAB`/`DT_SYMTAB` (relative or absolute), and `DT_HASH`
+/// or `DT_GNU_HASH` symbol bounds, then locates `"__vdso_clock_gettime"` and caches its pointer
+/// in `[r15 + SC_VDSO_CLOCK_GETTIME_OFF]`.
+///
+/// On any missing, disabled, malformed, or out-of-bounds structure, leaves the cache slot as `0`
+/// so `SysClockGettime` transparently falls back to `SYS_clock_gettime (228)`.
+/// Preserves `r15`, `rsp`, and `rbp`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained fail-safe ELF64 auxv/vDSO parser emitted once at Linux ELF startup"
+)]
+fn emit_sc_resolve_vdso_clock_gettime(code: &mut Vec<u8>) -> Result<(), AotError> {
+    let mut bail_patches: Vec<usize> = Vec::new();
+
+    // 1. Load & validate `init_rsp` (`!= 0` and `!= &r15[SC_SHARED_ZERO_ARGC_OFF]`).
+    emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz bail
+    bail_patches.push(code.len() - 4);
+    emit_lea_r15_disp(code, REG_RCX, SC_SHARED_ZERO_ARGC_OFF);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_RCX); // cmp rax, rcx
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // je bail
+    bail_patches.push(code.len() - 4);
+
+    // 2. Validate `argc <= 0x10_0000` and `argv[argc] == NULL`, then advance `rsi = &envp[0]`.
+    code.extend_from_slice(&[0x48, 0x8B, 0x10]); // mov rdx, [rax] (argc)
+    emit_alu64_ri(code, 7, REG_RDX, 0x10_0000); // cmp rdx, 0x10_0000
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8D, 0x74, 0xD0, 0x08]); // lea rsi, [rax + rdx*8 + 8]
+    code.extend_from_slice(&[0x48, 0x83, 0x3E, 0x00, 0x0F, 0x85, 0, 0, 0, 0]); // cmp qword [rsi], 0; jne bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 0, REG_RSI, 8); // add rsi, 8 (&envp[0])
+
+    // 3. Skip `envp` until NULL terminator (hard cap: 65,536 entries).
+    code.extend_from_slice(&[0xB9, 0x00, 0x00, 0x01, 0x00]); // mov ecx, 65536
+    let env_loop = code.len();
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
+    code.extend_from_slice(&[0x48, 0x8B, 0x06]); // mov rax, [rsi]
+    emit_alu64_ri(code, 0, REG_RSI, 8); // add rsi, 8
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz env_loop
+    let env_jnz = code.len() - 4;
+    patch_rel32(code, env_jnz, env_loop)?;
+
+    // 4. Walk `auxv` `(a_type, a_val)` pairs (hard cap: 512) for `AT_SYSINFO_EHDR (33)`.
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx (ehdr = 0)
+    code.extend_from_slice(&[0xB9, 0x00, 0x02, 0x00, 0x00]); // mov ecx, 512
+    let aux_loop = code.len();
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
+    code.extend_from_slice(&[0x48, 0x8B, 0x06]); // mov rax, [rsi] (a_type)
+    code.extend_from_slice(&[0x48, 0x8B, 0x56, 0x08]); // mov rdx, [rsi + 8] (a_val)
+    emit_alu64_ri(code, 0, REG_RSI, 16); // add rsi, 16
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz bail (AT_NULL)
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RAX, 33); // cmp rax, 33 (AT_SYSINFO_EHDR)
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne aux_loop
+    let aux_jne = code.len() - 4;
+    patch_rel32(code, aux_jne, aux_loop)?;
+    emit_mov_gpr_gpr(code, REG_RBX, REG_RDX); // rbx = ehdr
+    code.extend_from_slice(&[0x48, 0x85, 0xDB, 0x0F, 0x84, 0, 0, 0, 0]); // test rbx, rbx; jz bail
+    bail_patches.push(code.len() - 4);
+
+    // 5. Validate `Elf64_Ehdr` at `rbx`: magic `\x7fELF`, ELFCLASS64 (2), ELFDATA2LSB (1),
+    //    `e_phentsize == 56`, `1 <= e_phnum <= 64`, and `64 <= e_phoff` with phdr table <= 4096.
+    code.extend_from_slice(&[0x81, 0x3B, 0x7F, 0x45, 0x4C, 0x46]); // cmp dword [rbx], 0x464C457F
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x66, 0x81, 0x7B, 0x04, 0x02, 0x01]); // cmp word [rbx+4], 0x0102
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8B, 0x73, 0x20]); // mov rsi, [rbx + 32] (e_phoff)
+    emit_alu64_ri(code, 7, REG_RSI, 64); // cmp rsi, 64
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x66, 0x83, 0x7B, 0x36, 0x38]); // cmp word [rbx + 54], 56 (e_phentsize)
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x0F, 0xB7, 0x4B, 0x38]); // movzx ecx, word [rbx + 56] (e_phnum)
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x83, 0xF9, 0x40, 0x0F, 0x87, 0, 0, 0, 0]); // cmp ecx, 64; ja bail
+    bail_patches.push(code.len() - 4);
+    // Ensure `e_phoff + e_phnum * 56 <= 4096` so Phdr scanning cannot leave the header page.
+    code.extend_from_slice(&[0x48, 0x6B, 0xC1, 0x38]); // imul rax, rcx, 56
+    emit_alu64_rr(code, 0x03, REG_RAX, REG_RSI); // add rax, rsi
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RAX, 4096); // cmp rax, 4096
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+
+    // 6. Scan `Elf64_Phdr` entries (`rsi = ehdr + e_phoff`) for `PT_LOAD (1)` and `PT_DYNAMIC (2)`.
+    //    `r8 = load_bias`, `r9 = img_len`, `r10 = pt_dyn_off`, `r11 = flags (bit0=load, bit1=dyn)`.
+    emit_alu64_rr(code, 0x03, REG_RSI, REG_RBX); // add rsi, rbx
+    code.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+    code.extend_from_slice(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+    code.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    code.extend_from_slice(&[0x45, 0x31, 0xDB]); // xor r11d, r11d
+    let phdr_loop = code.len();
+    code.extend_from_slice(&[0x8B, 0x06]); // mov eax, [rsi] (p_type)
+    code.extend_from_slice(&[0x83, 0xF8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]); // cmp eax, 1 (PT_LOAD); jne check_dyn
+    let check_dyn_p = code.len() - 4;
+    // PT_LOAD:
+    code.extend_from_slice(&[0x48, 0x8B, 0x56, 0x08]); // mov rdx, [rsi + 8] (p_offset)
+    code.extend_from_slice(&[0x48, 0x8B, 0x7E, 0x28]); // mov rdi, [rsi + 40] (p_memsz)
+    emit_alu64_rr(code, 0x03, REG_RDI, REG_RDX); // add rdi, rdx
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RDI, 0x10_0000); // cmp rdi, 1 MiB
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RDI, REG_R9); // cmp rdi, r9
+    code.extend_from_slice(&[0x0F, 0x86, 0, 0, 0, 0]); // jbe skip_max
+    let skip_max_p = code.len() - 4;
+    emit_mov_gpr_gpr(code, REG_R9, REG_RDI);
+    let skip_max_pos = code.len();
+    patch_rel32(code, skip_max_p, skip_max_pos)?;
+    // Record `load_bias = ehdr + p_offset - p_vaddr` on first PT_LOAD.
+    code.extend_from_slice(&[0x41, 0xF6, 0xC3, 0x01, 0x0F, 0x85, 0, 0, 0, 0]); // test r11b, 1; jnz phdr_next
+    let load_already_p = code.len() - 4;
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x01]); // or r11d, 1
+    emit_mov_gpr_gpr(code, REG_R8, REG_RBX); // r8 = ehdr
+    emit_alu64_rr(code, 0x03, REG_R8, REG_RDX); // r8 += p_offset
+    code.extend_from_slice(&[0x4C, 0x2B, 0x46, 0x10]); // sub r8, [rsi + 16] (p_vaddr)
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp phdr_next
+    let after_load_p = code.len() - 4;
+
+    let check_dyn_pos = code.len();
+    patch_rel32(code, check_dyn_p, check_dyn_pos)?;
+    code.extend_from_slice(&[0x83, 0xF8, 0x02, 0x0F, 0x85, 0, 0, 0, 0]); // cmp eax, 2 (PT_DYNAMIC); jne phdr_next
+    let not_dyn_p = code.len() - 4;
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x02]); // or r11d, 2
+    code.extend_from_slice(&[0x4C, 0x8B, 0x56, 0x08]); // mov r10, [rsi + 8] (p_offset)
+
+    let phdr_next_pos = code.len();
+    patch_rel32(code, load_already_p, phdr_next_pos)?;
+    patch_rel32(code, after_load_p, phdr_next_pos)?;
+    patch_rel32(code, not_dyn_p, phdr_next_pos)?;
+    emit_alu64_ri(code, 0, REG_RSI, 56); // add rsi, 56
+    code.extend_from_slice(&[0xFF, 0xC9, 0x0F, 0x85, 0, 0, 0, 0]); // dec ecx; jnz phdr_loop
+    let phdr_jnz = code.len() - 4;
+    patch_rel32(code, phdr_jnz, phdr_loop)?;
+
+    // Require both PT_LOAD and PT_DYNAMIC, `img_len >= 64`, and compute `r9 = ehdr_end`.
+    code.extend_from_slice(&[0x41, 0x83, 0xFB, 0x03, 0x0F, 0x85, 0, 0, 0, 0]); // cmp r11d, 3; jne bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_R9, 64); // cmp r9, 64
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x03, REG_R9, REG_RBX); // r9 = ehdr + img_len (ehdr_end)
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc bail
+    bail_patches.push(code.len() - 4);
+    // Validate `pt_dyn_off < 1 MiB` and `dyn_ptr = ehdr + pt_dyn_off < ehdr_end`.
+    emit_alu64_ri(code, 7, REG_R10, 0x10_0000);
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x03, REG_R10, REG_RBX); // r10 = ehdr + pt_dyn_off
+    emit_alu64_rr(code, 0x3B, REG_R10, REG_R9); // cmp r10, r9
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae bail
+    bail_patches.push(code.len() - 4);
+
+    // 7. Scan `PT_DYNAMIC` entries (hard cap: 128) for `DT_STRTAB (5)`, `DT_SYMTAB (6)`,
+    //    `DT_HASH (4)`, `DT_GNU_HASH (0x6ffffef5)`, and verify `DT_SYMENT (11) == 24` if present.
+    //    `r11 = strtab`, `r12 = symtab`, `r13 = dt_hash`, `r14 = dt_gnu_hash`.
+    code.extend_from_slice(&[0x45, 0x31, 0xDB]); // xor r11d, r11d
+    code.extend_from_slice(&[0x45, 0x31, 0xE4]); // xor r12d, r12d
+    code.extend_from_slice(&[0x45, 0x31, 0xED]); // xor r13d, r13d
+    code.extend_from_slice(&[0x45, 0x31, 0xF6]); // xor r14d, r14d
+    code.extend_from_slice(&[0xB9, 0x80, 0x00, 0x00, 0x00]); // mov ecx, 128
+    let dyn_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x8D, 0x42, 0x10]); // lea rax, [r10 + 16]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R10); // cmp rax, r10
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail (wrap)
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9); // cmp rax, r9
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x49, 0x8B, 0x02]); // mov rax, [r10] (d_tag)
+    code.extend_from_slice(&[0x49, 0x8B, 0x52, 0x08]); // mov rdx, [r10 + 8] (d_val)
+    emit_alu64_ri(code, 0, REG_R10, 16); // add r10, 16
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz dyn_done
+    let dyn_done_p = code.len() - 4;
+
+    // DT_STRTAB (5)
+    emit_alu64_ri(code, 7, REG_RAX, 5);
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    emit_mov_gpr_gpr(code, REG_R11, REG_RDX);
+    // DT_SYMTAB (6)
+    emit_alu64_ri(code, 7, REG_RAX, 6);
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    emit_mov_gpr_gpr(code, REG_R12, REG_RDX);
+    // DT_HASH (4)
+    emit_alu64_ri(code, 7, REG_RAX, 4);
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    emit_mov_gpr_gpr(code, REG_R13, REG_RDX);
+    // DT_SYMENT (11): if present, must be 24
+    emit_alu64_ri(code, 7, REG_RAX, 11);
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne not_syment
+    let not_syment_p = code.len() - 4;
+    emit_alu64_ri(code, 7, REG_RDX, 24);
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne bail
+    bail_patches.push(code.len() - 4);
+    let not_syment_pos = code.len();
+    patch_rel32(code, not_syment_p, not_syment_pos)?;
+    // DT_GNU_HASH (0x6FFFFEF5)
+    code.extend_from_slice(&[0xBF, 0xF5, 0xFE, 0xFF, 0x6F]); // mov edi, 0x6FFFFEF5
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_RDI); // cmp rax, rdi
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    emit_mov_gpr_gpr(code, REG_R14, REG_RDX);
+
+    code.extend_from_slice(&[0xFF, 0xC9, 0x0F, 0x85, 0, 0, 0, 0]); // dec ecx; jnz dyn_loop
+    let dyn_jnz = code.len() - 4;
+    patch_rel32(code, dyn_jnz, dyn_loop)?;
+
+    let dyn_done_pos = code.len();
+    patch_rel32(code, dyn_done_p, dyn_done_pos)?;
+
+    // Require non-zero DT_STRTAB and DT_SYMTAB and normalize both into `[ehdr, ehdr_end)`.
+    code.extend_from_slice(&[0x4D, 0x85, 0xDB, 0x0F, 0x84, 0, 0, 0, 0]); // test r11, r11; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x4D, 0x85, 0xE4, 0x0F, 0x84, 0, 0, 0, 0]); // test r12, r12; jz bail
+    bail_patches.push(code.len() - 4);
+    emit_sc_vdso_normalize_ptr(code, REG_R11, &mut bail_patches)?;
+    emit_sc_vdso_normalize_ptr(code, REG_R12, &mut bail_patches)?;
+
+    // 8. Derive `nsyms` (`ecx`) from `DT_HASH` (`r13`) or fallback `DT_GNU_HASH` (`r14`).
+    code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x0F, 0x84, 0, 0, 0, 0]); // test r13, r13; jz try_gnu_hash
+    let try_gnu_hash_p = code.len() - 4;
+    emit_sc_vdso_normalize_ptr(code, REG_R13, &mut bail_patches)?;
+    code.extend_from_slice(&[0x49, 0x8D, 0x45, 0x08]); // lea rax, [r13 + 8]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R13);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x41, 0x8B, 0x4D, 0x04]); // mov ecx, [r13 + 4] (nchain)
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp have_nsyms
+    let have_nsyms_from_sysv_p = code.len() - 4;
+
+    let try_gnu_hash_pos = code.len();
+    patch_rel32(code, try_gnu_hash_p, try_gnu_hash_pos)?;
+    code.extend_from_slice(&[0x4D, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test r14, r14; jz bail
+    bail_patches.push(code.len() - 4);
+    emit_sc_vdso_normalize_ptr(code, REG_R14, &mut bail_patches)?;
+    code.extend_from_slice(&[0x49, 0x8D, 0x46, 0x10]); // lea rax, [r14 + 16]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R14);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x41, 0x8B, 0x16]); // mov edx, [r14 + 0] (nbuckets)
+    code.extend_from_slice(&[0x41, 0x8B, 0x76, 0x04]); // mov esi, [r14 + 4] (symoffset)
+    code.extend_from_slice(&[0x41, 0x8B, 0x7E, 0x08]); // mov edi, [r14 + 8] (bloom_size)
+    code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x84, 0, 0, 0, 0]); // test edx, edx; jz bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RDX, 4096);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RSI, 4096);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RDI, 4096);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    // `rax = buckets_ptr = r14 + 16 + bloom_size * 8`; `r10 = chains_ptr = rax + nbuckets * 4`.
+    code.extend_from_slice(&[0x49, 0x8D, 0x44, 0xFE, 0x10]); // lea rax, [r14 + rdi*8 + 16]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R14);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x4C, 0x8D, 0x14, 0x90]); // lea r10, [rax + rdx*4]
+    emit_alu64_rr(code, 0x3B, REG_R10, REG_RAX);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_R10, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    // Find `max_sym` (`ecx`) across `buckets[0..nbuckets]`.
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    let gh_bucket_loop = code.len();
+    code.extend_from_slice(&[0x8B, 0x38]); // mov edi, [rax]
+    emit_alu64_ri(code, 0, REG_RAX, 4); // add rax, 4
+    code.extend_from_slice(&[0x39, 0xCF]); // cmp edi, ecx
+    code.extend_from_slice(&[0x0F, 0x47, 0xCF]); // cmova ecx, edi
+    code.extend_from_slice(&[0xFF, 0xCA, 0x0F, 0x85, 0, 0, 0, 0]); // dec edx; jnz gh_bucket_loop
+    let gh_bucket_jnz = code.len() - 4;
+    patch_rel32(code, gh_bucket_jnz, gh_bucket_loop)?;
+    // Require `symoffset <= max_sym < 4096`.
+    emit_alu64_rr(code, 0x3B, REG_RCX, REG_RSI); // cmp rcx, rsi
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RCX, 4096); // cmp rcx, 4096
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae bail
+    bail_patches.push(code.len() - 4);
+    // Walk GNU hash chain from `max_sym` until stop bit `(chain_word & 1) != 0`.
+    emit_mov_gpr_gpr(code, REG_RAX, REG_RCX);
+    emit_alu64_rr(code, 0x2B, REG_RAX, REG_RSI); // rax = max_sym - symoffset
+    code.extend_from_slice(&[0x4D, 0x8D, 0x14, 0x82]); // lea r10, [r10 + rax*4]
+    let gh_chain_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x8D, 0x42, 0x04]); // lea rax, [r10 + 4]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R10);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x41, 0x8B, 0x02]); // mov eax, [r10]
+    emit_alu64_ri(code, 0, REG_R10, 4); // add r10, 4
+    code.extend_from_slice(&[0xFF, 0xC1]); // inc ecx
+    code.extend_from_slice(&[0xA8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]); // test al, 1; jnz have_nsyms
+    let have_nsyms_from_gnu_p = code.len() - 4;
+    emit_alu64_ri(code, 7, REG_RCX, 4096);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb gh_chain_loop
+    let gh_chain_jb = code.len() - 4;
+    patch_rel32(code, gh_chain_jb, gh_chain_loop)?;
+
+    let have_nsyms_pos = code.len();
+    patch_rel32(code, have_nsyms_from_sysv_p, have_nsyms_pos)?;
+    patch_rel32(code, have_nsyms_from_gnu_p, have_nsyms_pos)?;
+    // Validate `1 <= nsyms` and clamp `nsyms <= 4096`.
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x81, 0xF9, 0x00, 0x10, 0x00, 0x00, 0x76, 0x05]); // cmp ecx, 4096; jbe +5
+    code.extend_from_slice(&[0xB9, 0x00, 0x10, 0x00, 0x00]); // mov ecx, 4096
+
+    // 9. Scan `.dynsym` (`rsi = r12`, `ecx` entries, 24 bytes each) for `"__vdso_clock_gettime\0"`.
+    emit_mov_gpr_gpr(code, REG_RSI, REG_R12);
+    let sym_loop = code.len();
+    code.extend_from_slice(&[0x48, 0x8D, 0x46, 0x18]); // lea rax, [rsi + 24]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_RSI);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+
+    let mut next_patches: Vec<usize> = Vec::new();
+    // Require `st_shndx != 0`, `ELF64_ST_TYPE(st_info) == STT_FUNC (2)`, and `st_value != 0`.
+    code.extend_from_slice(&[0x66, 0x83, 0x7E, 0x06, 0x00, 0x0F, 0x84, 0, 0, 0, 0]); // cmp word [rsi+6], 0; je sym_next
+    next_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x0F, 0xB6, 0x46, 0x04]); // movzx eax, byte [rsi+4]
+    code.extend_from_slice(&[0x83, 0xE0, 0x0F, 0x83, 0xF8, 0x02, 0x0F, 0x85, 0, 0, 0, 0]); // and eax, 0xF; cmp eax, 2; jne sym_next
+    next_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8B, 0x56, 0x08]); // mov rdx, [rsi + 8] (st_value)
+    code.extend_from_slice(&[0x48, 0x85, 0xD2, 0x0F, 0x84, 0, 0, 0, 0]); // test rdx, rdx; jz sym_next
+    next_patches.push(code.len() - 4);
+
+    // `rdi = strtab + st_name`; require `[rdi .. rdi + 21)` within `[r11, ehdr_end)`.
+    code.extend_from_slice(&[0x8B, 0x06]); // mov eax, [rsi] (st_name, zero-extended)
+    code.extend_from_slice(&[0x49, 0x8D, 0x3C, 0x03]); // lea rdi, [r11 + rax]
+    emit_alu64_rr(code, 0x3B, REG_RDI, REG_R11);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb sym_next
+    next_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8D, 0x47, 0x15]); // lea rax, [rdi + 21]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_RDI);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb sym_next
+    next_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja sym_next
+    next_patches.push(code.len() - 4);
+
+    // Exact 21-byte comparison against `"__vdso_clock_gettime\0"`.
+    emit_movabs_reg(code, REG_RAX, u64::from_le_bytes(*b"__vdso_c"));
+    code.extend_from_slice(&[0x48, 0x39, 0x07, 0x0F, 0x85, 0, 0, 0, 0]); // cmp [rdi], rax; jne sym_next
+    next_patches.push(code.len() - 4);
+    emit_movabs_reg(code, REG_RAX, u64::from_le_bytes(*b"lock_get"));
+    code.extend_from_slice(&[0x48, 0x39, 0x47, 0x08, 0x0F, 0x85, 0, 0, 0, 0]); // cmp [rdi+8], rax; jne sym_next
+    next_patches.push(code.len() - 4);
+    let tail_u32 = u32::from_le_bytes(*b"time");
+    code.extend_from_slice(&[0x81, 0x7F, 0x10]); // cmp dword [rdi+16], "time"
+    code.extend_from_slice(&tail_u32.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne sym_next
+    next_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x80, 0x7F, 0x14, 0x00, 0x0F, 0x85, 0, 0, 0, 0]); // cmp byte [rdi+20], 0; jne sym_next
+    next_patches.push(code.len() - 4);
+
+    // Matched! Normalize symbol address into `[ehdr, ehdr_end)` and cache in `r15`.
+    emit_sc_vdso_normalize_ptr(code, REG_RDX, &mut bail_patches)?;
+    emit_store_r15_reg(code, REG_RDX, SC_VDSO_CLOCK_GETTIME_OFF);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp done
+    bail_patches.push(code.len() - 4);
+
+    let sym_next_pos = code.len();
+    for p in next_patches {
+        patch_rel32(code, p, sym_next_pos)?;
+    }
+    emit_alu64_ri(code, 0, REG_RSI, 24); // add rsi, 24
+    code.extend_from_slice(&[0xFF, 0xC9, 0x0F, 0x85, 0, 0, 0, 0]); // dec ecx; jnz sym_loop
+    let sym_jnz = code.len() - 4;
+    patch_rel32(code, sym_jnz, sym_loop)?;
+
+    let done_pos = code.len();
+    for p in bail_patches {
+        patch_rel32(code, p, done_pos)?;
+    }
+    Ok(())
+}
+
+/// Test-only helper emitting a System V AMD64 C-ABI probe function:
+/// `uint64_t resolve_vdso_probe(void *meta_page_4k, void *init_rsp)`
+/// wrapping the exact production [`emit_sc_resolve_vdso_clock_gettime`] machine code.
+#[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn test_build_x86_64_vdso_resolver_probe() -> Result<Vec<u8>, AotError> {
+    let mut code = Vec::with_capacity(512);
+    // Preserve SysV AMD64 callee-saved registers (`rbx, rbp, r12, r13, r14, r15`).
+    code.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+    // r15 = arg0 (meta_page), [r15 + SC_INIT_RSP_OFF] = arg1 (init_rsp), clear cached ptr.
+    emit_mov_gpr_gpr(&mut code, REG_R15, REG_RDI);
+    emit_store_r15_reg(&mut code, REG_RSI, SC_INIT_RSP_OFF);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    emit_store_r15_reg(&mut code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+    emit_sc_resolve_vdso_clock_gettime(&mut code)?;
+    emit_load_reg_r15(&mut code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+    // Restore callee-saved registers and return.
+    code.extend_from_slice(&[
+        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+    ]);
+    Ok(code)
+}
+
+/// Canonical FIPS 180-4 SHA-256 round constants `K[0..64]`.
+pub(crate) const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_SHA256_SCALAR_FALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Test-only RAII guard forcing lowered SHA-256 functions to take the compact scalar loop fallback
+/// even on CPUs with hardware `SHA-NI` or `ARMv8 Crypto` support.
+#[cfg(test)]
+pub(crate) struct TestForceSha256FallbackGuard(bool);
+
+#[cfg(test)]
+impl TestForceSha256FallbackGuard {
+    pub(crate) fn enter(force: bool) -> Self {
+        let prev = TEST_FORCE_SHA256_SCALAR_FALLBACK.with(|c| c.replace(force));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestForceSha256FallbackGuard {
+    fn drop(&mut self) {
+        TEST_FORCE_SHA256_SCALAR_FALLBACK.with(|c| c.set(self.0));
+    }
+}
+
+#[inline]
+pub(crate) fn test_force_sha256_scalar_fallback() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FORCE_SHA256_SCALAR_FALLBACK.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Verified lowering plan for a canonical FIPS 180-4 SHA-256 block compression `Func`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sha256CompressPlan {
+    /// Region slot holding the 8-word hash state `H[0..8]` (`Plain`, `i64`).
+    pub(crate) h_slot: usize,
+    /// Element offset of `H[0]` inside `h_slot`.
+    pub(crate) h_base: u64,
+    /// Region slot holding the 16-word message block `W[0..16]` (`Plain`, `i64`).
+    pub(crate) w_slot: usize,
+    /// Element offset of `W[0]` inside `w_slot`.
+    pub(crate) w_base: u64,
+}
+
+/// Fixed-capacity sorted multiset representing a modular 32-bit linear sum
+/// `(const_u32 + sum(terms[0..len])) mod 2^32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Sha256Sum32 {
+    const_u32: u32,
+    len: u8,
+    terms: [u16; 8],
+}
+
+impl Sha256Sum32 {
+    #[inline]
+    const fn from_const(c: u32) -> Self {
+        Self {
+            const_u32: c,
+            len: 0,
+            terms: [0; 8],
+        }
+    }
+
+    #[inline]
+    const fn from_term(t: u16) -> Self {
+        let mut terms = [0u16; 8];
+        terms[0] = t;
+        Self {
+            const_u32: 0,
+            len: 1,
+            terms,
+        }
+    }
+
+    fn from_slice(const_u32: u32, raw: &[u16]) -> Option<Self> {
+        if raw.len() > 8 {
+            return None;
+        }
+        let mut terms = [0u16; 8];
+        for (i, &t) in raw.iter().enumerate() {
+            if let Some(slot) = terms.get_mut(i) {
+                *slot = t;
+            }
+        }
+        if let Some(slice) = terms.get_mut(..raw.len()) {
+            slice.sort_unstable();
+        }
+        Some(Self {
+            const_u32,
+            len: u8::try_from(raw.len()).ok()?,
+            terms,
+        })
+    }
+
+    fn merge(self, other: Self) -> Option<Self> {
+        let total = usize::from(self.len).saturating_add(usize::from(other.len));
+        if total > 8 {
+            return None;
+        }
+        let mut terms = [0u16; 8];
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut k = 0usize;
+        let la = usize::from(self.len);
+        let lb = usize::from(other.len);
+        while i < la && j < lb {
+            let ta = self.terms.get(i).copied().unwrap_or(0);
+            let tb = other.terms.get(j).copied().unwrap_or(0);
+            if ta <= tb {
+                if let Some(dst) = terms.get_mut(k) {
+                    *dst = ta;
+                }
+                i += 1;
+            } else {
+                if let Some(dst) = terms.get_mut(k) {
+                    *dst = tb;
+                }
+                j += 1;
+            }
+            k += 1;
+        }
+        while i < la {
+            if let (Some(dst), Some(&ta)) = (terms.get_mut(k), self.terms.get(i)) {
+                *dst = ta;
+            }
+            i += 1;
+            k += 1;
+        }
+        while j < lb {
+            if let (Some(dst), Some(&tb)) = (terms.get_mut(k), other.terms.get(j)) {
+                *dst = tb;
+            }
+            j += 1;
+            k += 1;
+        }
+        Some(Self {
+            const_u32: self.const_u32.wrapping_add(other.const_u32),
+            len: u8::try_from(total).ok()?,
+            terms,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sha256ExprKind {
+    Unknown,
+    Const(i64),
+    Term(u16),
+    Shr32(u16, u8),
+    Shl32(u16, u8),
+    ShiftXor {
+        base: u16,
+        rot_mask: u32,
+        shr_mask: u32,
+    },
+    Not32(u16),
+    BinAnd(u16, u16),
+    BinOr(u16, u16),
+    BinXor(u16, u16),
+    AndXor(u16, u16, u16),
+    AndOr(u16, u16, u16),
+    AndNot(u16, u16),
+    MajPartial {
+        a: u16,
+        b: u16,
+        c: u16,
+        is_or: bool,
+    },
+    Sum(Sha256Sum32),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sha256SymVal {
+    kind: Sha256ExprKind,
+    /// True iff bits `32..64` of this `i64` SSA value are statically proven to be `0`.
+    clean32: bool,
+}
+
+impl Sha256SymVal {
+    const UNKNOWN: Self = Self {
+        kind: Sha256ExprKind::Unknown,
+        clean32: false,
+    };
+}
+
+#[inline]
+fn sha256_sort2(a: u16, b: u16) -> (u16, u16) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+#[inline]
+fn sha256_sort3(a: u16, b: u16, c: u16) -> (u16, u16, u16) {
+    let mut arr = [a, b, c];
+    arr.sort_unstable();
+    (arr[0], arr[1], arr[2])
+}
+
+/// Sound `O(N)` symbolic recognizer for canonical straight-line FIPS 180-4 SHA-256 block
+/// compression functions, shared across both `x86_64` and `AArch64` native AOT backends.
+///
+/// Guarantees zero false positives: verifies all 64 round constants `K[0..63]` bit-for-bit,
+/// all 48 message schedule expansions `W[16..63]`, all 64 compression rounds (`BigSigma0/1`,
+/// `Ch`, `Maj`, arbitrary associative addition trees, masked/unmasked 32-bit rotates), strict
+/// upper-32-bit cleanliness before every `ShrU` and `RegionStore`, no extra loads/stores or
+/// side effects, and exact `RegionLoad`/`RegionStore` bounds semantics.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass O(N) algebraic verifier for FIPS 180-4 SHA-256 compression"
+)]
+pub(crate) fn detect_sha256_compress_func(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    sig: FuncSigInfo,
+) -> Option<Sha256CompressPlan> {
+    const MASK32: i64 = 0xFFFF_FFFF;
+    const BIG_SIGMA0_ROT: u32 = (1 << 2) | (1 << 13) | (1 << 22);
+    const BIG_SIGMA1_ROT: u32 = (1 << 6) | (1 << 11) | (1 << 25);
+    const SMALL_S0_ROT: u32 = (1 << 7) | (1 << 18);
+    const SMALL_S0_SHR: u32 = 1 << 3;
+    const SMALL_S1_ROT: u32 = (1 << 17) | (1 << 19);
+    const SMALL_S1_SHR: u32 = 1 << 10;
+
+    // 0. O(1) fast pre-filter so non-SHA-256 functions reject immediately.
+    if sig.arity != 0 || !matches!(sig.ret_elem, None | Some(ElemType::I64)) {
+        return None;
+    }
+    let len = unit_nodes.len();
+    if !(1000..=32_768).contains(&len) {
+        return None;
+    }
+    if unit_nodes.first()?.opcode != Opcode::Func {
+        return None;
+    }
+    let end_frame = *unit_nodes.last()?;
+    if end_frame.opcode != Opcode::End {
+        return None;
+    }
+    match sig.ret_elem {
+        Some(ElemType::I64) if end_frame.in_b == 0 => return None,
+        None if end_frame.in_b != 0 => return None,
+        _ => {}
+    }
+
+    // 1. Pass 1 (O(N)): verify strict pure straight-line opcode subset, collect constants,
+    //    region loads, and the exact 8 region stores.
+    let mut const_vals: Vec<Option<i64>> = vec![None; len];
+    let mut local_consts: [Option<i64>; 64] = [None; 64];
+    let mut loads: Vec<(usize, usize, u64)> = Vec::with_capacity(24);
+    let mut stores: Vec<(usize, usize, u64, usize)> = Vec::with_capacity(8);
+    let mut seen_store = false;
+
+    for (idx, frame) in unit_nodes.iter().enumerate().take(len - 1).skip(1) {
+        match frame.opcode {
+            Opcode::ConstI64 => {
+                if let Some(slot) = const_vals.get_mut(idx) {
+                    *slot = Some(frame.decode_const_i64());
+                }
+            }
+            Opcode::LocalSet => {
+                let lslot = frame.in_a as usize;
+                let v_idx = frame.in_b as usize;
+                if lslot >= 64 || v_idx >= idx {
+                    return None;
+                }
+                if let Some(ls) = local_consts.get_mut(lslot) {
+                    *ls = const_vals.get(v_idx).copied().flatten();
+                }
+            }
+            Opcode::LocalGet => {
+                let lslot = frame.in_a as usize;
+                if lslot >= 64 {
+                    return None;
+                }
+                if let Some(slot) = const_vals.get_mut(idx) {
+                    *slot = local_consts.get(lslot).copied().flatten();
+                }
+            }
+            Opcode::RegionLoad => {
+                if seen_store
+                    || frame.type_lane.elem != ElemType::I64
+                    || frame.type_lane.width != SimdWidth::Scalar
+                {
+                    return None;
+                }
+                let rslot = frame.in_a as usize;
+                let idx_node = frame.in_b as usize;
+                let off_i64 = const_vals.get(idx_node).copied().flatten()?;
+                let off = u64::try_from(off_i64).ok()?;
+                if loads.len() >= 64 {
+                    return None;
+                }
+                loads.push((idx, rslot, off));
+            }
+            Opcode::RegionStore => {
+                if frame.type_lane.elem != ElemType::I64
+                    || frame.type_lane.width != SimdWidth::Scalar
+                {
+                    return None;
+                }
+                seen_store = true;
+                let rslot = frame.in_a as usize;
+                let (idx_node, val_node) = frame.decode_u16_pair();
+                let off_i64 = const_vals.get(idx_node as usize).copied().flatten()?;
+                let off = u64::try_from(off_i64).ok()?;
+                if stores.len() >= 8 || (val_node as usize) >= idx {
+                    return None;
+                }
+                stores.push((idx, rslot, off, val_node as usize));
+            }
+            Opcode::Add
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::ShrU => {
+                if frame.type_lane.elem != ElemType::I64
+                    || frame.type_lane.width != SimdWidth::Scalar
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // Verify return value is constant `0` for `-> i64` functions.
+    if sig.ret_elem == Some(ElemType::I64) {
+        let ret_val = const_vals.get(end_frame.in_a as usize).copied().flatten()?;
+        if ret_val != 0 {
+            return None;
+        }
+    }
+
+    // Verify exact 8 stores targeting a contiguous 8-word range `h_slot[h_base .. h_base + 8]`.
+    if stores.len() != 8 {
+        return None;
+    }
+    let h_slot = stores.first()?.1;
+    let h_decl = regions.get(h_slot).copied().flatten()?;
+    if h_decl.role != RegionRole::Plain || h_decl.elem != ElemType::I64 {
+        return None;
+    }
+    let mut h_base = u64::MAX;
+    for &(_, rslot, off, _) in &stores {
+        if rslot != h_slot {
+            return None;
+        }
+        if off < h_base {
+            h_base = off;
+        }
+    }
+    h_base.checked_add(8)?;
+    let mut store_val_nodes: [Option<usize>; 8] = [None; 8];
+    for &(_, _, off, val_node) in &stores {
+        let rel = usize::try_from(off.checked_sub(h_base)?).ok()?;
+        let entry = store_val_nodes.get_mut(rel)?;
+        if entry.is_some() {
+            return None;
+        }
+        *entry = Some(val_node);
+    }
+
+    // Determine `(w_slot, w_base)` from all `RegionLoad`s (handles disjoint, adjacent,
+    // and arbitrarily overlapping `h_slot == w_slot`, with or without CSE).
+    if loads.len() < 16 {
+        return None;
+    }
+    let mut other_slot: Option<usize> = None;
+    for &(_, rslot, _) in &loads {
+        if rslot != h_slot {
+            match other_slot {
+                None => other_slot = Some(rslot),
+                Some(prev) if prev == rslot => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let (w_slot, w_base) = if let Some(ws) = other_slot {
+        let mut min_w = u64::MAX;
+        for &(_, rslot, off) in &loads {
+            if rslot == ws && off < min_w {
+                min_w = off;
+            }
+        }
+        (ws, min_w)
+    } else {
+        let mut min_off = u64::MAX;
+        let mut max_off = 0u64;
+        for &(_, _, off) in &loads {
+            if off < min_off {
+                min_off = off;
+            }
+            if off > max_off {
+                max_off = off;
+            }
+        }
+        let wb = if min_off < h_base {
+            min_off
+        } else {
+            max_off.checked_sub(15)?
+        };
+        (h_slot, wb)
+    };
+    w_base.checked_add(16)?;
+    let w_decl = regions.get(w_slot).copied().flatten()?;
+    if w_decl.role != RegionRole::Plain || w_decl.elem != ElemType::I64 {
+        return None;
+    }
+
+    // Verify every load lies inside `h_slot[h_base..+8]` or `w_slot[w_base..+16]` (exact OOB parity)
+    // and that all 8 `H[0..8]` and all 16 `W[0..16]` offsets are actually loaded.
+    let mut h_loaded_mask: u8 = 0;
+    let mut w_loaded_mask: u16 = 0;
+    for &(_, rslot, off) in &loads {
+        let mut matched = false;
+        if rslot == h_slot && off >= h_base && off < h_base + 8 {
+            h_loaded_mask |= 1u8 << (off - h_base);
+            matched = true;
+        }
+        if rslot == w_slot && off >= w_base && off < w_base + 16 {
+            w_loaded_mask |= 1u16 << (off - w_base);
+            matched = true;
+        }
+        if !matched {
+            return None;
+        }
+    }
+    if h_loaded_mask != 0xFF || w_loaded_mask != 0xFFFF {
+        return None;
+    }
+
+    // 2. Build canonical static TermId layout for FIPS 180-4 SHA-256 (0..592):
+    //    0..8     H[0..8]
+    //    8..24    W[0..16] (canonicalized to H[i] when `h_slot == w_slot && w_base+t == h_base+i`)
+    //    24..72   W[16..64]
+    //    72..136  E[1..65]  (new `e` after round 0..63)
+    //    136..200 A[1..65]  (new `a` after round 0..63)
+    //    200..248 S0[16..64]
+    //    248..296 S1[16..64]
+    //    296..360 BigSigma0[0..64]
+    //    360..424 BigSigma1[0..64]
+    //    424..488 Ch[0..64]
+    //    488..552 Maj[0..64]
+    //    552..560 HOut[0..8]
+    let term_h = |i: usize| -> u16 { i as u16 };
+    let mut w_terms = [0u16; 64];
+    for t in 0..16usize {
+        let mut tid = (8 + t) as u16;
+        if h_slot == w_slot {
+            let w_off = w_base + t as u64;
+            if w_off >= h_base && w_off < h_base + 8 {
+                tid = (w_off - h_base) as u16;
+            }
+        }
+        if let Some(slot) = w_terms.get_mut(t) {
+            *slot = tid;
+        }
+    }
+    for t in 16..64usize {
+        if let Some(slot) = w_terms.get_mut(t) {
+            *slot = (8 + t) as u16;
+        }
+    }
+    let term_e = |step: usize| -> u16 { (72 + step - 1) as u16 }; // step in 1..=64
+    let term_a = |step: usize| -> u16 { (136 + step - 1) as u16 }; // step in 1..=64
+    let term_s0 = |t: usize| -> u16 { (200 + t - 16) as u16 }; // t in 16..64
+    let term_s1 = |t: usize| -> u16 { (248 + t - 16) as u16 }; // t in 16..64
+    let term_big0 = |r: usize| -> u16 { (296 + r) as u16 }; // r in 0..64
+    let term_big1 = |r: usize| -> u16 { (360 + r) as u16 }; // r in 0..64
+    let term_ch = |r: usize| -> u16 { (424 + r) as u16 }; // r in 0..64
+    let term_maj = |r: usize| -> u16 { (488 + r) as u16 }; // r in 0..64
+    let term_hout = |i: usize| -> u16 { (552 + i) as u16 }; // i in 0..8
+
+    let mut s0_map: HashMap<u16, u16> = HashMap::with_capacity(48);
+    let mut s1_map: HashMap<u16, u16> = HashMap::with_capacity(48);
+    let mut big0_map: HashMap<u16, u16> = HashMap::with_capacity(64);
+    let mut big1_map: HashMap<u16, u16> = HashMap::with_capacity(64);
+    let mut ch_map: HashMap<(u16, u16, u16), u16> = HashMap::with_capacity(64);
+    let mut maj_map: HashMap<(u16, u16, u16), u16> = HashMap::with_capacity(64);
+    let mut sum_map: HashMap<Sha256Sum32, u16> = HashMap::with_capacity(184);
+
+    for t in 16..64usize {
+        let w_tm15 = w_terms.get(t - 15).copied()?;
+        let w_tm2 = w_terms.get(t - 2).copied()?;
+        let w_tm16 = w_terms.get(t - 16).copied()?;
+        let w_tm7 = w_terms.get(t - 7).copied()?;
+        let w_t = w_terms.get(t).copied()?;
+        s0_map.insert(w_tm15, term_s0(t));
+        s1_map.insert(w_tm2, term_s1(t));
+        let sum = Sha256Sum32::from_slice(0, &[w_tm16, term_s0(t), w_tm7, term_s1(t)])?;
+        sum_map.insert(sum, w_t);
+    }
+
+    let mut st = [
+        term_h(0),
+        term_h(1),
+        term_h(2),
+        term_h(3),
+        term_h(4),
+        term_h(5),
+        term_h(6),
+        term_h(7),
+    ];
+    for r in 0..64usize {
+        let [a, b, c, d, e, f, g, h] = st;
+        let w_r = w_terms.get(r).copied()?;
+        let k_r = SHA256_K.get(r).copied()?;
+        let b0 = term_big0(r);
+        let b1 = term_big1(r);
+        let ch = term_ch(r);
+        let maj = term_maj(r);
+        let next_e = term_e(r + 1);
+        let next_a = term_a(r + 1);
+
+        big0_map.insert(a, b0);
+        big1_map.insert(e, b1);
+        ch_map.insert((e, f, g), ch);
+        maj_map.insert(sha256_sort3(a, b, c), maj);
+
+        let sum_ne = Sha256Sum32::from_slice(k_r, &[d, h, b1, ch, w_r])?;
+        let sum_na = Sha256Sum32::from_slice(k_r, &[h, b1, ch, w_r, b0, maj])?;
+        sum_map.insert(sum_ne, next_e);
+        sum_map.insert(sum_na, next_a);
+
+        st = [next_a, a, b, c, next_e, e, f, g];
+    }
+    for (i, &final_s) in st.iter().enumerate() {
+        let sum_out = Sha256Sum32::from_slice(0, &[term_h(i), final_s])?;
+        sum_map.insert(sum_out, term_hout(i));
+    }
+
+    // 3. Pass 2 (O(N)): symbolic forward evaluation over `unit_nodes`.
+    let mut syms: Vec<Sha256SymVal> = vec![Sha256SymVal::UNKNOWN; len];
+    let mut local_syms: [Sha256SymVal; 64] = [Sha256SymVal::UNKNOWN; 64];
+
+    let try_classify_shift_xor = |base: u16, rot_mask: u32, shr_mask: u32| -> Sha256ExprKind {
+        if rot_mask == BIG_SIGMA0_ROT && shr_mask == 0 {
+            if let Some(&t) = big0_map.get(&base) {
+                return Sha256ExprKind::Term(t);
+            }
+        } else if rot_mask == BIG_SIGMA1_ROT && shr_mask == 0 {
+            if let Some(&t) = big1_map.get(&base) {
+                return Sha256ExprKind::Term(t);
+            }
+        } else if rot_mask == SMALL_S0_ROT && shr_mask == SMALL_S0_SHR {
+            if let Some(&t) = s0_map.get(&base) {
+                return Sha256ExprKind::Term(t);
+            }
+        } else if rot_mask == SMALL_S1_ROT && shr_mask == SMALL_S1_SHR {
+            if let Some(&t) = s1_map.get(&base) {
+                return Sha256ExprKind::Term(t);
+            }
+        }
+        Sha256ExprKind::ShiftXor {
+            base,
+            rot_mask,
+            shr_mask,
+        }
+    };
+
+    let as_shift_xor = |k: Sha256ExprKind| -> Option<(u16, u32, u32)> {
+        match k {
+            Sha256ExprKind::ShiftXor {
+                base,
+                rot_mask,
+                shr_mask,
+            } => Some((base, rot_mask, shr_mask)),
+            Sha256ExprKind::Shr32(base, s) if s < 32 => Some((base, 0, 1u32 << s)),
+            _ => None,
+        }
+    };
+
+    let as_sum = |k: Sha256ExprKind| -> Option<Sha256Sum32> {
+        match k {
+            Sha256ExprKind::Const(c) => Some(Sha256Sum32::from_const(c as u32)),
+            Sha256ExprKind::Term(t) => Some(Sha256Sum32::from_term(t)),
+            Sha256ExprKind::Sum(s) => Some(s),
+            _ => None,
+        }
+    };
+
+    for (idx, frame) in unit_nodes.iter().enumerate().take(len - 1).skip(1) {
+        let res = match frame.opcode {
+            Opcode::ConstI64 => {
+                let v = frame.decode_const_i64();
+                Sha256SymVal {
+                    kind: Sha256ExprKind::Const(v),
+                    clean32: (0..=MASK32).contains(&v),
+                }
+            }
+            Opcode::LocalSet => {
+                let lslot = frame.in_a as usize;
+                let v = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                if let Some(ls) = local_syms.get_mut(lslot) {
+                    *ls = v;
+                }
+                Sha256SymVal::UNKNOWN
+            }
+            Opcode::LocalGet => local_syms
+                .get(frame.in_a as usize)
+                .copied()
+                .unwrap_or(Sha256SymVal::UNKNOWN),
+            Opcode::RegionLoad => {
+                let rslot = frame.in_a as usize;
+                let off =
+                    u64::try_from(const_vals.get(frame.in_b as usize).copied().flatten()?).ok()?;
+                let tid = if rslot == h_slot && off >= h_base && off < h_base + 8 {
+                    term_h((off - h_base) as usize)
+                } else if rslot == w_slot && off >= w_base && off < w_base + 16 {
+                    w_terms.get((off - w_base) as usize).copied()?
+                } else {
+                    return None;
+                };
+                Sha256SymVal {
+                    kind: Sha256ExprKind::Term(tid),
+                    clean32: false,
+                }
+            }
+            Opcode::RegionStore => Sha256SymVal::UNKNOWN,
+            Opcode::ShrU => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                match (va.kind, va.clean32, vb.kind) {
+                    (Sha256ExprKind::Term(t), true, Sha256ExprKind::Const(k))
+                        if (1..32).contains(&k) =>
+                    {
+                        Sha256SymVal {
+                            kind: Sha256ExprKind::Shr32(t, k as u8),
+                            clean32: true,
+                        }
+                    }
+                    _ => Sha256SymVal::UNKNOWN,
+                }
+            }
+            Opcode::Shl => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                match (va.kind, vb.kind) {
+                    (Sha256ExprKind::Term(t), Sha256ExprKind::Const(k)) if (1..32).contains(&k) => {
+                        Sha256SymVal {
+                            kind: Sha256ExprKind::Shl32(t, k as u8),
+                            clean32: false,
+                        }
+                    }
+                    _ => Sha256SymVal::UNKNOWN,
+                }
+            }
+            Opcode::BitAnd => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                if matches!(vb.kind, Sha256ExprKind::Const(MASK32)) {
+                    Sha256SymVal {
+                        kind: va.kind,
+                        clean32: true,
+                    }
+                } else if matches!(va.kind, Sha256ExprKind::Const(MASK32)) {
+                    Sha256SymVal {
+                        kind: vb.kind,
+                        clean32: true,
+                    }
+                } else {
+                    let clean32 = va.clean32 || vb.clean32;
+                    let kind = match (va.kind, vb.kind) {
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::Term(y)) => {
+                            let (lo, hi) = sha256_sort2(x, y);
+                            Sha256ExprKind::BinAnd(lo, hi)
+                        }
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::BinXor(u, v))
+                        | (Sha256ExprKind::BinXor(u, v), Sha256ExprKind::Term(x)) => {
+                            Sha256ExprKind::AndXor(x, u, v)
+                        }
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::BinOr(u, v))
+                        | (Sha256ExprKind::BinOr(u, v), Sha256ExprKind::Term(x)) => {
+                            Sha256ExprKind::AndOr(x, u, v)
+                        }
+                        (Sha256ExprKind::Not32(e), Sha256ExprKind::Term(g))
+                        | (Sha256ExprKind::Term(g), Sha256ExprKind::Not32(e)) => {
+                            Sha256ExprKind::AndNot(e, g)
+                        }
+                        _ => Sha256ExprKind::Unknown,
+                    };
+                    Sha256SymVal { kind, clean32 }
+                }
+            }
+            Opcode::BitOr => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let clean32 = va.clean32 && vb.clean32;
+                let kind = match (va.kind, vb.kind) {
+                    (Sha256ExprKind::Shr32(t1, r), Sha256ExprKind::Shl32(t2, l))
+                    | (Sha256ExprKind::Shl32(t2, l), Sha256ExprKind::Shr32(t1, r))
+                        if t1 == t2 && r.saturating_add(l) == 32 =>
+                    {
+                        Sha256ExprKind::ShiftXor {
+                            base: t1,
+                            rot_mask: 1u32 << r,
+                            shr_mask: 0,
+                        }
+                    }
+                    (Sha256ExprKind::Term(x), Sha256ExprKind::Term(y)) => {
+                        let (lo, hi) = sha256_sort2(x, y);
+                        Sha256ExprKind::BinOr(lo, hi)
+                    }
+                    // Ch Form 2 with outer `|`: `(e & f) | ((~e) & g)`
+                    (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndNot(e, g))
+                    | (Sha256ExprKind::AndNot(e, g), Sha256ExprKind::BinAnd(u, v))
+                        if u == e || v == e =>
+                    {
+                        let f = if u == e { v } else { u };
+                        ch_map
+                            .get(&(e, f, g))
+                            .copied()
+                            .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                    }
+                    // Maj Form 1 with outer `|`: `(a & b) | (c & (a ^ b))`
+                    (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndXor(c, u2, v2))
+                    | (Sha256ExprKind::AndXor(c, u2, v2), Sha256ExprKind::BinAnd(u, v))
+                        if u == u2 && v == v2 =>
+                    {
+                        maj_map
+                            .get(&sha256_sort3(u, v, c))
+                            .copied()
+                            .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                    }
+                    // Maj Form 3: `(a & (b | c)) | (b & c)`
+                    (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndOr(a, u2, v2))
+                    | (Sha256ExprKind::AndOr(a, u2, v2), Sha256ExprKind::BinAnd(u, v))
+                        if u == u2 && v == v2 =>
+                    {
+                        maj_map
+                            .get(&sha256_sort3(a, u, v))
+                            .copied()
+                            .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                    }
+                    // Maj Form 2 with `|`: `(a & b) | (a & c) | (b & c)`
+                    (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::BinAnd(p, q)) => {
+                        if u == p && v != q {
+                            Sha256ExprKind::MajPartial {
+                                a: u,
+                                b: v,
+                                c: q,
+                                is_or: true,
+                            }
+                        } else if u == q && v != p {
+                            Sha256ExprKind::MajPartial {
+                                a: u,
+                                b: v,
+                                c: p,
+                                is_or: true,
+                            }
+                        } else if v == p && u != q {
+                            Sha256ExprKind::MajPartial {
+                                a: v,
+                                b: u,
+                                c: q,
+                                is_or: true,
+                            }
+                        } else if v == q && u != p {
+                            Sha256ExprKind::MajPartial {
+                                a: v,
+                                b: u,
+                                c: p,
+                                is_or: true,
+                            }
+                        } else {
+                            Sha256ExprKind::Unknown
+                        }
+                    }
+                    (
+                        Sha256ExprKind::MajPartial {
+                            a,
+                            b,
+                            c,
+                            is_or: true,
+                        },
+                        Sha256ExprKind::BinAnd(p, q),
+                    )
+                    | (
+                        Sha256ExprKind::BinAnd(p, q),
+                        Sha256ExprKind::MajPartial {
+                            a,
+                            b,
+                            c,
+                            is_or: true,
+                        },
+                    ) if sha256_sort2(b, c) == (p, q) => maj_map
+                        .get(&sha256_sort3(a, b, c))
+                        .copied()
+                        .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term),
+                    _ => Sha256ExprKind::Unknown,
+                };
+                Sha256SymVal { kind, clean32 }
+            }
+            Opcode::BitXor => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let clean32 = va.clean32 && vb.clean32;
+                let kind = if let (Some((b1, r1, s1)), Some((b2, r2, s2))) =
+                    (as_shift_xor(va.kind), as_shift_xor(vb.kind))
+                {
+                    if b1 == b2 && (r1 & r2) == 0 && (s1 & s2) == 0 {
+                        try_classify_shift_xor(b1, r1 | r2, s1 | s2)
+                    } else {
+                        Sha256ExprKind::Unknown
+                    }
+                } else {
+                    match (va.kind, vb.kind) {
+                        (Sha256ExprKind::Shr32(t1, r), Sha256ExprKind::Shl32(t2, l))
+                        | (Sha256ExprKind::Shl32(t2, l), Sha256ExprKind::Shr32(t1, r))
+                            if t1 == t2 && r.saturating_add(l) == 32 =>
+                        {
+                            Sha256ExprKind::ShiftXor {
+                                base: t1,
+                                rot_mask: 1u32 << r,
+                                shr_mask: 0,
+                            }
+                        }
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::Const(c))
+                        | (Sha256ExprKind::Const(c), Sha256ExprKind::Term(x))
+                            if (c as u32) == 0xFFFF_FFFF =>
+                        {
+                            Sha256ExprKind::Not32(x)
+                        }
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::Term(y)) => {
+                            let (lo, hi) = sha256_sort2(x, y);
+                            Sha256ExprKind::BinXor(lo, hi)
+                        }
+                        // Ch Form 1: `g ^ (e & (f ^ g))`
+                        (Sha256ExprKind::Term(g), Sha256ExprKind::AndXor(e, u, v))
+                        | (Sha256ExprKind::AndXor(e, u, v), Sha256ExprKind::Term(g))
+                            if g == u || g == v =>
+                        {
+                            let f = if g == u { v } else { u };
+                            ch_map
+                                .get(&(e, f, g))
+                                .copied()
+                                .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                        }
+                        // Ch Form 2: `(e & f) ^ ((e ^ MASK32) & g)`
+                        (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndNot(e, g))
+                        | (Sha256ExprKind::AndNot(e, g), Sha256ExprKind::BinAnd(u, v))
+                            if u == e || v == e =>
+                        {
+                            let f = if u == e { v } else { u };
+                            ch_map
+                                .get(&(e, f, g))
+                                .copied()
+                                .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                        }
+                        // Maj Form 1: `(a & b) ^ (c & (a ^ b))`
+                        (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndXor(c, u2, v2))
+                        | (Sha256ExprKind::AndXor(c, u2, v2), Sha256ExprKind::BinAnd(u, v))
+                            if u == u2 && v == v2 =>
+                        {
+                            maj_map
+                                .get(&sha256_sort3(u, v, c))
+                                .copied()
+                                .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                        }
+                        // Maj Form 2: `(a & b) ^ (a & c) ^ (b & c)`
+                        (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::BinAnd(p, q)) => {
+                            if u == p && v != q {
+                                Sha256ExprKind::MajPartial {
+                                    a: u,
+                                    b: v,
+                                    c: q,
+                                    is_or: false,
+                                }
+                            } else if u == q && v != p {
+                                Sha256ExprKind::MajPartial {
+                                    a: u,
+                                    b: v,
+                                    c: p,
+                                    is_or: false,
+                                }
+                            } else if v == p && u != q {
+                                Sha256ExprKind::MajPartial {
+                                    a: v,
+                                    b: u,
+                                    c: q,
+                                    is_or: false,
+                                }
+                            } else if v == q && u != p {
+                                Sha256ExprKind::MajPartial {
+                                    a: v,
+                                    b: u,
+                                    c: p,
+                                    is_or: false,
+                                }
+                            } else {
+                                Sha256ExprKind::Unknown
+                            }
+                        }
+                        (
+                            Sha256ExprKind::MajPartial {
+                                a,
+                                b,
+                                c,
+                                is_or: false,
+                            },
+                            Sha256ExprKind::BinAnd(p, q),
+                        )
+                        | (
+                            Sha256ExprKind::BinAnd(p, q),
+                            Sha256ExprKind::MajPartial {
+                                a,
+                                b,
+                                c,
+                                is_or: false,
+                            },
+                        ) if sha256_sort2(b, c) == (p, q) => maj_map
+                            .get(&sha256_sort3(a, b, c))
+                            .copied()
+                            .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term),
+                        _ => Sha256ExprKind::Unknown,
+                    }
+                };
+                Sha256SymVal { kind, clean32 }
+            }
+            Opcode::Add => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let kind = match (as_sum(va.kind), as_sum(vb.kind)) {
+                    (Some(sa), Some(sb)) => match sa.merge(sb) {
+                        Some(merged) => {
+                            if let Some(&tid) = sum_map.get(&merged) {
+                                Sha256ExprKind::Term(tid)
+                            } else if merged.len == 1 && merged.const_u32 == 0 {
+                                Sha256ExprKind::Term(merged.terms[0])
+                            } else {
+                                Sha256ExprKind::Sum(merged)
+                            }
+                        }
+                        None => Sha256ExprKind::Unknown,
+                    },
+                    _ => Sha256ExprKind::Unknown,
+                };
+                Sha256SymVal {
+                    kind,
+                    clean32: false,
+                }
+            }
+            _ => return None,
+        };
+        if let Some(slot) = syms.get_mut(idx) {
+            *slot = res;
+        }
+    }
+
+    // 4. Verify every one of the 8 `RegionStore`s writes `(H[i] + state_64[i]) & MASK32`
+    //    with proven zero upper 32 bits (`clean32 == true`).
+    for (i, opt_val_node) in store_val_nodes.iter().enumerate() {
+        let val_node = (*opt_val_node)?;
+        let sym = syms.get(val_node).copied()?;
+        if !sym.clean32 || sym.kind != Sha256ExprKind::Term(term_hout(i)) {
+            return None;
+        }
+    }
+
+    Some(Sha256CompressPlan {
+        h_slot,
+        h_base,
+        w_slot,
+        w_base,
+    })
+}
+
+/// Emits `CPUID` / `XGETBV` feature detection that leaves in `r11d`:
+/// `SC_CPU_FEAT_PROBED` (`0x1`), `SC_CPU_FEAT_SHA256` (`0x2`, max leaf `>= 7` with
+/// `SSSE3` + `SSE4.1` + `SHA-NI`) and `SC_CPU_FEAT_FMA` (`0x4`, `FMA3` + `AVX` with
+/// YMM state enabled by the OS).
+///
+/// Clobbers `rax`, `rbx`, `rcx`, `rdx`, `r11` and RFLAGS.
+pub(crate) fn emit_x86_64_cpu_feature_mask(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x41, 0xBB, 0x01, 0x00, 0x00, 0x00]); // mov r11d, SC_CPU_FEAT_PROBED
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (leaf 1)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+
+    // Test hook: hide the FMA bit so that FMA hosts take the same branches as
+    // CPUs without it.
+    if crate::aot_fma::force_software() {
+        code.extend_from_slice(&[0x81, 0xE1, 0xFF, 0xEF, 0xFF, 0xFF]); // and ecx, !(1 << 12)
+    }
+
+    // FMA (bit 12), OSXSAVE (bit 27), AVX (bit 28), then XCR0 bits 1-2 (XMM, YMM).
+    code.extend_from_slice(&[0x89, 0xC8]); // mov eax, ecx
+    code.extend_from_slice(&[0x25, 0x00, 0x10, 0x00, 0x18]); // and eax, 0x1800_1000
+    code.extend_from_slice(&[0x3D, 0x00, 0x10, 0x00, 0x18]); // cmp eax, 0x1800_1000
+    code.extend_from_slice(&[0x75, 0x00]); // jne .no_fma
+    let no_leaf1 = code.len();
+    code.push(0x51); // push rcx
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    code.extend_from_slice(&[0x0F, 0x01, 0xD0]); // xgetbv
+    code.push(0x59); // pop rcx
+    code.extend_from_slice(&[0x83, 0xE0, 0x06]); // and eax, 6
+    code.extend_from_slice(&[0x83, 0xF8, 0x06]); // cmp eax, 6
+    code.extend_from_slice(&[0x75, 0x00]); // jne .no_fma
+    let no_ymm = code.len();
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x04]); // or r11d, SC_CPU_FEAT_FMA
+    patch_short_jump(code, no_leaf1);
+    patch_short_jump(code, no_ymm);
+
+    // .no_fma: SHA-256 needs SSSE3 (bit 9), SSE4.1 (bit 19) and leaf 7 SHA.
+    code.extend_from_slice(&[0x81, 0xE1, 0x00, 0x02, 0x08, 0x00]); // and ecx, 0x0008_0200
+    code.extend_from_slice(&[0x81, 0xF9, 0x00, 0x02, 0x08, 0x00]); // cmp ecx, 0x0008_0200
+    code.extend_from_slice(&[0x75, 0x1E]); // jne .done (+30)
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (leaf 0)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0x83, 0xF8, 0x07]); // cmp eax, 7
+    code.extend_from_slice(&[0x72, 0x15]); // jb .done (+21)
+    code.extend_from_slice(&[0xB8, 0x07, 0x00, 0x00, 0x00]); // mov eax, 7 (leaf 7)
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx (subleaf 0)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0xF7, 0xC3, 0x00, 0x00, 0x00, 0x20]); // test ebx, (1 << 29) (SHA)
+    code.extend_from_slice(&[0x74, 0x04]); // jz .done (+4)
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x02]); // or r11d, SC_CPU_FEAT_SHA256
+
+    // .done
+    if test_force_sha256_scalar_fallback() {
+        code.extend_from_slice(&[0x41, 0x83, 0xE3, 0xFD]); // and r11d, !SC_CPU_FEAT_SHA256
+    }
+}
+
+/// Points the short jump whose `rel8` ends at `after` to the end of `code`.
+/// Callers only skip a fixed sequence of a few instructions.
+fn patch_short_jump(code: &mut [u8], after: usize) {
+    let distance = code.len().saturating_sub(after);
+    debug_assert!(distance <= 127);
+    if let Some(rel) = after.checked_sub(1).and_then(|i| code.get_mut(i)) {
+        *rel = distance.to_le_bytes()[0];
+    }
+}
+
+/// Emits a one-time probe caching [`emit_x86_64_cpu_feature_mask`] into
+/// `[r15 + SC_CPU_FEATURES_OFF]`.
+///
+/// Preserves `rbx`, `rdi`, `rsi`, `rbp`, `r8..r10`, `r12..r15`; clobbers `rax`, `rcx`, `rdx`, `r11`;
+/// returns the stored bitmask in `eax`.
+fn emit_sc_probe_cpu_features(code: &mut Vec<u8>) -> Result<(), AotError> {
+    code.push(0x53); // push rbx
+    emit_x86_64_cpu_feature_mask(code);
+    emit_store_r15_reg(code, REG_R11, SC_CPU_FEATURES_OFF);
+    code.extend_from_slice(&[0x44, 0x89, 0xD8]); // mov eax, r11d
+    code.push(0x5B); // pop rbx
+    Ok(())
+}
+
+#[inline]
+fn emit_opt_rex(code: &mut Vec<u8>, w: bool, r: u8, b: u8) {
+    let rex = 0x40
+        | if w { 0x08 } else { 0 }
+        | if r >= 8 { 0x04 } else { 0 }
+        | if b >= 8 { 0x01 } else { 0 };
+    if rex != 0x40 {
+        code.push(rex);
+    }
+}
+
+fn emit_modrm_base_disp(code: &mut Vec<u8>, reg_field: u8, base: u8, disp: i32) {
+    let r = (reg_field & 7) << 3;
+    let b = base & 7;
+    if disp == 0 && b != 5 {
+        code.push(r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+    } else if let Ok(d8) = i8::try_from(disp) {
+        code.push(0x40 | r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+        code.push(d8 as u8);
+    } else {
+        code.push(0x80 | r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+fn emit_movd_xmm_mem32(code: &mut Vec<u8>, xmm: u8, base: u8, disp: i32) {
+    code.push(0x66);
+    emit_opt_rex(code, false, xmm, base);
+    code.extend_from_slice(&[0x0F, 0x6E]);
+    emit_modrm_base_disp(code, xmm, base, disp);
+}
+
+fn emit_pinsrd_xmm_mem32(code: &mut Vec<u8>, xmm: u8, base: u8, disp: i32, lane: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, xmm, base);
+    code.extend_from_slice(&[0x0F, 0x3A, 0x22]);
+    emit_modrm_base_disp(code, xmm, base, disp);
+    code.push(lane & 3);
+}
+
+fn emit_pextrd_gpr32_xmm(code: &mut Vec<u8>, dst_gpr: u8, src_xmm: u8, lane: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, src_xmm, dst_gpr);
+    code.extend_from_slice(&[
+        0x0F,
+        0x3A,
+        0x16,
+        0xC0 | ((src_xmm & 7) << 3) | (dst_gpr & 7),
+        lane & 3,
+    ]);
+}
+
+fn emit_movdqa_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x6F, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_movdqu_xmm_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
+    code.push(0xF3);
+    emit_opt_rex(code, false, dst, base);
+    code.extend_from_slice(&[0x0F, 0x6F]);
+    emit_modrm_base_disp(code, dst, base, disp);
+}
+
+fn emit_movdqu_mem_xmm(code: &mut Vec<u8>, base: u8, disp: i32, src: u8) {
+    code.push(0xF3);
+    emit_opt_rex(code, false, src, base);
+    code.extend_from_slice(&[0x0F, 0x7F]);
+    emit_modrm_base_disp(code, src, base, disp);
+}
+
+fn emit_paddd_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0xFE, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_pshufd_ri(code: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x70, 0xC0 | ((dst & 7) << 3) | (src & 7), imm8]);
+}
+
+fn emit_palignr_rri(code: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x3A, 0x0F, 0xC0 | ((dst & 7) << 3) | (src & 7), imm8]);
+}
+
+fn emit_sha256rnds2(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x38, 0xCB, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_sha256msg1(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x38, 0xCC, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_sha256msg2(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x38, 0xCD, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_mov32_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, src, dst);
+    code.extend_from_slice(&[0x89, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+fn emit_add32_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, src, dst);
+    code.extend_from_slice(&[0x01, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+fn emit_xor32_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, src, dst);
+    code.extend_from_slice(&[0x31, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+fn emit_and32_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, src, dst);
+    code.extend_from_slice(&[0x21, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+fn emit_mov64_mem_r(code: &mut Vec<u8>, base: u8, disp: i32, src: u8) {
+    emit_opt_rex(code, true, src, base);
+    code.push(0x89);
+    emit_modrm_base_disp(code, src, base, disp);
+}
+
+fn emit_mov32_r_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
+    emit_opt_rex(code, false, dst, base);
+    code.push(0x8B);
+    emit_modrm_base_disp(code, dst, base, disp);
+}
+
+fn emit_mov32_mem_r(code: &mut Vec<u8>, base: u8, disp: i32, src: u8) {
+    emit_opt_rex(code, false, src, base);
+    code.push(0x89);
+    emit_modrm_base_disp(code, src, base, disp);
+}
+
+fn emit_add32_r_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
+    emit_opt_rex(code, false, dst, base);
+    code.push(0x03);
+    emit_modrm_base_disp(code, dst, base, disp);
+}
+
+/// Emits a lowered `x86_64` SHA-256 block compression function with:
+/// - Exact Rul `r14` depth + stack-unit budget accounting (`func_frame_units`),
+/// - Exact upfront `OOB (71)` bounds checks on `r_h` and `r_w`,
+/// - Runtime `CPUID` dispatch (including lazy one-time init for `rlfx`),
+/// - Hardware `SHA-NI` fast path (`sha256rnds2`, `sha256msg1`, `sha256msg2`) with full
+///   Windows x64 `xmm6..xmm9` callee-save compliance, and
+/// - Compact 64-round scalar loop fallback sharing the 256-byte `SHA256_K` rodata table.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "self-contained x86_64 SHA-NI fast path, lazy CPUID probe, and compact scalar fallback"
+)]
+fn emit_sc_sha256_compress_func(
+    code: &mut Vec<u8>,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    plan: Sha256CompressPlan,
+    sha256_k_rodata_off: u32,
+    stack_overflow_stub: usize,
+    depth_dominates_stack_units: bool,
+    patches: &mut AotPatchLists,
+    static_sha_ni: bool,
+) -> Result<(), AotError> {
+    let fn_frame_units = func_frame_units(unit_nodes.len());
+    let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
+
+    // 1. Exact Rul packed depth + stack-unit budget check.
+    emit_sc_budget_sub_check(
+        code,
+        REG_R14,
+        budget_delta_u32,
+        stack_overflow_stub,
+        depth_dominates_stack_units,
+        None,
+    )?;
+
+    // 2. Upfront bounds checks matching Tier 0 OOB trap (`exit(71)`).
+    let h_req = plan
+        .h_base
+        .checked_add(8)
+        .ok_or(AotError::UnsupportedGraph("SHA-256 H offset overflow"))?;
+    let w_req = plan
+        .w_base
+        .checked_add(16)
+        .ok_or(AotError::UnsupportedGraph("SHA-256 W offset overflow"))?;
+
+    let emit_len_check =
+        |code: &mut Vec<u8>, slot: usize, req: u64, patches: &mut AotPatchLists| {
+            emit_load_reg_r15(code, REG_RAX, sc_region_off(slot, 8));
+            if let Ok(req32) = i32::try_from(req) {
+                emit_alu64_ri(code, 7, REG_RAX, i64::from(req32)); // cmp rax, req32
+            } else {
+                emit_movabs_reg(code, REG_RDX, req);
+                emit_alu64_rr(code, 0x3B, REG_RAX, REG_RDX); // cmp rax, rdx
+            }
+            code.extend_from_slice(&[0x0F, 0x82, 0x00, 0x00, 0x00, 0x00]); // jb ExitOob71
+            patches
+                .stub_patches
+                .push((code.len() - 4, RuntimeStubKind::ExitOob71));
+        };
+
+    if plan.h_slot == plan.w_slot {
+        emit_len_check(code, plan.h_slot, h_req.max(w_req), patches);
+    } else {
+        emit_len_check(code, plan.h_slot, h_req, patches);
+        emit_len_check(code, plan.w_slot, w_req, patches);
+    }
+
+    // Compute `rdi = &H[0]` and `rsi = &W[0]` (both caller-saved in Rul ABI).
+    emit_load_reg_r15(code, REG_RDI, sc_region_off(plan.h_slot, 0));
+    if plan.h_base > 0 {
+        let h_bytes = plan
+            .h_base
+            .checked_mul(8)
+            .ok_or(AotError::UnsupportedGraph("SHA-256 H byte offset overflow"))?;
+        if let Ok(off32) = i32::try_from(h_bytes) {
+            emit_alu64_ri(code, 0, REG_RDI, i64::from(off32));
+        } else {
+            emit_movabs_reg(code, REG_RDX, h_bytes);
+            emit_alu64_rr(code, 0x03, REG_RDI, REG_RDX);
+        }
+    }
+    emit_load_reg_r15(code, REG_RSI, sc_region_off(plan.w_slot, 0));
+    if plan.w_base > 0 {
+        let w_bytes = plan
+            .w_base
+            .checked_mul(8)
+            .ok_or(AotError::UnsupportedGraph("SHA-256 W byte offset overflow"))?;
+        if let Ok(off32) = i32::try_from(w_bytes) {
+            emit_alu64_ri(code, 0, REG_RSI, i64::from(off32));
+        } else {
+            emit_movabs_reg(code, REG_RDX, w_bytes);
+            emit_alu64_rr(code, 0x03, REG_RSI, REG_RDX);
+        }
+    }
+
+    let direct_hw = static_sha_ni && !test_force_sha256_scalar_fallback();
+    // 3. Runtime CPUID feature check (omitted entirely when `sha_ni` is statically guaranteed).
+    let (lazy_probe_patch, after_probe_pos, fallback_patch) = if direct_hw {
+        // Load RIP-relative pointer to shared 256-byte `SHA256_K` table in `.rodata`/`.rdata`.
+        code.extend_from_slice(&[0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00]); // lea rdx, [rip + K]
+        patches
+            .rodata_patches
+            .push((code.len() - 4, sha256_k_rodata_off));
+        (None, 0usize, None)
+    } else {
+        emit_load_reg_r15(code, REG_RAX, SC_CPU_FEATURES_OFF);
+        code.extend_from_slice(&[0xA8, SC_CPU_FEAT_PROBED as u8]); // test al, 1
+        code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .lazy_probe
+        let lp_patch = code.len() - 4;
+
+        let ap_pos = code.len();
+        // Load RIP-relative pointer to shared 256-byte `SHA256_K` table in `.rodata`/`.rdata`.
+        code.extend_from_slice(&[0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00]); // lea rdx, [rip + K]
+        patches
+            .rodata_patches
+            .push((code.len() - 4, sha256_k_rodata_off));
+
+        code.extend_from_slice(&[0xA8, SC_CPU_FEAT_SHA256 as u8]); // test al, 2
+        code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .scalar_fallback
+        let fb_patch = code.len() - 4;
+        (Some(lp_patch), ap_pos, Some(fb_patch))
+    };
+
+    // 4. Hardware `SHA-NI` fast path (`xmm0..xmm9`).
+    //    Register map:
+    //      xmm0 = MSG (implicit operand to `sha256rnds2`)
+    //      xmm1 = STATE0 = [F, E, B, A] (lane0=F, lane1=E, lane2=B, lane3=A)
+    //      xmm2 = STATE1 = [H, G, D, C] (lane0=H, lane1=G, lane2=D, lane3=C)
+    //      xmm3..xmm6 = MSG0..MSG3 (`W[0..16]` -> rolling schedule)
+    //      xmm7 = TMP (`palignr`), xmm8 = ABEF_SAVE, xmm9 = CDGH_SAVE
+    let win64 = is_win64_target();
+    if win64 {
+        // Microsoft x64 ABI requires preserving non-volatile `xmm6..xmm9` (64B + 8B align = 72B).
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 72]); // sub rsp, 72
+        for (i, xmm) in (6u8..=9u8).enumerate() {
+            emit_movdqu_mem_xmm(code, REG_RSP, i32::try_from(i * 16).unwrap_or(0), xmm);
+        }
+    }
+
+    // Load all 8 initial state words `H[0..8]` (low 32 bits of each `i64`).
+    emit_movd_xmm_mem32(code, 1, REG_RDI, 40); // lane0 = H5 (F)
+    emit_pinsrd_xmm_mem32(code, 1, REG_RDI, 32, 1); // lane1 = H4 (E)
+    emit_pinsrd_xmm_mem32(code, 1, REG_RDI, 8, 2); // lane2 = H1 (B)
+    emit_pinsrd_xmm_mem32(code, 1, REG_RDI, 0, 3); // lane3 = H0 (A)
+
+    emit_movd_xmm_mem32(code, 2, REG_RDI, 56); // lane0 = H7 (H)
+    emit_pinsrd_xmm_mem32(code, 2, REG_RDI, 48, 1); // lane1 = H6 (G)
+    emit_pinsrd_xmm_mem32(code, 2, REG_RDI, 24, 2); // lane2 = H3 (D)
+    emit_pinsrd_xmm_mem32(code, 2, REG_RDI, 16, 3); // lane3 = H2 (C)
+
+    emit_movdqa_rr(code, 8, 1); // xmm8 = ABEF_SAVE
+    emit_movdqa_rr(code, 9, 2); // xmm9 = CDGH_SAVE
+
+    // Load all 16 message words `W[0..16]` BEFORE any write to `H[0..8]` (exact aliasing parity).
+    for g in 0..4usize {
+        let mreg = u8::try_from(3 + g).unwrap_or(3);
+        let base_disp = i32::try_from(g * 32).unwrap_or(0);
+        emit_movd_xmm_mem32(code, mreg, REG_RSI, base_disp);
+        emit_pinsrd_xmm_mem32(code, mreg, REG_RSI, base_disp + 8, 1);
+        emit_pinsrd_xmm_mem32(code, mreg, REG_RSI, base_disp + 16, 2);
+        emit_pinsrd_xmm_mem32(code, mreg, REG_RSI, base_disp + 24, 3);
+    }
+
+    // 16 groups x 4 rounds = 64 rounds of FIPS 180-4 SHA-256 (`xmm3..xmm6` = `MSG0..MSG3`).
+    for k in 0..16usize {
+        let ma = 3u8 + (k & 3) as u8;
+        let mb = 3u8 + ((k + 1) & 3) as u8;
+        let mc = 3u8 + ((k + 2) & 3) as u8;
+        let md = 3u8 + ((k + 3) & 3) as u8;
+
+        emit_movdqu_xmm_mem(code, 0, REG_RDX, i32::try_from(k * 16).unwrap_or(0));
+        emit_paddd_rr(code, 0, ma);
+        emit_sha256rnds2(code, 2, 1);
+        if k < 12 {
+            emit_sha256msg1(code, ma, mb);
+            emit_movdqa_rr(code, 7, md);
+            emit_palignr_rri(code, 7, mc, 4);
+            emit_paddd_rr(code, ma, 7);
+            emit_sha256msg2(code, ma, md);
+        }
+        emit_pshufd_ri(code, 0, 0, 0x0E);
+        emit_sha256rnds2(code, 1, 2);
+    }
+
+    // Add initial state modulo 2^32 and store 8 zero-extended `u32 -> i64` words to `H[0..8]`.
+    emit_paddd_rr(code, 1, 8);
+    emit_paddd_rr(code, 2, 9);
+
+    let store_map: [(u8, u8, i32); 8] = [
+        (1, 3, 0),  // H0 = A
+        (1, 2, 8),  // H1 = B
+        (2, 3, 16), // H2 = C
+        (2, 2, 24), // H3 = D
+        (1, 1, 32), // H4 = E
+        (1, 0, 40), // H5 = F
+        (2, 1, 48), // H6 = G
+        (2, 0, 56), // H7 = H
+    ];
+    for (xmm, lane, disp) in store_map {
+        emit_pextrd_gpr32_xmm(code, REG_RAX, xmm, lane);
+        emit_mov64_mem_r(code, REG_RDI, disp, REG_RAX);
+    }
+
+    if win64 {
+        for (i, xmm) in (6u8..=9u8).enumerate() {
+            emit_movdqu_xmm_mem(code, xmm, REG_RSP, i32::try_from(i * 16).unwrap_or(0));
+        }
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 72]); // add rsp, 72
+    }
+
+    // Shared function epilogue: return 0 in `rax`, restore `r14` budget, `ret`.
+    let epilogue_pos = code.len();
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0x49, 0x81, 0xC6]); // add r14, budget_delta_u32
+    code.extend_from_slice(&budget_delta_u32.to_le_bytes());
+    code.push(0xC3); // ret
+
+    // When `sha_ni` is statically guaranteed, omit both the lazy CPUID probe and scalar fallback.
+    let (Some(lazy_probe_patch), Some(fallback_patch)) = (lazy_probe_patch, fallback_patch) else {
+        return Ok(());
+    };
+
+    // 5. Cold lazy CPUID probe (executed at most once per `r15` context, e.g. `rlfx`).
+    let lazy_probe_pos = code.len();
+    patch_rel32(code, lazy_probe_patch, lazy_probe_pos)?;
+    emit_sc_probe_cpu_features(code)?;
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp .after_probe
+    let back_to_after_probe = code.len() - 4;
+    patch_rel32(code, back_to_after_probe, after_probe_pos)?;
+
+    // 6. Compact 64-round scalar loop fallback (for CPUs without `SHA-NI`).
+    //    Stack frame: `[rsp+0..256) = u32 W[64]`, `[rsp+256] = saved &H[0]`,
+    //    `[rsp+264..272) = 8-byte alignment pad`, `[rsp+272..304) = u32 H_init[8]`.
+    let fallback_pos = code.len();
+    patch_rel32(code, fallback_patch, fallback_pos)?;
+
+    let saved_gprs: [u8; 7] = [REG_RBX, REG_RBP, REG_R12, REG_R13, REG_R8, REG_R9, REG_R10];
+    for &r in &saved_gprs {
+        emit_push_gpr(code, r);
+    }
+    code.extend_from_slice(&[0x48, 0x81, 0xEC]); // sub rsp, 304
+    code.extend_from_slice(&304i32.to_le_bytes());
+    emit_store_rsp_gpr(code, 256, REG_RDI); // save &H[0]
+
+    // Copy `W[0..16]` (low 32 bits of `[rsi + rcx*8]`) into `[rsp + rcx*4]`.
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    let load_w_loop = code.len();
+    code.extend_from_slice(&[0x8B, 0x04, 0xCE]); // mov eax, [rsi + rcx*8]
+    code.extend_from_slice(&[0x89, 0x04, 0x8C]); // mov [rsp + rcx*4], eax
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx
+    code.extend_from_slice(&[0x48, 0x83, 0xF9, 16]); // cmp rcx, 16
+    code.extend_from_slice(&[0x72, 0x00]); // jb load_w_loop
+    let jb_load_w = code.len() - 1;
+    patch_rel8(code, jb_load_w, load_w_loop)?;
+
+    // Expand `W[16..64]` in `[rsp + rcx*4]` (`rcx` is already `16`).
+    let expand_w_loop = code.len();
+    // s0(W[rcx - 15]):
+    code.extend_from_slice(&[0x8B, 0x44, 0x8C, (-60i8) as u8]); // mov eax, [rsp + rcx*4 - 60]
+    emit_mov32_rr(code, REG_RSI, REG_RAX);
+    emit_mov32_rr(code, REG_R8, REG_RAX);
+    emit_shift32_ri(code, 1, REG_RAX, 7); // ror eax, 7
+    emit_shift32_ri(code, 1, REG_RSI, 18); // ror esi, 18
+    emit_shift32_ri(code, 5, REG_R8, 3); // shr r8d, 3
+    emit_xor32_rr(code, REG_RAX, REG_RSI);
+    emit_xor32_rr(code, REG_RAX, REG_R8);
+    // s1(W[rcx - 2]):
+    code.extend_from_slice(&[0x8B, 0x5C, 0x8C, (-8i8) as u8]); // mov ebx, [rsp + rcx*4 - 8]
+    emit_mov32_rr(code, REG_RSI, REG_RBX);
+    emit_mov32_rr(code, REG_R8, REG_RBX);
+    emit_shift32_ri(code, 1, REG_RBX, 17); // ror ebx, 17
+    emit_shift32_ri(code, 1, REG_RSI, 19); // ror esi, 19
+    emit_shift32_ri(code, 5, REG_R8, 10); // shr r8d, 10
+    emit_xor32_rr(code, REG_RBX, REG_RSI);
+    emit_xor32_rr(code, REG_RBX, REG_R8);
+    // W[rcx] = s0 + s1 + W[rcx - 16] + W[rcx - 7]
+    emit_add32_rr(code, REG_RAX, REG_RBX);
+    code.extend_from_slice(&[0x03, 0x44, 0x8C, (-64i8) as u8]); // add eax, [rsp + rcx*4 - 64]
+    code.extend_from_slice(&[0x03, 0x44, 0x8C, (-28i8) as u8]); // add eax, [rsp + rcx*4 - 28]
+    code.extend_from_slice(&[0x89, 0x04, 0x8C]); // mov [rsp + rcx*4], eax
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx
+    code.extend_from_slice(&[0x48, 0x83, 0xF9, 64]); // cmp rcx, 64
+    code.extend_from_slice(&[0x72, 0x00]); // jb expand_w_loop
+    let jb_expand_w = code.len() - 1;
+    patch_rel8(code, jb_expand_w, expand_w_loop)?;
+
+    // Load `a..h` into registers `[r8d, r9d, r10d, r11d, r12d, r13d, ebx, ebp]` and save `H_init[0..8]`.
+    let state_regs: [u8; 8] = [
+        REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_RBX, REG_RBP,
+    ];
+    for (i, &sreg) in state_regs.iter().enumerate() {
+        emit_mov32_r_mem(code, sreg, REG_RDI, i32::try_from(i * 8).unwrap_or(0));
+        emit_mov32_mem_r(code, REG_RSP, 272 + i32::try_from(i * 4).unwrap_or(0), sreg);
+    }
+
+    // 64-round compression loop (`rcx = 0..64`, `rdx = &K[0]`).
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    let round_loop = code.len();
+    // BigSigma1(e = r12d) -> eax
+    emit_mov32_rr(code, REG_RAX, REG_R12);
+    emit_shift32_ri(code, 1, REG_RAX, 6);
+    emit_mov32_rr(code, REG_RSI, REG_R12);
+    emit_shift32_ri(code, 1, REG_RSI, 11);
+    emit_xor32_rr(code, REG_RAX, REG_RSI);
+    emit_mov32_rr(code, REG_RSI, REG_R12);
+    emit_shift32_ri(code, 1, REG_RSI, 25);
+    emit_xor32_rr(code, REG_RAX, REG_RSI);
+    // Ch(e=r12d, f=r13d, g=ebx) = g ^ (e & (f ^ g)) -> esi
+    emit_mov32_rr(code, REG_RSI, REG_R13);
+    emit_xor32_rr(code, REG_RSI, REG_RBX);
+    emit_and32_rr(code, REG_RSI, REG_R12);
+    emit_xor32_rr(code, REG_RSI, REG_RBX);
+    // T1 = BigSigma1 + Ch + h(ebp) + K[rcx] + W[rcx] -> eax (ebp is dead after this add!)
+    emit_add32_rr(code, REG_RAX, REG_RSI);
+    emit_add32_rr(code, REG_RAX, REG_RBP);
+    code.extend_from_slice(&[0x03, 0x04, 0x8A]); // add eax, [rdx + rcx*4]
+    code.extend_from_slice(&[0x03, 0x04, 0x8C]); // add eax, [rsp + rcx*4]
+                                                 // BigSigma0(a = r8d) -> esi
+    emit_mov32_rr(code, REG_RSI, REG_R8);
+    emit_shift32_ri(code, 1, REG_RSI, 2);
+    emit_mov32_rr(code, REG_RDI, REG_R8);
+    emit_shift32_ri(code, 1, REG_RDI, 13);
+    emit_xor32_rr(code, REG_RSI, REG_RDI);
+    emit_mov32_rr(code, REG_RDI, REG_R8);
+    emit_shift32_ri(code, 1, REG_RDI, 22);
+    emit_xor32_rr(code, REG_RSI, REG_RDI);
+    // Maj(a=r8d, b=r9d, c=r10d) = (a & b) ^ (c & (a ^ b)) -> edi (using dead ebp as scratch)
+    emit_mov32_rr(code, REG_RBP, REG_R8);
+    emit_and32_rr(code, REG_RBP, REG_R9);
+    emit_mov32_rr(code, REG_RDI, REG_R8);
+    emit_xor32_rr(code, REG_RDI, REG_R9);
+    emit_and32_rr(code, REG_RDI, REG_R10);
+    emit_xor32_rr(code, REG_RDI, REG_RBP);
+    // T2 = BigSigma0 + Maj -> esi
+    emit_add32_rr(code, REG_RSI, REG_RDI);
+    // Shift working state `[a,b,c,d,e,f,g,h] = [T1+T2, a, b, c, d+T1, e, f, g]`
+    emit_mov32_rr(code, REG_RBP, REG_RBX); // h = g
+    emit_mov32_rr(code, REG_RBX, REG_R13); // g = f
+    emit_mov32_rr(code, REG_R13, REG_R12); // f = e
+    emit_mov32_rr(code, REG_R12, REG_R11); // e = d + T1
+    emit_add32_rr(code, REG_R12, REG_RAX);
+    emit_mov32_rr(code, REG_R11, REG_R10); // d = c
+    emit_mov32_rr(code, REG_R10, REG_R9); // c = b
+    emit_mov32_rr(code, REG_R9, REG_R8); // b = a
+    emit_mov32_rr(code, REG_R8, REG_RAX); // a = T1 + T2
+    emit_add32_rr(code, REG_R8, REG_RSI);
+
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx
+    code.extend_from_slice(&[0x48, 0x83, 0xF9, 64]); // cmp rcx, 64
+    code.extend_from_slice(&[0x0F, 0x82, 0x00, 0x00, 0x00, 0x00]); // jb round_loop
+    let jb_round = code.len() - 4;
+    patch_rel32(code, jb_round, round_loop)?;
+
+    // Add `H_init[0..8]` (32-bit add zero-extends into 64-bit GPR) and store to `H[0..8]`.
+    emit_load_gpr_rsp(code, REG_RDI, 256);
+    for (i, &sreg) in state_regs.iter().enumerate() {
+        emit_add32_r_mem(code, sreg, REG_RSP, 272 + i32::try_from(i * 4).unwrap_or(0));
+        emit_mov64_mem_r(code, REG_RDI, i32::try_from(i * 8).unwrap_or(0), sreg);
+    }
+
+    code.extend_from_slice(&[0x48, 0x81, 0xC4]); // add rsp, 304
+    code.extend_from_slice(&304i32.to_le_bytes());
+    for &r in saved_gprs.iter().rev() {
+        emit_pop_gpr(code, r);
+    }
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp .epilogue
+    let jmp_epilogue = code.len() - 4;
+    patch_rel32(code, jmp_epilogue, epilogue_pos)?;
+    Ok(())
+}
+
+/// Emits `SysClockGettime(clock_id)` with result in `REG_RAX`.
+///
+/// On Linux ELF standalone binaries where `AT_SYSINFO_EHDR` resolved `__vdso_clock_gettime`,
+/// invokes the vDSO user-space fast path with full SysV AMD64 ABI compliance (preserving
+/// Rul's `r8`/`r9`/`r10` and 16-byte stack alignment); otherwise falls back to
+/// `SYS_clock_gettime (228)`.
 fn emit_sc_sys_clock_gettime(
     code: &mut Vec<u8>,
     clock_id_home: ScHome,
@@ -5971,7 +9807,36 @@ fn emit_sc_sys_clock_gettime(
     let einval_patch = code.len() - 4;
 
     emit_lea_r15_disp(code, REG_RSI, SC_SYS_STRUCT_OFF);
+
+    // Fast path: call cached Linux vDSO `__vdso_clock_gettime(rdi, rsi)` if resolved (`!= 0`).
+    emit_load_reg_r15(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; jz syscall_fallback
+    let fallback_patch = code.len() - 4;
+
+    // Preserve Rul callee-saved GPRs that are caller-saved under SysV AMD64 (`r8, r9, r10`).
+    emit_store_r15_reg(code, REG_R8, SC_R15_SAVE_OFF + 24);
+    emit_store_r15_reg(code, REG_R9, SC_R15_SAVE_OFF + 32);
+    emit_store_r15_reg(code, REG_R10, SC_R15_SAVE_OFF + 40);
+    // Align `rsp` to 16 bytes before `call rax`, saving original `rsp` at `[rsp]`.
+    emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+    code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    emit_push_gpr(code, REG_R11); // rsp % 16 == 0, [rsp] = orig_rsp
+    code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    code.push(0x5C); // pop rsp (restores exact orig_rsp without modifying eax)
+    code.extend_from_slice(&[0x48, 0x98]); // cdqe (sign-extend 32-bit int return in eax -> rax)
+    emit_load_reg_r15(code, REG_R8, SC_R15_SAVE_OFF + 24);
+    emit_load_reg_r15(code, REG_R9, SC_R15_SAVE_OFF + 32);
+    emit_load_reg_r15(code, REG_R10, SC_R15_SAVE_OFF + 40);
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp check_ret
+    let vdso_done_patch = code.len() - 4;
+
+    let fallback_pos = code.len();
+    patch_rel32(code, fallback_patch, fallback_pos)?;
     code.extend_from_slice(&[0xB8, 0xE4, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 228 (SYS_clock_gettime); syscall
+
+    let check_ret_pos = code.len();
+    patch_rel32(code, vdso_done_patch, check_ret_pos)?;
     code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; js done
     let done_patch_err = code.len() - 4;
 
@@ -5998,7 +9863,13 @@ fn emit_sc_sys_clock_gettime(
 }
 
 /// Emits `SysExit(code)` clamping `code` to `0..=63` and invoking `SYS_exit_group (231)`.
-fn emit_sc_sys_exit_clamped(code: &mut Vec<u8>, code_home: ScHome, spill_base_slot: u32) {
+fn emit_sc_sys_exit_clamped(
+    code: &mut Vec<u8>,
+    code_home: ScHome,
+    spill_base_slot: u32,
+    has_epoll_create: bool,
+    patches: &mut AotPatchLists,
+) {
     emit_load_home_into_gpr(code, REG_RDI, code_home, spill_base_slot);
     code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
     code.extend_from_slice(&[0x48, 0x85, 0xFF]); // test rdi, rdi
@@ -6011,6 +9882,11 @@ fn emit_sc_sys_exit_clamped(code: &mut Vec<u8>, code_home: ScHome, spill_base_sl
         let patch_pos = code.len() - 4;
         WIN64_EXIT_JUMPS.with(|v| v.borrow_mut().push(patch_pos));
     } else {
+        if has_epoll_create {
+            code.push(0x57); // push rdi
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringFlushAll);
+            code.push(0x5F); // pop rdi
+        }
         code.extend_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]); // mov eax, 231 (SYS_exit_group)
         code.extend_from_slice(&[0x0F, 0x05]); // syscall
     }
@@ -6759,7 +10635,7 @@ fn emit_sc_sys_accept(
 
     emit_sc_relocate_os_fd_ge3(code, &mut release_fail_patches)?;
 
-    // Build child tag_flags inheriting parent's IPv6 bit.
+    // Build child tag_flags inheriting parent's IPv6 bit, plus ACCEPTED & NONBLOCK bits for io_uring.
     code.extend_from_slice(&[0x44, 0x89, 0xEA]); // mov edx, r13d
     code.extend_from_slice(&[0x83, 0xE2, SC_VFD_SOCK_IPV6]); // and edx, 0x40
     code.extend_from_slice(&[
@@ -6767,6 +10643,12 @@ fn emit_sc_sys_accept(
         0xCA,
         SC_VFD_KIND_SOCKET | SC_VFD_CAN_READ | SC_VFD_CAN_WRITE,
     ]); // or edx, 0x32
+    code.extend_from_slice(&[0x81, 0xCA]); // or edx, VFD_SOCK_ACCEPTED
+    code.extend_from_slice(&crate::aot_io_uring::VFD_SOCK_ACCEPTED.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xF7, 0xC4, 0x00, 0x08, 0x00, 0x00]); // test r12d, SOCK_NONBLOCK (0x800)
+    code.extend_from_slice(&[0x74, 0x06]); // jz +6
+    code.extend_from_slice(&[0x81, 0xCA]); // or edx, VFD_SOCK_NONBLOCK
+    code.extend_from_slice(&crate::aot_io_uring::VFD_SOCK_NONBLOCK.to_le_bytes());
 
     emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
     code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xC1]); // lea rcx, [rcx + r8*8]
@@ -6915,6 +10797,7 @@ fn emit_sc_sys_sendto_or_recvfrom(
     code: &mut Vec<u8>,
     is_send: bool,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     buf_slot: usize,
     fd_home: ScHome,
     buf_off_home: ScHome,
@@ -6923,6 +10806,7 @@ fn emit_sc_sys_sendto_or_recvfrom(
     addr_off_home: Option<ScHome>,
     addr_len_home: Option<ScHome>,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, fd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -7034,6 +10918,39 @@ fn emit_sc_sys_sendto_or_recvfrom(
         emit_load_reg_r15(code, REG_RCX, SC_SYS_ARG1_OFF);
         emit_alu64_rr(code, 0x03, REG_RSI, REG_RCX); // buf_ptr
         emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF); // buf_len
+                                                           // A send with an address also enters `IoUringWrite`, with `len = -1`: the stub drains any
+                                                           // staged bytes first, forgets the socket's send credit and falls through.
+        if has_epoll_create && (is_send || addr_slot_opt.is_none()) {
+            code.push(0x57); // push rdi (os_fd)
+            code.push(0x56); // push rsi (buf_ptr)
+            code.push(0x52); // push rdx (buf_len)
+            if addr_slot_opt.is_some() {
+                code.extend_from_slice(&[0x48, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF]);
+                // mov rdx, -1
+            }
+            emit_mov_gpr_gpr(code, REG_RCX, REG_RAX); // tag_flags
+            emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // guest vfd
+            emit_call_runtime_stub(
+                code,
+                patches,
+                if is_send {
+                    RuntimeStubKind::IoUringWrite
+                } else {
+                    RuntimeStubKind::IoUringRead
+                },
+            );
+            code.push(0x5A); // pop rdx
+            code.push(0x5E); // pop rsi
+            code.push(0x5F); // pop rdi
+            emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+            done_patches.push(code.len() - 4);
+            if addr_slot_opt.is_none() {
+                // Restore r8 = 0, r9 = 0 for fallback SYS_sendto/SYS_recvfrom (addr=none).
+                code.extend_from_slice(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+            }
+        }
         if is_send {
             code.extend_from_slice(&[0x41, 0xBA, 0x00, 0x40, 0x00, 0x00]); // mov r10d, 0x4000 (MSG_NOSIGNAL)
         } else {
@@ -7068,12 +10985,13 @@ fn emit_sc_sys_sendto_or_recvfrom(
     Ok(())
 }
 
-/// Emits `SysEpollCreate(flags)` via `SYS_epoll_create1 (291)` with `EPOLL_CLOEXEC` always OR-ed
-/// and Virtual FD Table registration (`SC_VFD_KIND_EPOLL`).
+/// Emits `SysEpollCreate(flags)` probing Linux `io_uring` first (with automatic fallback to
+/// `SYS_epoll_create1 (291)` with `EPOLL_CLOEXEC` always OR-ed) and Virtual FD Table registration.
 fn emit_sc_sys_epoll_create(
     code: &mut Vec<u8>,
     flags_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, flags_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -7103,6 +11021,12 @@ fn emit_sc_sys_epoll_create(
 
     emit_sc_vfd_alloc_slot_r8(code, &mut emfile_patches)?;
 
+    // Try Linux io_uring backend first; falls back seamlessly to SYS_epoll_create1 on any error or RUL_IO_URING=0.
+    emit_mov_gpr_gpr(code, REG_RDI, REG_R8);
+    emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringCreate);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x89, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; jns publish_vfd
+    let io_uring_ok_patch = code.len() - 4;
+
     emit_mov_gpr_gpr(code, REG_RDI, REG_R14);
     let cloexec_bits = SYS_EPOLL_CLOEXEC as u64;
     emit_movabs_reg(code, REG_RAX, cloexec_bits);
@@ -7114,6 +11038,8 @@ fn emit_sc_sys_epoll_create(
 
     emit_sc_relocate_os_fd_ge3(code, &mut release_fail_patches)?;
 
+    let publish_vfd_pos = code.len();
+    patch_rel32(code, io_uring_ok_patch, publish_vfd_pos)?;
     emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
     code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xC1]); // lea rcx, [rcx + r8*8]
     code.extend_from_slice(&[0x89, 0x01]); // mov dword ptr [rcx], eax
@@ -7153,12 +11079,14 @@ fn emit_sc_sys_epoll_create(
 fn emit_sc_sys_epoll_ctl(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     epfd_home: ScHome,
     op_home: ScHome,
     fd_home: ScHome,
     events_home: ScHome,
     token_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, epfd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -7171,10 +11099,15 @@ fn emit_sc_sys_epoll_ctl(
     emit_load_home_into_gpr(code, REG_RAX, token_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG4_OFF);
 
-    emit_sc_sys_epoll_ctl_body(code, has_vfd_table)
+    emit_sc_sys_epoll_ctl_body(code, has_vfd_table, has_epoll_create, patches)
 }
 
-fn emit_sc_sys_epoll_ctl_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result<(), AotError> {
+fn emit_sc_sys_epoll_ctl_body(
+    code: &mut Vec<u8>,
+    has_vfd_table: bool,
+    has_epoll_create: bool,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
     if is_win64_target() {
@@ -7279,6 +11212,30 @@ fn emit_sc_sys_epoll_ctl_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result
 
         let do_ctl_pos = code.len();
         patch_rel32(code, do_ctl_patch, do_ctl_pos)?;
+        if has_epoll_create {
+            // Try io_uring ctl handler if epfd is an io_uring instance; else fall through to SYS_epoll_ctl.
+            code.extend_from_slice(&[0x41, 0x51]); // push r9 (os_epfd)
+            code.extend_from_slice(&[0x41, 0x52]); // push r10 (epoll_event ptr or NULL)
+            code.push(0x52); // push rdx (os_target_fd)
+            code.push(0x56); // push rsi (op)
+            emit_mov_gpr_gpr(code, REG_RDI, REG_R12); // epfd
+            emit_mov_gpr_gpr(code, REG_RCX, REG_RDX); // os_target_fd
+            emit_mov_gpr_gpr(code, REG_RDX, REG_R14); // target_vfd
+            emit_load_reg_r15(code, REG_R8, SC_SYS_ARG3_OFF); // events
+            emit_load_reg_r15(code, REG_R9, SC_SYS_ARG4_OFF); // token
+                                                              // Load target tag_flags into r10d from [vfd_base + r14*8 + 4]
+            emit_load_reg_r15(code, REG_R10, SC_VFD_BASE_OFF);
+            code.extend_from_slice(&[0x47, 0x8B, 0x54, 0xF2, 0x04]); // mov r10d, dword ptr [r10 + r14*8 + 4]
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringCtl);
+            code.push(0x5E); // pop rsi
+            code.push(0x5A); // pop rdx
+            code.extend_from_slice(&[0x41, 0x5A]); // pop r10
+            code.extend_from_slice(&[0x41, 0x59]); // pop r9
+            emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+            done_patches.push(code.len() - 4);
+        }
         emit_mov_gpr_gpr(code, REG_RDI, REG_R9); // os_epfd
         code.extend_from_slice(&[0xB8, 0xE9, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 233 (SYS_epoll_ctl); syscall
         code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
@@ -7309,12 +11266,14 @@ fn emit_sc_sys_epoll_ctl_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result
 fn emit_sc_sys_epoll_wait(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     out_slot: usize,
     epfd_home: ScHome,
     out_off_home: ScHome,
     max_events_home: ScHome,
     timeout_ms_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, epfd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -7384,6 +11343,29 @@ fn emit_sc_sys_epoll_wait(
         code.extend_from_slice(&[0xB8, 0xFF, 0xFF, 0xFF, 0x7F]); // mov eax, 0x7FFFFFFF
         emit_alu64_rr(code, 0x3B, REG_R10, REG_RAX); // cmp r10, rax
         code.extend_from_slice(&[0x4C, 0x0F, 0x4F, 0xD0]); // cmovg r10, rax
+
+        if has_epoll_create {
+            // Try io_uring wait handler first (supports full max_events 1..=1024); fall back to SYS_epoll_wait.
+            code.push(0x57); // push rdi (os_epfd)
+            code.push(0x56); // push rsi (SC_EPOLL_EVENTS_OFF)
+            code.push(0x52); // push rdx (min(max_events, 64))
+            code.extend_from_slice(&[0x41, 0x52]); // push r10 (timeout_ms)
+            emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // guest epfd
+            emit_load_reg_r15(code, REG_RSI, sc_region_off(out_slot, 0));
+            emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG1_OFF);
+            code.extend_from_slice(&[0x48, 0xC1, 0xE0, 0x03, 0x48, 0x01, 0xC6]); // rsi = out_base + out_off*8
+            emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF); // full max_events
+            emit_mov_gpr_gpr(code, REG_RCX, REG_R10); // clamped timeout_ms
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringWait);
+            code.extend_from_slice(&[0x41, 0x5A]); // pop r10
+            code.push(0x5A); // pop rdx
+            code.push(0x5E); // pop rsi
+            code.push(0x5F); // pop rdi
+            emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+            done_patches.push(code.len() - 4);
+        }
 
         let retry_pos = code.len();
         code.extend_from_slice(&[0xB8, 0xE8, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 232 (SYS_epoll_wait); syscall
@@ -8749,6 +12731,7 @@ fn emit_sc_sys_mmap_anon_or_branch(code: &mut Vec<u8>, fail_patches: &mut Vec<us
     code.extend_from_slice(&[0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mmap
     code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x0F, 0x83, 0, 0, 0, 0]);
     fail_patches.push(code.len() - 4);
+    emit_sc_sys_madvise_nohugepage_if_large(code);
 }
 
 /// Emits the shared POSIX `pthread_create` worker entry trampoline (`void *fn(void *startup_ptr)`).
@@ -9104,6 +13087,10 @@ fn emit_sc_task_spawn(
         emit_store_r9_disp(code, REG_RAX, SC_VFD_BASE_OFF);
         emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
         emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_CPU_FEATURES_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_CPU_FEATURES_OFF);
         emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
         emit_store_r9_disp(code, REG_RBX, SC_WORKER_SLOT_PTR_OFF);
 
@@ -9263,6 +13250,10 @@ fn emit_sc_task_spawn(
         emit_store_r9_disp(code, REG_RAX, SC_VFD_BASE_OFF);
         emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
         emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_CPU_FEATURES_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_CPU_FEATURES_OFF);
         emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
 
         // 5. Build 64-byte startup frame at `rsi = stack_mmap_base + stack_total_bytes - 64`.
@@ -10306,8 +14297,18 @@ fn emit_sc_cast(
     home_a: ScHome,
     dst_home: ScHome,
     spill_base_slot: u32,
+    u8_already_zero_ext: bool,
 ) -> Result<(), AotError> {
     match (src_elem, dst_elem) {
+        (ElemType::U8, ElemType::I64) if u8_already_zero_ext => {
+            if let (Some(src_r), Some(dst_r)) = (home_a.gpr_reg(), dst_home.gpr_reg()) {
+                if src_r != dst_r {
+                    emit_mov_gpr32_gpr32(code, dst_r, src_r);
+                }
+            } else {
+                emit_move_home_to_home(code, dst_home, home_a, spill_base_slot);
+            }
+        }
         (ElemType::I64, ElemType::U8) | (ElemType::U8, ElemType::I64) => {
             let dst_r = dst_home.gpr_reg().unwrap_or(REG_RAX);
             if let Some(src_r) = home_a.gpr_reg() {
@@ -10749,7 +14750,7 @@ fn emit_sc_int_binary(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "self-contained shift emitter handling immediate and dynamic shift counts"
+    reason = "self-contained shift emitter handling immediate, dynamic, and BMI2 shift counts"
 )]
 fn emit_sc_shift(
     code: &mut Vec<u8>,
@@ -10760,6 +14761,7 @@ fn emit_sc_shift(
     dst_home: ScHome,
     rcx_live: bool,
     spill_base_slot: u32,
+    use_bmi2: bool,
 ) {
     let is_u8 = elem == ElemType::U8;
     // Constant shift amount fast path (zero `rcx` traffic).
@@ -10786,6 +14788,54 @@ fn emit_sc_shift(
                 _ => 7,
             };
             emit_shift64_ri(code, ext, dst_r, cnt);
+        }
+        emit_store_gpr_into_home(code, dst_home, dst_r, spill_base_slot);
+        return;
+    }
+
+    // Static `BMI2` path: emit flag-free `shlx`/`shrx`/`sarx` with zero `rcx` constraint or spills.
+    if use_bmi2 {
+        let dst_r = dst_home.gpr_reg().unwrap_or(REG_RAX);
+        if is_u8 {
+            emit_load_home_into_gpr(code, REG_R11, home_b, spill_base_slot);
+            emit_alu32_ri(code, 4, REG_R11, 7); // and r11d, 7
+            let val_r = if let Some(r) = home_a.gpr_reg() {
+                r
+            } else {
+                emit_load_home_into_gpr(code, REG_RAX, home_a, spill_base_slot);
+                REG_RAX
+            };
+            let shift_op = if opcode == Opcode::Shl {
+                Opcode::Shl
+            } else {
+                Opcode::ShrU
+            };
+            emit_bmi2_shift_rrr(code, shift_op, false, dst_r, val_r, REG_R11);
+            if opcode == Opcode::Shl {
+                emit_alu32_ri(code, 4, dst_r, 0xFF);
+            }
+        } else {
+            let (val_r, cnt_r) = if home_a.gpr_reg().is_none() && home_b.gpr_reg() == Some(REG_RAX)
+            {
+                emit_mov_gpr_gpr(code, REG_R11, REG_RAX);
+                emit_load_home_into_gpr(code, REG_RAX, home_a, spill_base_slot);
+                (REG_RAX, REG_R11)
+            } else {
+                let vr = if let Some(r) = home_a.gpr_reg() {
+                    r
+                } else {
+                    emit_load_home_into_gpr(code, REG_RAX, home_a, spill_base_slot);
+                    REG_RAX
+                };
+                let cr = if let Some(r) = home_b.gpr_reg() {
+                    r
+                } else {
+                    emit_load_home_into_gpr(code, REG_R11, home_b, spill_base_slot);
+                    REG_R11
+                };
+                (vr, cr)
+            };
+            emit_bmi2_shift_rrr(code, opcode, true, dst_r, val_r, cnt_r);
         }
         emit_store_gpr_into_home(code, dst_home, dst_r, spill_base_slot);
         return;
@@ -10824,11 +14874,15 @@ pub(crate) struct ScUnitMeta {
     pub(crate) local_used: [bool; 64],
     pub(crate) local_score: [u64; 64],
     pub(crate) has_x87: bool,
+    pub(crate) has_ssa_barrier_span: bool,
 }
 
 #[inline]
 fn sc_record_use(scratch: &mut ScUnitScratch, v: usize, at_idx: usize) -> Option<ElemType> {
     let at_u32 = u32::try_from(at_idx).unwrap_or(u32::MAX);
+    if let Some(n) = scratch.total_uses.get_mut(v) {
+        *n = n.saturating_add(1);
+    }
     if let Some(info) = scratch.nodes.get_mut(v) {
         info.inc_use();
         if at_u32 > info.last_use {
@@ -11106,6 +15160,161 @@ fn sc_analyze_sys_chan_task_op(
     }
 }
 
+pub(crate) const SC_ROT_DEAD: u8 = 0xFE;
+pub(crate) const SC_ROT_JOIN: u8 = 0xFF;
+const SC_LOW32: u64 = 0xFFFF_FFFF;
+
+fn sc_const_u32(unit_nodes: &[crate::bytecode::NodeFrame], v: usize) -> Option<u64> {
+    let f = unit_nodes.get(v)?;
+    if f.opcode != Opcode::ConstI64 {
+        return None;
+    }
+    u64::try_from(f.decode_const_i64())
+        .ok()
+        .filter(|&c| c <= SC_LOW32)
+}
+
+/// True when the instruction defining `v` alone guarantees `0 <= v < 2^32`.
+fn sc_below_2_32(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    v: usize,
+) -> bool {
+    let Some(f) = unit_nodes.get(v) else {
+        return false;
+    };
+    if scratch.node_elem(v) != ElemType::I64 {
+        return false;
+    }
+    match f.opcode {
+        Opcode::BitAnd => {
+            sc_const_u32(unit_nodes, f.in_a as usize).is_some()
+                || sc_const_u32(unit_nodes, f.in_b as usize).is_some()
+        }
+        Opcode::ShrU => {
+            sc_const_u32(unit_nodes, f.in_b as usize).is_some_and(|c| (32..=63).contains(&c))
+        }
+        Opcode::Cast => matches!(
+            scratch.node_elem(f.in_a as usize),
+            ElemType::U8 | ElemType::BoolMask
+        ),
+        _ => false,
+    }
+}
+
+/// Matches `(x >> k) | (x << (32 - k))` and returns `(shr_node, shl_node, k)`.
+fn sc_match_rotate(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    or_idx: usize,
+    last_control: usize,
+) -> Option<(usize, usize, u8)> {
+    let or = unit_nodes.get(or_idx)?;
+    if scratch.node_elem(or_idx) != ElemType::I64 {
+        return None;
+    }
+    let (a, b) = (or.in_a as usize, or.in_b as usize);
+    let (shr, shl) = match (unit_nodes.get(a)?.opcode, unit_nodes.get(b)?.opcode) {
+        (Opcode::ShrU, Opcode::Shl) => (a, b),
+        (Opcode::Shl, Opcode::ShrU) => (b, a),
+        _ => return None,
+    };
+    let (shr_f, shl_f) = (unit_nodes.get(shr)?, unit_nodes.get(shl)?);
+    let x = shr_f.in_a as usize;
+    let single_use =
+        |v: usize| scratch.total_uses.get(v) == Some(&1) && scratch.node_elem(v) == ElemType::I64;
+    if shl_f.in_a as usize != x || !single_use(shr) || !single_use(shl) {
+        return None;
+    }
+    let k = sc_const_u32(unit_nodes, shr_f.in_b as usize)?;
+    let m = sc_const_u32(unit_nodes, shl_f.in_b as usize)?;
+    if !(1..=31).contains(&k) || k.saturating_add(m) != 32 {
+        return None;
+    }
+    // Straight-line from the definition of `x`, so its home holds this very value.
+    if x <= last_control || !sc_below_2_32(unit_nodes, scratch, x) {
+        return None;
+    }
+    Some((shr, shl, u8::try_from(k).ok()?))
+}
+
+/// Marks 32-bit rotate idioms whose upper 32 result bits are never observed.
+/// Two linear passes, and the second only when a candidate exists.
+fn sc_mark_rotates(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    output_node_opt: Option<usize>,
+    scratch: &mut ScUnitScratch,
+) {
+    let mut last_control = 0usize;
+    let mut found = false;
+    for (idx, f) in unit_nodes.iter().enumerate() {
+        match f.opcode {
+            Opcode::Func
+            | Opcode::Block
+            | Opcode::Loop
+            | Opcode::If
+            | Opcode::Else
+            | Opcode::End
+            | Opcode::Br
+            | Opcode::BrIf
+            | Opcode::BrTable
+            | Opcode::Return => last_control = idx,
+            Opcode::BitOr if sc_match_rotate(unit_nodes, scratch, idx, last_control).is_some() => {
+                if let Some(code) = scratch.rot.get_mut(idx) {
+                    *code = SC_ROT_JOIN;
+                    found = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !found {
+        return;
+    }
+
+    // Users always follow their operands, so a reverse walk sees every user of a node first.
+    scratch.low_uses.clear();
+    scratch.low_uses.resize(unit_nodes.len(), 0);
+    for (idx, f) in unit_nodes.iter().enumerate().rev() {
+        let low_only = output_node_opt != Some(idx)
+            && scratch.low_uses.get(idx) == scratch.total_uses.get(idx);
+        let (a, b) = (f.in_a as usize, f.in_b as usize);
+        let low_operands: [Option<usize>; 2] = if scratch.node_elem(idx) == ElemType::I64 {
+            match f.opcode {
+                Opcode::BitAnd if sc_const_u32(unit_nodes, b).is_some() => [Some(a), None],
+                Opcode::BitAnd if sc_const_u32(unit_nodes, a).is_some() => [Some(b), None],
+                Opcode::BitXor | Opcode::Add if low_only => [Some(a), Some(b)],
+                _ => [None, None],
+            }
+        } else {
+            [None, None]
+        };
+        for v in low_operands.into_iter().flatten() {
+            if let Some(n) = scratch.low_uses.get_mut(v) {
+                *n = n.saturating_add(1);
+            }
+        }
+        if scratch.rot.get(idx) != Some(&SC_ROT_JOIN) {
+            continue;
+        }
+        let parts = if low_only {
+            sc_match_rotate(unit_nodes, scratch, idx, 0)
+        } else {
+            None
+        };
+        if let Some((shr, shl, k)) = parts {
+            if let Some(code) = scratch.rot.get_mut(shr) {
+                *code = k;
+            }
+            if let Some(code) = scratch.rot.get_mut(shl) {
+                *code = SC_ROT_DEAD;
+            }
+        } else if let Some(code) = scratch.rot.get_mut(idx) {
+            *code = 0;
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single-pass O(N) liveness, loop-extension, local-scoring, and branch-fusion pre-scan"
@@ -11148,6 +15357,7 @@ pub(crate) fn sc_analyze_unit(
     }
 
     let record_use = sc_record_use;
+    let mut cur_if_depth: u16 = 0;
 
     for (idx, frame) in unit_nodes.iter().enumerate() {
         let loop_depth_u16 = u16::try_from(scratch.loop_stack.len()).unwrap_or(u16::MAX);
@@ -11202,6 +15412,21 @@ pub(crate) fn sc_analyze_unit(
                 if let Some(ls) = local_score.get_mut(slot) {
                     *ls = ls.saturating_add(weight);
                 }
+                if slot < 64 {
+                    if let Some(&top_li) = scratch.loop_info_stack.last() {
+                        if let Some(li) = scratch.loop_infos.get_mut(top_li) {
+                            li.used_mask |= 1u64 << slot;
+                            let step: u16 = if cur_if_depth > li.entry_if_depth {
+                                1
+                            } else {
+                                2
+                            };
+                            if let Some(w) = li.access_weight.get_mut(slot) {
+                                *w = w.saturating_add(step);
+                            }
+                        }
+                    }
+                }
             }
             Opcode::LocalSet => {
                 let slot = frame.in_a as usize;
@@ -11222,6 +15447,22 @@ pub(crate) fn sc_analyze_unit(
                 }
                 if let Some(ls) = local_score.get_mut(slot) {
                     *ls = ls.saturating_add(weight);
+                }
+                if slot < 64 {
+                    if let Some(&top_li) = scratch.loop_info_stack.last() {
+                        if let Some(li) = scratch.loop_infos.get_mut(top_li) {
+                            li.used_mask |= 1u64 << slot;
+                            li.dirty_mask |= 1u64 << slot;
+                            let step: u16 = if cur_if_depth > li.entry_if_depth {
+                                1
+                            } else {
+                                2
+                            };
+                            if let Some(w) = li.access_weight.get_mut(slot) {
+                                *w = w.saturating_add(step);
+                            }
+                        }
+                    }
                 }
                 let mut cur = scratch
                     .local_get_head
@@ -11339,6 +15580,11 @@ pub(crate) fn sc_analyze_unit(
                 scratch.has_any_loop = true;
                 scratch.ctrl_scan.push((Opcode::Loop, idx_u32));
                 scratch.loop_stack.push(idx_u32);
+                let li_idx = scratch.loop_infos.len();
+                scratch
+                    .loop_infos
+                    .push(ScLoopInfo::new(idx_u32, cur_if_depth));
+                scratch.loop_info_stack.push(li_idx);
             }
             Opcode::If | Opcode::BrIf => {
                 record_use(scratch, a_idx, idx);
@@ -11423,6 +15669,7 @@ pub(crate) fn sc_analyze_unit(
                     }
                 }
                 if frame.opcode == Opcode::If {
+                    cur_if_depth = cur_if_depth.saturating_add(1);
                     scratch.ctrl_scan.push((Opcode::If, idx_u32));
                 }
             }
@@ -11451,8 +15698,45 @@ pub(crate) fn sc_analyze_unit(
                         hdr_info.elem_flags |= FLAG_SCOPE_HAS_RESULT;
                     }
                 }
+                if hdr_op == Opcode::If {
+                    cur_if_depth = cur_if_depth.saturating_sub(1);
+                }
                 if hdr_op == Opcode::Loop {
                     let _ = scratch.loop_stack.pop();
+                    if let Some(child_li) = scratch.loop_info_stack.pop() {
+                        let had_bar = scratch
+                            .barrier_positions
+                            .last()
+                            .is_some_and(|&b| b >= hdr_idx);
+                        let child_copy = if let Some(child) = scratch.loop_infos.get_mut(child_li) {
+                            child.end_node_idx = idx_u32;
+                            child.has_barrier |= had_bar;
+                            Some(*child)
+                        } else {
+                            None
+                        };
+                        if let (Some(child), Some(&parent_li)) =
+                            (child_copy, scratch.loop_info_stack.last())
+                        {
+                            if let Some(parent) = scratch.loop_infos.get_mut(parent_li) {
+                                parent.has_barrier |= child.has_barrier;
+                                parent.has_inner_loop = true;
+                                parent.used_mask |= child.used_mask;
+                                parent.dirty_mask |= child.dirty_mask;
+                                let mut um = child.used_mask;
+                                while um != 0 {
+                                    let s = um.trailing_zeros() as usize;
+                                    um &= um - 1;
+                                    if let (Some(&cw), Some(pw)) = (
+                                        child.access_weight.get(s),
+                                        parent.access_weight.get_mut(s),
+                                    ) {
+                                        *pw = pw.saturating_add(cw.saturating_mul(4));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 // Update `def_loop_depth` (stored in `home_data` during analysis) of `End` to match its header.
                 let hdr_depth = scratch
@@ -11734,11 +16018,272 @@ pub(crate) fn sc_analyze_unit(
         }
     }
 
+    sc_mark_rotates(unit_nodes, output_node_opt, scratch);
+
+    let mut has_ssa_barrier_span = false;
+    let has_barriers = !scratch.barrier_positions.is_empty();
+    let has_loops = !scratch.loop_infos.is_empty();
+    if has_barriers || has_loops {
+        // Identify the top-5 non-F64 locals (guaranteed pinned in callee-saved GPRs on both
+        // x86_64 and AArch64) so aliased `LocalGet`s on those slots do not falsely trigger
+        // `has_ssa_barrier_span`.
+        let mut top5_gpr_mask: u64 = 0;
+        if has_barriers {
+            let mut gpr_ranks = [(0u64, 0usize); 64];
+            let mut gpr_rank_len = 0usize;
+            for slot in 0..64usize {
+                if local_used.get(slot).copied().unwrap_or(false)
+                    && local_elem.get(slot).copied() != Some(ElemType::F64)
+                {
+                    if let Some(dst) = gpr_ranks.get_mut(gpr_rank_len) {
+                        *dst = (local_score.get(slot).copied().unwrap_or(0), slot);
+                        gpr_rank_len += 1;
+                    }
+                }
+            }
+            let rank_slice = gpr_ranks.get_mut(..gpr_rank_len).unwrap_or(&mut []);
+            rank_slice.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_sc, slot) in rank_slice.iter().take(5) {
+                top5_gpr_mask |= 1u64 << slot;
+            }
+        }
+        if has_loops {
+            scratch.live_dec.clear();
+            scratch.live_dec.resize(len.saturating_add(1), 0);
+            scratch.loop_live_stack.clear();
+        }
+
+        let mut bar_cur = 0usize;
+        let mut li_cur = 0usize;
+        let bar_len = scratch.barrier_positions.len();
+        let mut cur_gpr_live: u16 = 0;
+        scratch.loop_info_stack.clear();
+        for (i, frame) in unit_nodes.iter().enumerate() {
+            // Compute whether node `i` allocates an SSA/fuel GPR from the dynamic pool.
+            if has_loops {
+                let expire_at: Option<usize> = match frame.opcode {
+                    Opcode::Loop => {
+                        if frame.proof_idx > 0 {
+                            scratch.nodes.get(i).map(|n| n.aux as usize)
+                        } else {
+                            None
+                        }
+                    }
+                    Opcode::Block | Opcode::If => scratch.nodes.get(i).and_then(|info| {
+                        if (info.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0 {
+                            let end_idx = info.aux as usize;
+                            scratch.nodes.get(end_idx).and_then(|en| {
+                                if en.use_count() > 0 && en.elem() != ElemType::F64 {
+                                    Some(scratch.eff_last_use(end_idx))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    }),
+                    Opcode::ConstI64
+                    | Opcode::ConstF64
+                    | Opcode::LocalGet
+                    | Opcode::LocalSet
+                    | Opcode::Func
+                    | Opcode::End
+                    | Opcode::Else
+                    | Opcode::Br
+                    | Opcode::BrIf
+                    | Opcode::BrTable
+                    | Opcode::Return
+                    | Opcode::CallArg
+                    | Opcode::RegionStore
+                    | Opcode::RegionFree
+                    | Opcode::RegionDrop
+                    | Opcode::RegionLease
+                    | Opcode::RegionEndLease
+                    | Opcode::RegionMove => None,
+                    _ => {
+                        let is_fused = scratch
+                            .fused_into_branch
+                            .get(i)
+                            .copied()
+                            .unwrap_or(u32::MAX)
+                            != u32::MAX;
+                        let is_rot_dead = scratch.rot.get(i).copied().unwrap_or(0) == SC_ROT_DEAD;
+                        if is_fused || is_rot_dead {
+                            None
+                        } else {
+                            scratch.nodes.get(i).and_then(|info| {
+                                if info.use_count() > 0 && info.elem() != ElemType::F64 {
+                                    Some(scratch.eff_last_use(i))
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                    }
+                };
+                if let Some(exp) = expire_at {
+                    cur_gpr_live = cur_gpr_live.saturating_add(1);
+                    let bucket = exp.min(len);
+                    if let Some(dec) = scratch.live_dec.get_mut(bucket) {
+                        *dec = dec.saturating_add(1);
+                    }
+                }
+                if let Some((_entry_live, peak_cur_live, _min_bar)) =
+                    scratch.loop_live_stack.last_mut()
+                {
+                    if cur_gpr_live > *peak_cur_live {
+                        *peak_cur_live = cur_gpr_live;
+                    }
+                }
+            }
+
+            while scratch
+                .loop_infos
+                .get(li_cur)
+                .is_some_and(|l| l.loop_node_idx as usize == i)
+            {
+                scratch.loop_info_stack.push(li_cur);
+                scratch
+                    .loop_live_stack
+                    .push((cur_gpr_live, cur_gpr_live, u32::MAX));
+                li_cur += 1;
+            }
+            if has_barriers {
+                while bar_cur < bar_len
+                    && scratch
+                        .barrier_positions
+                        .get(bar_cur)
+                        .is_some_and(|&b| (b as usize) <= i)
+                {
+                    bar_cur += 1;
+                }
+                if let Some(&next_bar_u32) = scratch.barrier_positions.get(bar_cur) {
+                    let next_bar = next_bar_u32 as usize;
+                    let spans = match frame.opcode {
+                        Opcode::Loop => {
+                            frame.proof_idx > 0
+                                && scratch
+                                    .nodes
+                                    .get(i)
+                                    .is_some_and(|n| next_bar < (n.aux as usize))
+                        }
+                        Opcode::Block | Opcode::If => scratch.nodes.get(i).is_some_and(|info| {
+                            if (info.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0 {
+                                let end_idx = info.aux as usize;
+                                scratch.nodes.get(end_idx).is_some_and(|en| {
+                                    en.use_count() > 0
+                                        && en.elem() != ElemType::F64
+                                        && scratch
+                                            .spans_barrier(end_idx, scratch.eff_last_use(end_idx))
+                                })
+                            } else {
+                                false
+                            }
+                        }),
+                        Opcode::LocalGet => {
+                            let slot = frame.in_a as usize;
+                            scratch.nodes.get(i).is_some_and(|info| {
+                                if info.use_count() == 0 || info.elem() == ElemType::F64 {
+                                    return false;
+                                }
+                                let elu = scratch.eff_last_use(i);
+                                let aliases_pinned = slot < 64
+                                    && (top5_gpr_mask & (1u64 << slot)) != 0
+                                    && elu < (info.aux as usize);
+                                !aliases_pinned && next_bar < elu
+                            })
+                        }
+                        Opcode::ConstI64
+                        | Opcode::ConstF64
+                        | Opcode::Func
+                        | Opcode::End
+                        | Opcode::Else
+                        | Opcode::Br
+                        | Opcode::BrIf
+                        | Opcode::BrTable
+                        | Opcode::Return
+                        | Opcode::CallArg
+                        | Opcode::RegionStore
+                        | Opcode::RegionFree
+                        | Opcode::RegionDrop
+                        | Opcode::RegionLease
+                        | Opcode::RegionEndLease
+                        | Opcode::RegionMove => false,
+                        _ => scratch.nodes.get(i).is_some_and(|info| {
+                            info.use_count() > 0
+                                && info.elem() != ElemType::F64
+                                && next_bar < scratch.eff_last_use(i)
+                        }),
+                    };
+                    if spans {
+                        has_ssa_barrier_span = true;
+                        if let Some(&top_li) = scratch.loop_info_stack.last() {
+                            if let Some(li) = scratch.loop_infos.get_mut(top_li) {
+                                if next_bar < (li.end_node_idx as usize) {
+                                    li.has_ssa_barrier_span = true;
+                                }
+                            }
+                        }
+                        if let Some((_e, _p, min_bar)) = scratch.loop_live_stack.last_mut() {
+                            if next_bar_u32 < *min_bar {
+                                *min_bar = next_bar_u32;
+                            }
+                        }
+                    }
+                }
+            }
+            if has_loops {
+                let dec = scratch.live_dec.get(i).copied().unwrap_or(0);
+                cur_gpr_live = cur_gpr_live.saturating_sub(dec);
+            }
+            while scratch.loop_info_stack.last().is_some_and(|&li| {
+                scratch
+                    .loop_infos
+                    .get(li)
+                    .is_some_and(|info| info.end_node_idx as usize == i)
+            }) {
+                let (entry_live, peak_cur_live, child_min_bar) =
+                    scratch.loop_live_stack.pop().unwrap_or((0, 0, u32::MAX));
+                if let Some(child_li) = scratch.loop_info_stack.pop() {
+                    let child_spans = if let Some(info) = scratch.loop_infos.get_mut(child_li) {
+                        let extra = peak_cur_live.saturating_sub(entry_live);
+                        info.peak_ssa_gprs = u8::try_from(extra).unwrap_or(u8::MAX);
+                        info.has_ssa_barrier_span
+                    } else {
+                        false
+                    };
+                    if let Some((_p_entry, p_peak, p_min_bar)) = scratch.loop_live_stack.last_mut()
+                    {
+                        if peak_cur_live > *p_peak {
+                            *p_peak = peak_cur_live;
+                        }
+                        if child_min_bar < *p_min_bar {
+                            *p_min_bar = child_min_bar;
+                        }
+                    }
+                    if let Some(&parent_li) = scratch.loop_info_stack.last() {
+                        if let Some(parent) = scratch.loop_infos.get_mut(parent_li) {
+                            if child_spans
+                                || (child_min_bar as usize) < (parent.end_node_idx as usize)
+                            {
+                                parent.has_ssa_barrier_span = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scratch.loop_info_stack.clear();
+        scratch.loop_live_stack.clear();
+    }
+
     Ok(ScUnitMeta {
         local_elem,
         local_used,
         local_score,
         has_x87,
+        has_ssa_barrier_span,
     })
 }
 
@@ -12247,6 +16792,90 @@ fn sc_is_direct_call_arg0(
 }
 
 #[inline]
+fn sc_has_dirty_cache(dirty_loop_indices: &[usize], from_pos: usize) -> bool {
+    dirty_loop_indices
+        .last()
+        .is_some_and(|&idx| idx >= from_pos)
+}
+
+#[inline]
+fn sc_count_dirty_cache(
+    ctrl_stack: &[AotCtrlFrame],
+    dirty_loop_indices: &[usize],
+    from_pos: usize,
+) -> usize {
+    let mut total = 0usize;
+    for &idx in dirty_loop_indices.iter().rev() {
+        if idx < from_pos {
+            break;
+        }
+        if let Some(AotCtrlFrame {
+            kind: AotCtrlKind::Loop { cache, .. },
+            ..
+        }) = ctrl_stack.get(idx)
+        {
+            for e in cache.as_slice() {
+                if e.dirty {
+                    total += 1;
+                }
+            }
+        }
+    }
+    total
+}
+
+fn emit_sc_loop_cache_writebacks(
+    out: &mut Vec<u8>,
+    ctrl_stack: &[AotCtrlFrame],
+    dirty_loop_indices: &[usize],
+    from_pos: usize,
+) {
+    for &idx in dirty_loop_indices.iter().rev() {
+        if idx < from_pos {
+            break;
+        }
+        if let Some(AotCtrlFrame {
+            kind: AotCtrlKind::Loop { cache, .. },
+            ..
+        }) = ctrl_stack.get(idx)
+        {
+            for e in cache.as_slice() {
+                if e.dirty {
+                    emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when `node_idx` (`ElemType::U8`) is guaranteed by x86_64 codegen to already
+/// hold a zero-extended value in `0..=255` (upper 56 bits strictly `0`), so `Cast u8 -> i64`
+/// needs no `movzbl` masking.
+#[inline]
+fn sc_u8_node_is_zero_extended(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    node_idx: usize,
+) -> bool {
+    if scratch.node_elem(node_idx) != ElemType::U8 {
+        return false;
+    }
+    let Some(f) = unit_nodes.get(node_idx) else {
+        return false;
+    };
+    matches!(
+        f.opcode,
+        Opcode::RegionLoad
+            | Opcode::ConstDataLoad
+            | Opcode::Cast
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Shl
+    )
+}
+
+#[inline]
 fn sc_direct_local_dst(
     unit_nodes: &[crate::bytecode::NodeFrame],
     scratch: &ScUnitScratch,
@@ -12258,17 +16887,40 @@ fn sc_direct_local_dst(
     }
     let next_idx = cur_idx.saturating_add(1);
     let next_f = unit_nodes.get(next_idx)?;
-    if next_f.opcode != Opcode::LocalSet || next_f.in_b as usize != cur_idx {
-        return None;
+    if next_f.opcode == Opcode::LocalSet && next_f.in_b as usize == cur_idx {
+        if scratch.nodes.get(next_idx).map_or(0, |n| n.use_count()) != 0 {
+            return None;
+        }
+        return match local_home.get(next_f.in_a as usize).copied()? {
+            ScLocalHome::Gpr(r) => Some(ScHome::AliasGpr(r)),
+            ScLocalHome::Xmm(x) => Some(ScHome::AliasXmm(x)),
+            ScLocalHome::Slot(_) | ScLocalHome::Unused => None,
+        };
     }
-    if scratch.nodes.get(next_idx).map_or(0, |n| n.use_count()) != 0 {
-        return None;
+    // Look through a single-use zero-extended `U8 -> I64` `Cast` for `RegionLoad`/`ConstDataLoad`
+    // so `RegionLoad/ConstDataLoad u8x1 -> Cast i64x1 -> LocalSet %b` writes directly into `%b`.
+    if matches!(
+        unit_nodes.get(cur_idx).map(|f| f.opcode),
+        Some(Opcode::RegionLoad | Opcode::ConstDataLoad)
+    ) && next_f.opcode == Opcode::Cast
+        && next_f.in_a as usize == cur_idx
+        && next_f.type_lane.elem == ElemType::I64
+        && sc_u8_node_is_zero_extended(unit_nodes, scratch, cur_idx)
+        && scratch.nodes.get(next_idx).map_or(0, |n| n.use_count()) == 1
+    {
+        let ls_idx = next_idx.saturating_add(1);
+        let ls_f = unit_nodes.get(ls_idx)?;
+        if ls_f.opcode == Opcode::LocalSet
+            && ls_f.in_b as usize == next_idx
+            && scratch.nodes.get(ls_idx).map_or(0, |n| n.use_count()) == 0
+        {
+            return match local_home.get(ls_f.in_a as usize).copied()? {
+                ScLocalHome::Gpr(r) => Some(ScHome::AliasGpr(r)),
+                ScLocalHome::Xmm(_) | ScLocalHome::Slot(_) | ScLocalHome::Unused => None,
+            };
+        }
     }
-    match local_home.get(next_f.in_a as usize).copied()? {
-        ScLocalHome::Gpr(r) => Some(ScHome::AliasGpr(r)),
-        ScLocalHome::Xmm(x) => Some(ScHome::AliasXmm(x)),
-        ScLocalHome::Slot(_) | ScLocalHome::Unused => None,
-    }
+    None
 }
 
 struct ScColdEmitCtx<'a> {
@@ -12409,11 +17061,13 @@ fn sc_emit_sys_chan_task_op(
                     out,
                     ctx.capability_mask,
                     scratch.needs_vfd_table,
+                    scratch.has_epoll_create,
                     dst_slot as usize,
                     fd_home,
                     dst_off_home,
                     len_home,
                     spill_base_slot,
+                    patches,
                 )?;
             }
             alloc.expire_at(idx, scratch);
@@ -12448,11 +17102,13 @@ fn sc_emit_sys_chan_task_op(
                     out,
                     ctx.capability_mask,
                     scratch.needs_vfd_table,
+                    scratch.has_epoll_create,
                     src_slot as usize,
                     fd_home,
                     src_off_home,
                     len_home,
                     spill_base_slot,
+                    patches,
                 )?;
             }
             alloc.expire_at(idx, scratch);
@@ -12474,10 +17130,12 @@ fn sc_emit_sys_chan_task_op(
                 emit_sc_sys_close(
                     out,
                     scratch.needs_vfd_table,
+                    scratch.has_epoll_create,
                     scratch.has_chan_bind_eventfd,
                     &tables.chans,
                     home_a,
                     spill_base_slot,
+                    patches,
                 )?;
             }
             alloc.expire_at(idx, scratch);
@@ -12563,7 +17221,13 @@ fn sc_emit_sys_chan_task_op(
             Ok(())
         }
         Opcode::SysExit => {
-            emit_sc_sys_exit_clamped(out, home_a, spill_base_slot);
+            emit_sc_sys_exit_clamped(
+                out,
+                home_a,
+                spill_base_slot,
+                scratch.has_epoll_create,
+                patches,
+            );
             alloc.expire_at(idx, scratch);
             Ok(())
         }
@@ -12749,6 +17413,7 @@ fn sc_emit_sys_chan_task_op(
                 out,
                 frame.opcode == Opcode::SysSendTo,
                 scratch.needs_vfd_table,
+                scratch.has_epoll_create,
                 buf_slot as usize,
                 fd_home,
                 buf_off_home,
@@ -12757,6 +17422,7 @@ fn sc_emit_sys_chan_task_op(
                 addr_off_home,
                 addr_len_home,
                 spill_base_slot,
+                patches,
             )?;
             alloc.expire_at(idx, scratch);
             if uc > 0 {
@@ -12770,7 +17436,7 @@ fn sc_emit_sys_chan_task_op(
             Ok(())
         }
         Opcode::SysEpollCreate => {
-            emit_sc_sys_epoll_create(out, home_a, spill_base_slot)?;
+            emit_sc_sys_epoll_create(out, home_a, spill_base_slot, patches)?;
             alloc.expire_at(idx, scratch);
             if uc > 0 {
                 let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
@@ -12809,12 +17475,14 @@ fn sc_emit_sys_chan_task_op(
                 emit_sc_sys_epoll_ctl(
                     out,
                     scratch.needs_vfd_table,
+                    scratch.has_epoll_create,
                     epfd_home,
                     op_home,
                     home_b,
                     events_home,
                     token_home,
                     spill_base_slot,
+                    patches,
                 )?;
             }
             alloc.expire_at(idx, scratch);
@@ -12841,12 +17509,14 @@ fn sc_emit_sys_chan_task_op(
             emit_sc_sys_epoll_wait(
                 out,
                 scratch.needs_vfd_table,
+                scratch.has_epoll_create,
                 out_slot as usize,
                 epfd_home,
                 home_b,
                 max_events_home,
                 timeout_ms_home,
                 spill_base_slot,
+                patches,
             )?;
             alloc.expire_at(idx, scratch);
             if uc > 0 {
@@ -13125,6 +17795,2427 @@ fn sc_emit_sys_chan_task_op(
     }
 }
 
+/// Maximum forward node distance scanned for a single SWAR 4/8-byte peephole window (`O(1)`).
+const SWAR_SCAN_WINDOW: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwarBaseKey {
+    ConstZero,
+    Node(u32),
+    Local(u16),
+    LocalAddLocal(u16, u16),
+    NodeAddLocal(u32, u16),
+}
+
+#[derive(Clone, Copy)]
+struct SwarParsedAddr {
+    base: SwarBaseKey,
+    disp: i64,
+    local_gets: [u32; 2],
+    local_get_len: u8,
+}
+
+fn swar_parse_base_atom(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    idx: usize,
+) -> Option<(SwarBaseKey, i64, [u32; 2], u8)> {
+    let f = unit_nodes.get(idx)?;
+    match f.opcode {
+        Opcode::ConstI64 => Some((SwarBaseKey::ConstZero, f.decode_const_i64(), [0; 2], 0)),
+        Opcode::LocalGet => {
+            let s = u16::try_from(f.in_a).ok()?;
+            let lg = u32::try_from(idx).ok()?;
+            Some((SwarBaseKey::Local(s), 0, [lg, 0], 1))
+        }
+        Opcode::Add => {
+            let a = f.in_a as usize;
+            let b = f.in_b as usize;
+            let fa = unit_nodes.get(a)?;
+            let fb = unit_nodes.get(b)?;
+            match (fa.opcode, fb.opcode) {
+                (Opcode::LocalGet, Opcode::LocalGet) => {
+                    let sa = u16::try_from(fa.in_a).ok()?;
+                    let sb = u16::try_from(fb.in_a).ok()?;
+                    let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };
+                    let la = u32::try_from(a).ok()?;
+                    let lb = u32::try_from(b).ok()?;
+                    Some((SwarBaseKey::LocalAddLocal(lo, hi), 0, [la, lb], 2))
+                }
+                (Opcode::LocalGet, _) if fb.opcode != Opcode::ConstI64 => {
+                    let sa = u16::try_from(fa.in_a).ok()?;
+                    let la = u32::try_from(a).ok()?;
+                    let nb = u32::try_from(b).ok()?;
+                    Some((SwarBaseKey::NodeAddLocal(nb, sa), 0, [la, 0], 1))
+                }
+                (_, Opcode::LocalGet) if fa.opcode != Opcode::ConstI64 => {
+                    let sb = u16::try_from(fb.in_a).ok()?;
+                    let lb = u32::try_from(b).ok()?;
+                    let na = u32::try_from(a).ok()?;
+                    Some((SwarBaseKey::NodeAddLocal(na, sb), 0, [lb, 0], 1))
+                }
+                _ => {
+                    let n = u32::try_from(idx).ok()?;
+                    Some((SwarBaseKey::Node(n), 0, [0; 2], 0))
+                }
+            }
+        }
+        _ => {
+            let n = u32::try_from(idx).ok()?;
+            Some((SwarBaseKey::Node(n), 0, [0; 2], 0))
+        }
+    }
+}
+
+fn swar_parse_addr(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    addr_idx: usize,
+) -> Option<SwarParsedAddr> {
+    let f = unit_nodes.get(addr_idx)?;
+    let (base, disp, local_gets, local_get_len) = match f.opcode {
+        Opcode::Add => {
+            let a = f.in_a as usize;
+            let b = f.in_b as usize;
+            let fa = unit_nodes.get(a)?;
+            let fb = unit_nodes.get(b)?;
+            if fb.opcode == Opcode::ConstI64 {
+                let c = fb.decode_const_i64();
+                let (bk, d0, lgs, lgn) = swar_parse_base_atom(unit_nodes, a)?;
+                (bk, d0.checked_add(c)?, lgs, lgn)
+            } else if fa.opcode == Opcode::ConstI64 {
+                let c = fa.decode_const_i64();
+                let (bk, d0, lgs, lgn) = swar_parse_base_atom(unit_nodes, b)?;
+                (bk, d0.checked_add(c)?, lgs, lgn)
+            } else {
+                swar_parse_base_atom(unit_nodes, addr_idx)?
+            }
+        }
+        Opcode::Sub => {
+            let a = f.in_a as usize;
+            let b = f.in_b as usize;
+            let fb = unit_nodes.get(b)?;
+            if fb.opcode == Opcode::ConstI64 {
+                let neg_c = fb.decode_const_i64().checked_neg()?;
+                let (bk, d0, lgs, lgn) = swar_parse_base_atom(unit_nodes, a)?;
+                (bk, d0.checked_add(neg_c)?, lgs, lgn)
+            } else {
+                swar_parse_base_atom(unit_nodes, addr_idx)?
+            }
+        }
+        _ => swar_parse_base_atom(unit_nodes, addr_idx)?,
+    };
+    let bound = i64::from(i32::MAX / 2);
+    if disp < -bound || disp > bound {
+        return None;
+    }
+    Some(SwarParsedAddr {
+        base,
+        disp,
+        local_gets,
+        local_get_len,
+    })
+}
+
+/// Whether every `LocalGet` feeding `addr` still holds its local's current value at `emit_idx`.
+/// Only then do addresses that share a [`SwarBaseKey`] local differ by their displacements alone.
+///
+/// `aux` is the next `LocalSet` in linear order, so it misses a write that reaches `emit_idx`
+/// through a loop back-edge. Requiring the `LocalGet` in the same basic block closes that gap:
+/// within one block, linear order is execution order.
+#[inline]
+fn swar_local_gets_unmodified(
+    scratch: &ScUnitScratch,
+    addr: &SwarParsedAddr,
+    emit_idx: usize,
+) -> bool {
+    let emit_bb = scratch.swar_bb_id.get(emit_idx);
+    let n = usize::from(addr.local_get_len);
+    for lg in addr.local_gets.iter().take(n) {
+        let Some(info) = scratch.nodes.get(*lg as usize) else {
+            return false;
+        };
+        if (info.aux as usize) <= emit_idx || scratch.swar_bb_id.get(*lg as usize) != emit_bb {
+            return false;
+        }
+    }
+    true
+}
+
+/// Marks a dead single-use pure address expression (and its single-use pure base operands) as
+/// skipped when it is not one of the kept `min_addr_node`s.
+fn swar_skip_dead_addr_tree(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &mut ScUnitScratch,
+    node_idx: usize,
+    keep_a: usize,
+    keep_b: usize,
+    output_node_opt: Option<usize>,
+    depth: u8,
+) {
+    if depth == 0 || node_idx == keep_a || node_idx == keep_b || output_node_opt == Some(node_idx) {
+        return;
+    }
+    if scratch.total_uses.get(node_idx) != Some(&1) {
+        return;
+    }
+    let Some(f) = unit_nodes.get(node_idx) else {
+        return;
+    };
+    if !matches!(
+        f.opcode,
+        Opcode::Add | Opcode::Sub | Opcode::LocalGet | Opcode::ConstI64
+    ) {
+        return;
+    }
+    if let Some(sk) = scratch.swar_skip.get_mut(node_idx) {
+        *sk = true;
+    }
+    match f.opcode {
+        Opcode::Add | Opcode::Sub => {
+            swar_skip_dead_addr_tree(
+                unit_nodes,
+                scratch,
+                f.in_a as usize,
+                keep_a,
+                keep_b,
+                output_node_opt,
+                depth - 1,
+            );
+            swar_skip_dead_addr_tree(
+                unit_nodes,
+                scratch,
+                f.in_b as usize,
+                keep_a,
+                keep_b,
+                output_node_opt,
+                depth - 1,
+            );
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn swar_extend_last_use(scratch: &mut ScUnitScratch, node_idx: usize, emit_idx: usize) {
+    let emit_u32 = u32::try_from(emit_idx).unwrap_or(u32::MAX);
+    if let Some(info) = scratch.nodes.get_mut(node_idx) {
+        if emit_u32 > info.last_use {
+            info.last_use = emit_u32;
+        }
+    }
+}
+
+#[inline]
+fn swar_is_u8_region(regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS], slot: usize) -> bool {
+    regions
+        .get(slot)
+        .and_then(|d| *d)
+        .is_some_and(|d| d.elem == ElemType::U8)
+}
+
+#[inline]
+fn swar_const_byte_eq_operand(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    idx: usize,
+) -> Option<u8> {
+    let f = unit_nodes.get(idx)?;
+    match f.opcode {
+        Opcode::ConstI64 => {
+            let v = f.decode_const_i64();
+            u8::try_from(v).ok()
+        }
+        Opcode::Cast if f.type_lane.elem == ElemType::U8 => {
+            let src = unit_nodes.get(f.in_a as usize)?;
+            if src.opcode == Opcode::ConstI64 {
+                u8::try_from(src.decode_const_i64() & 0xFF).ok()
+            } else {
+                None
+            }
+        }
+        Opcode::LocalGet => scratch.swar_const_u8.get(idx).copied().flatten(),
+        _ => None,
+    }
+}
+
+/// Checks if `node` is a single-use `RegionLoad u8x1` or `Cast i64 (RegionLoad u8x1)`.
+/// Returns `(load_idx, opt_cast_idx, slot, addr_idx)`.
+fn swar_unwrap_u8_load(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    scratch: &ScUnitScratch,
+    node: usize,
+    start_idx: usize,
+) -> Option<(usize, Option<usize>, usize, usize)> {
+    if node < start_idx
+        || scratch.swar_skip.get(node).copied().unwrap_or(false)
+        || scratch.swar_plan_idx.get(node).copied().unwrap_or(u32::MAX) != u32::MAX
+        || scratch.total_uses.get(node) != Some(&1)
+    {
+        return None;
+    }
+    let f = unit_nodes.get(node)?;
+    match f.opcode {
+        Opcode::RegionLoad => {
+            let slot = f.in_a as usize;
+            if !swar_is_u8_region(regions, slot) {
+                return None;
+            }
+            Some((node, None, slot, f.in_b as usize))
+        }
+        Opcode::Cast if f.type_lane.elem == ElemType::I64 => {
+            let ld = f.in_a as usize;
+            if ld < start_idx
+                || scratch.swar_skip.get(ld).copied().unwrap_or(false)
+                || scratch.swar_plan_idx.get(ld).copied().unwrap_or(u32::MAX) != u32::MAX
+                || scratch.total_uses.get(ld) != Some(&1)
+            {
+                return None;
+            }
+            let lf = unit_nodes.get(ld)?;
+            if lf.opcode != Opcode::RegionLoad {
+                return None;
+            }
+            let slot = lf.in_a as usize;
+            if !swar_is_u8_region(regions, slot) {
+                return None;
+            }
+            Some((ld, Some(node), slot, lf.in_b as usize))
+        }
+        _ => None,
+    }
+}
+
+/// 1-pass `O(N)` SWAR 4-byte & 8-byte peephole analyzer for x86_64 scalar AOT.
+///
+/// Recognizes within a single basic block (zero control-flow, calls, barriers, region mutations,
+/// or aliasing stores in between):
+/// - Pattern 1: `W` consecutive constant `RegionStore u8x1` -> single 32/64-bit `mov` + cold trap `71`.
+/// - Pattern 2a: `W` `RegionLoad u8x1 -> (Cast i64) -> CmpEq c_k` joined by `MaskAnd` -> single `cmp` + `sete`.
+/// - Pattern 2b: `W` `RegionLoad u8x1 -> Cast i64 -> Shl 8*k` joined by `BitOr` -> single 32/64-bit `mov`.
+/// - Pattern 3: `W` byte copies (`src != dst` interleaved, or batched `W` loads then `W` stores) -> single word load+store + cold trap `71`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained O(N) 4-pattern SWAR analyzer sharing one basic-block epoch prepass"
+)]
+pub(crate) fn sc_mark_swar_peepholes(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    start_idx: usize,
+    output_node_opt: Option<usize>,
+    scratch: &mut ScUnitScratch,
+) -> SwarUnitStats {
+    let len = unit_nodes.len();
+    scratch.swar_skip.clear();
+    scratch.swar_skip.resize(len, false);
+    scratch.swar_plan_idx.clear();
+    scratch.swar_plan_idx.resize(len, u32::MAX);
+    scratch.swar_plans.clear();
+    let mut stats = SwarUnitStats::default();
+    if len.saturating_sub(start_idx) < 4 {
+        return stats;
+    }
+
+    // Pass 0 (`O(N)`): assign basic-block IDs, load/store epochs, and intra-block constant u8 locals.
+    scratch.swar_bb_id.clear();
+    scratch.swar_bb_id.resize(len, 0);
+    scratch.swar_load_epoch.clear();
+    scratch.swar_load_epoch.resize(len, 0);
+    scratch.swar_store_epoch.clear();
+    scratch.swar_store_epoch.resize(len, 0);
+    scratch.swar_const_u8.clear();
+    scratch.swar_const_u8.resize(len, None);
+
+    let mut cur_bb: u32 = 1;
+    let mut cur_ld: u32 = 0;
+    let mut cur_st: u32 = 0;
+    let mut local_const_u8: [Option<u8>; 64] = [None; 64];
+
+    for (i, f) in unit_nodes.iter().enumerate() {
+        let breaks_bb = match f.opcode {
+            Opcode::Func
+            | Opcode::Block
+            | Opcode::Loop
+            | Opcode::If
+            | Opcode::Else
+            | Opcode::End
+            | Opcode::Br
+            | Opcode::BrIf
+            | Opcode::BrTable
+            | Opcode::Return
+            | Opcode::Call
+            | Opcode::CallIndirect
+            | Opcode::FfiCall
+            | Opcode::FfiBuf
+            | Opcode::RegionNew
+            | Opcode::RegionGrow
+            | Opcode::RegionFree
+            | Opcode::RegionDrop
+            | Opcode::RegionMove
+            | Opcode::ConstDataLoad
+            | Opcode::Div
+            | Opcode::Rem
+            | Opcode::AssertContract
+            | Opcode::SysArgc
+            | Opcode::SysArgv
+            | Opcode::SysOpenAt
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysClose
+            | Opcode::SysStat
+            | Opcode::SysClockGettime
+            | Opcode::SysExit
+            | Opcode::SysSocket
+            | Opcode::SysSetsockopt
+            | Opcode::SysBind
+            | Opcode::SysListen
+            | Opcode::SysAccept
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom
+            | Opcode::SysEpollCreate
+            | Opcode::SysEpollCtl
+            | Opcode::SysEpollWait
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose
+            | Opcode::SysEventfd
+            | Opcode::ChanBindEventfd
+            | Opcode::TaskSpawn
+            | Opcode::TaskJoin
+            | Opcode::TaskSelf
+            | Opcode::SysCpuCount => true,
+            Opcode::Cast => {
+                scratch.node_elem(f.in_a as usize) == ElemType::F64
+                    && matches!(f.type_lane.elem, ElemType::I64 | ElemType::U8)
+            }
+            _ => false,
+        };
+        if breaks_bb {
+            cur_bb = cur_bb.saturating_add(1);
+            local_const_u8 = [None; 64];
+            if let Some(b) = scratch.swar_bb_id.get_mut(i) {
+                *b = cur_bb;
+            }
+            if let Some(l) = scratch.swar_load_epoch.get_mut(i) {
+                *l = cur_ld;
+            }
+            if let Some(s) = scratch.swar_store_epoch.get_mut(i) {
+                *s = cur_st;
+            }
+            cur_bb = cur_bb.saturating_add(1);
+            continue;
+        }
+        if f.opcode == Opcode::RegionLoad {
+            cur_ld = cur_ld.saturating_add(1);
+        } else if f.opcode == Opcode::RegionStore {
+            cur_st = cur_st.saturating_add(1);
+        }
+        if let Some(b) = scratch.swar_bb_id.get_mut(i) {
+            *b = cur_bb;
+        }
+        if let Some(l) = scratch.swar_load_epoch.get_mut(i) {
+            *l = cur_ld;
+        }
+        if let Some(s) = scratch.swar_store_epoch.get_mut(i) {
+            *s = cur_st;
+        }
+        match f.opcode {
+            Opcode::LocalGet => {
+                let slot = f.in_a as usize;
+                if let Some(&val) = local_const_u8.get(slot) {
+                    if let Some(dst) = scratch.swar_const_u8.get_mut(i) {
+                        *dst = val;
+                    }
+                }
+            }
+            Opcode::LocalSet => {
+                let slot = f.in_a as usize;
+                let rhs = f.in_b as usize;
+                let c_opt = unit_nodes.get(rhs).and_then(|rf| match rf.opcode {
+                    // Exact value only: an I64 local holding `300` must never compare as byte `44`.
+                    // `Cast u8x1` below truncates by definition, so masking is correct there.
+                    Opcode::ConstI64 => u8::try_from(rf.decode_const_i64()).ok(),
+                    Opcode::Cast if rf.type_lane.elem == ElemType::U8 => {
+                        unit_nodes.get(rf.in_a as usize).and_then(|cf| {
+                            if cf.opcode == Opcode::ConstI64 {
+                                u8::try_from(cf.decode_const_i64() & 0xFF).ok()
+                            } else if cf.opcode == Opcode::LocalGet {
+                                scratch
+                                    .swar_const_u8
+                                    .get(rf.in_a as usize)
+                                    .copied()
+                                    .flatten()
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    Opcode::LocalGet => scratch.swar_const_u8.get(rhs).copied().flatten(),
+                    _ => None,
+                });
+                if let Some(slot_ref) = local_const_u8.get_mut(slot) {
+                    *slot_ref = c_opt;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pattern 2a (reverse scan so W=8 outer MaskAnd trees take priority over W=4 subtrees).
+    for root in (start_idx..len).rev() {
+        let Some(rf) = unit_nodes.get(root) else {
+            continue;
+        };
+        if rf.opcode != Opcode::MaskAnd
+            || scratch.swar_skip.get(root).copied().unwrap_or(false)
+            || scratch.swar_plan_idx.get(root).copied().unwrap_or(u32::MAX) != u32::MAX
+            || scratch.nodes.get(root).map_or(0, |n| n.use_count()) == 0
+            || scratch.fused_into_branch.get(root) != Some(&u32::MAX)
+        {
+            continue;
+        }
+        let root_bb = scratch.swar_bb_id.get(root).copied().unwrap_or(0);
+        let root_st = scratch.swar_store_epoch.get(root).copied().unwrap_or(0);
+
+        // Expand MaskAnd tree up to 8 leaves (bounded O(1) work).
+        let mut stack = [0usize; 16];
+        let mut sp = 1usize;
+        stack[0] = root;
+        let mut leaves = [0usize; 8];
+        let mut leaf_len = 0usize;
+        let mut internal_ands = [0usize; 8];
+        let mut and_len = 0usize;
+        let mut ok = true;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&cur) = stack.get(sp) else {
+                ok = false;
+                break;
+            };
+            if cur < start_idx
+                || scratch.swar_bb_id.get(cur).copied().unwrap_or(0) != root_bb
+                || scratch.swar_store_epoch.get(cur).copied().unwrap_or(0) != root_st
+                || scratch.swar_skip.get(cur).copied().unwrap_or(false)
+                || scratch.swar_plan_idx.get(cur).copied().unwrap_or(u32::MAX) != u32::MAX
+                || scratch.fused_into_branch.get(cur) != Some(&u32::MAX)
+            {
+                ok = false;
+                break;
+            }
+            let Some(cf) = unit_nodes.get(cur) else {
+                ok = false;
+                break;
+            };
+            if cf.opcode == Opcode::MaskAnd {
+                if cur != root {
+                    if scratch.total_uses.get(cur) != Some(&1) || output_node_opt == Some(cur) {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(dst) = internal_ands.get_mut(and_len) {
+                        *dst = cur;
+                        and_len += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if sp + 2 > stack.len() {
+                    ok = false;
+                    break;
+                }
+                if let Some(s0) = stack.get_mut(sp) {
+                    *s0 = cf.in_b as usize;
+                }
+                if let Some(s1) = stack.get_mut(sp + 1) {
+                    *s1 = cf.in_a as usize;
+                }
+                sp += 2;
+            } else if cf.opcode == Opcode::CmpEq {
+                if scratch.total_uses.get(cur) != Some(&1) || output_node_opt == Some(cur) {
+                    ok = false;
+                    break;
+                }
+                if let Some(dst) = leaves.get_mut(leaf_len) {
+                    *dst = cur;
+                    leaf_len += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || (leaf_len != 4 && leaf_len != 8) {
+            continue;
+        }
+        let width = leaf_len;
+        let mut slot_common: Option<usize> = None;
+        let mut base_common: Option<SwarBaseKey> = None;
+        let mut disps = [0i64; 8];
+        let mut vals = [0u8; 8];
+        let mut load_nodes = [0usize; 8];
+        let mut cast_nodes = [None; 8];
+        let mut addr_nodes = [0usize; 8];
+        let mut all_proven = true;
+        let mut min_disp = i64::MAX;
+        let mut min_addr_node = 0usize;
+
+        for k in 0..width {
+            let Some(&cmp_idx) = leaves.get(k) else {
+                ok = false;
+                break;
+            };
+            let Some(cf) = unit_nodes.get(cmp_idx) else {
+                ok = false;
+                break;
+            };
+            let ca = cf.in_a as usize;
+            let cb = cf.in_b as usize;
+            let parsed = if let Some(b) = swar_const_byte_eq_operand(unit_nodes, scratch, cb) {
+                swar_unwrap_u8_load(unit_nodes, regions, scratch, ca, start_idx).map(|u| (u, b))
+            } else if let Some(b) = swar_const_byte_eq_operand(unit_nodes, scratch, ca) {
+                swar_unwrap_u8_load(unit_nodes, regions, scratch, cb, start_idx).map(|u| (u, b))
+            } else {
+                None
+            };
+            let Some(((ld_idx, cast_opt, slot, addr_idx), byte_val)) = parsed else {
+                ok = false;
+                break;
+            };
+            if scratch.swar_bb_id.get(ld_idx).copied().unwrap_or(0) != root_bb
+                || scratch.swar_store_epoch.get(ld_idx).copied().unwrap_or(0) != root_st
+                || output_node_opt == Some(ld_idx)
+                || cast_opt.is_some_and(|c| output_node_opt == Some(c))
+            {
+                ok = false;
+                break;
+            }
+            let Some(pa) = swar_parse_addr(unit_nodes, addr_idx) else {
+                ok = false;
+                break;
+            };
+            if !swar_local_gets_unmodified(scratch, &pa, root) {
+                ok = false;
+                break;
+            }
+            if let Some(sc) = slot_common {
+                if sc != slot {
+                    ok = false;
+                    break;
+                }
+            } else {
+                slot_common = Some(slot);
+            }
+            if let Some(bc) = base_common {
+                if bc != pa.base {
+                    ok = false;
+                    break;
+                }
+            } else {
+                base_common = Some(pa.base);
+            }
+            if unit_nodes.get(ld_idx).is_none_or(|lf| lf.proof_idx == 0) {
+                all_proven = false;
+            }
+            if pa.disp < min_disp {
+                min_disp = pa.disp;
+                min_addr_node = addr_idx;
+            }
+            if let Some(d) = disps.get_mut(k) {
+                *d = pa.disp;
+            }
+            if let Some(v) = vals.get_mut(k) {
+                *v = byte_val;
+            }
+            if let Some(l) = load_nodes.get_mut(k) {
+                *l = ld_idx;
+            }
+            if let Some(c) = cast_nodes.get_mut(k) {
+                *c = cast_opt;
+            }
+            if let Some(a) = addr_nodes.get_mut(k) {
+                *a = addr_idx;
+            }
+        }
+        if !ok
+            || scratch
+                .swar_skip
+                .get(min_addr_node)
+                .copied()
+                .unwrap_or(true)
+        {
+            continue;
+        }
+        let mut seen_mask = 0u8;
+        let mut packed_imm = 0u64;
+        for k in 0..width {
+            let Some(&d) = disps.get(k) else {
+                ok = false;
+                break;
+            };
+            let Some(rel) = d.checked_sub(min_disp).and_then(|r| u32::try_from(r).ok()) else {
+                ok = false;
+                break;
+            };
+            if (rel as usize) >= width {
+                ok = false;
+                break;
+            }
+            let bit = 1u8 << rel;
+            if (seen_mask & bit) != 0 {
+                ok = false;
+                break;
+            }
+            seen_mask |= bit;
+            if let Some(&bv) = vals.get(k) {
+                packed_imm |= u64::from(bv) << (rel * 8);
+            }
+        }
+        let want_mask = if width == 8 { 0xFFu8 } else { 0x0Fu8 };
+        if !ok || seen_mask != want_mask {
+            continue;
+        }
+        let (Some(slot), Ok(min_addr_u32), Ok(width_u8), Ok(slot_u16)) = (
+            slot_common,
+            u32::try_from(min_addr_node),
+            u8::try_from(width),
+            u16::try_from(slot_common.unwrap_or(usize::MAX)),
+        ) else {
+            continue;
+        };
+        let _ = slot;
+        let plan_id = u32::try_from(scratch.swar_plans.len()).unwrap_or(u32::MAX);
+        if plan_id == u32::MAX {
+            continue;
+        }
+        scratch.swar_plans.push(SwarPlanKind::LiteralMatch {
+            slot: slot_u16,
+            width: width_u8,
+            min_addr_node: min_addr_u32,
+            packed_imm,
+            all_proven,
+        });
+        if let Some(p) = scratch.swar_plan_idx.get_mut(root) {
+            *p = plan_id;
+        }
+        for &a_node in internal_ands.iter().take(and_len) {
+            if let Some(sk) = scratch.swar_skip.get_mut(a_node) {
+                *sk = true;
+            }
+        }
+        for k in 0..width {
+            if let Some(&cmp_idx) = leaves.get(k) {
+                if let Some(sk) = scratch.swar_skip.get_mut(cmp_idx) {
+                    *sk = true;
+                }
+            }
+            if let Some(Some(cast_idx)) = cast_nodes.get(k).copied() {
+                if let Some(sk) = scratch.swar_skip.get_mut(cast_idx) {
+                    *sk = true;
+                }
+            }
+            if let Some(&ld_idx) = load_nodes.get(k) {
+                if let Some(sk) = scratch.swar_skip.get_mut(ld_idx) {
+                    *sk = true;
+                }
+            }
+            if let Some(&addr_idx) = addr_nodes.get(k) {
+                swar_skip_dead_addr_tree(
+                    unit_nodes,
+                    scratch,
+                    addr_idx,
+                    min_addr_node,
+                    min_addr_node,
+                    output_node_opt,
+                    3,
+                );
+            }
+        }
+        swar_extend_last_use(scratch, min_addr_node, root);
+        if width == 8 {
+            stats.literal_match_8 += 1;
+        } else {
+            stats.literal_match_4 += 1;
+        }
+    }
+
+    // Pattern 2b (reverse scan so W=8 LE word loads take priority over W=4).
+    for root in (start_idx..len).rev() {
+        let Some(rf) = unit_nodes.get(root) else {
+            continue;
+        };
+        if rf.opcode != Opcode::BitOr
+            || scratch.node_elem(root) != ElemType::I64
+            || scratch.rot.get(root).copied().unwrap_or(0) != 0
+            || scratch.swar_skip.get(root).copied().unwrap_or(false)
+            || scratch.swar_plan_idx.get(root).copied().unwrap_or(u32::MAX) != u32::MAX
+            || scratch.nodes.get(root).map_or(0, |n| n.use_count()) == 0
+        {
+            continue;
+        }
+        let root_bb = scratch.swar_bb_id.get(root).copied().unwrap_or(0);
+        let root_st = scratch.swar_store_epoch.get(root).copied().unwrap_or(0);
+
+        let mut stack = [0usize; 16];
+        let mut sp = 1usize;
+        stack[0] = root;
+        let mut leaves = [0usize; 8];
+        let mut leaf_len = 0usize;
+        let mut internal_ors = [0usize; 8];
+        let mut or_len = 0usize;
+        let mut ok = true;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&cur) = stack.get(sp) else {
+                ok = false;
+                break;
+            };
+            if cur < start_idx
+                || scratch.swar_bb_id.get(cur).copied().unwrap_or(0) != root_bb
+                || scratch.swar_store_epoch.get(cur).copied().unwrap_or(0) != root_st
+                || scratch.swar_skip.get(cur).copied().unwrap_or(false)
+                || scratch.swar_plan_idx.get(cur).copied().unwrap_or(u32::MAX) != u32::MAX
+                || scratch.rot.get(cur).copied().unwrap_or(0) != 0
+            {
+                ok = false;
+                break;
+            }
+            let Some(cf) = unit_nodes.get(cur) else {
+                ok = false;
+                break;
+            };
+            if cf.opcode == Opcode::BitOr && scratch.node_elem(cur) == ElemType::I64 {
+                if cur != root {
+                    if scratch.total_uses.get(cur) != Some(&1) || output_node_opt == Some(cur) {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(dst) = internal_ors.get_mut(or_len) {
+                        *dst = cur;
+                        or_len += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if sp + 2 > stack.len() {
+                    ok = false;
+                    break;
+                }
+                if let Some(s0) = stack.get_mut(sp) {
+                    *s0 = cf.in_b as usize;
+                }
+                if let Some(s1) = stack.get_mut(sp + 1) {
+                    *s1 = cf.in_a as usize;
+                }
+                sp += 2;
+            } else {
+                if scratch.total_uses.get(cur) != Some(&1) || output_node_opt == Some(cur) {
+                    ok = false;
+                    break;
+                }
+                if let Some(dst) = leaves.get_mut(leaf_len) {
+                    *dst = cur;
+                    leaf_len += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || (leaf_len != 4 && leaf_len != 8) {
+            continue;
+        }
+        let width = leaf_len;
+        let mut slot_common: Option<usize> = None;
+        let mut base_common: Option<SwarBaseKey> = None;
+        let mut disps = [0i64; 8];
+        let mut shifts = [0u32; 8];
+        let mut shl_nodes = [None; 8];
+        let mut cast_nodes = [0usize; 8];
+        let mut load_nodes = [0usize; 8];
+        let mut addr_nodes = [0usize; 8];
+        let mut all_proven = true;
+        let mut min_disp = i64::MAX;
+        let mut min_addr_node = 0usize;
+
+        for k in 0..width {
+            let Some(&lf_idx) = leaves.get(k) else {
+                ok = false;
+                break;
+            };
+            let Some(lf) = unit_nodes.get(lf_idx) else {
+                ok = false;
+                break;
+            };
+            let (shl_opt, cast_idx, shift_bytes) = if lf.opcode == Opcode::Shl {
+                if scratch.rot.get(lf_idx).copied().unwrap_or(0) != 0 {
+                    ok = false;
+                    break;
+                }
+                let Some(amt_f) = unit_nodes.get(lf.in_b as usize) else {
+                    ok = false;
+                    break;
+                };
+                if amt_f.opcode != Opcode::ConstI64 {
+                    ok = false;
+                    break;
+                }
+                let amt = amt_f.decode_const_i64();
+                if amt < 0 || amt % 8 != 0 || amt >= i64::try_from(width * 8).unwrap_or(64) {
+                    ok = false;
+                    break;
+                }
+                let sb = u32::try_from(amt / 8).unwrap_or(u32::MAX);
+                (Some(lf_idx), lf.in_a as usize, sb)
+            } else if lf.opcode == Opcode::Cast && lf.type_lane.elem == ElemType::I64 {
+                (None, lf_idx, 0u32)
+            } else {
+                ok = false;
+                break;
+            };
+            let Some((ld_idx, Some(c_idx), slot, addr_idx)) =
+                swar_unwrap_u8_load(unit_nodes, regions, scratch, cast_idx, start_idx)
+            else {
+                ok = false;
+                break;
+            };
+            if scratch.swar_bb_id.get(ld_idx).copied().unwrap_or(0) != root_bb
+                || scratch.swar_store_epoch.get(ld_idx).copied().unwrap_or(0) != root_st
+                || output_node_opt == Some(ld_idx)
+                || output_node_opt == Some(c_idx)
+            {
+                ok = false;
+                break;
+            }
+            let Some(pa) = swar_parse_addr(unit_nodes, addr_idx) else {
+                ok = false;
+                break;
+            };
+            if !swar_local_gets_unmodified(scratch, &pa, root) {
+                ok = false;
+                break;
+            }
+            if let Some(sc) = slot_common {
+                if sc != slot {
+                    ok = false;
+                    break;
+                }
+            } else {
+                slot_common = Some(slot);
+            }
+            if let Some(bc) = base_common {
+                if bc != pa.base {
+                    ok = false;
+                    break;
+                }
+            } else {
+                base_common = Some(pa.base);
+            }
+            if unit_nodes.get(ld_idx).is_none_or(|f| f.proof_idx == 0) {
+                all_proven = false;
+            }
+            if pa.disp < min_disp {
+                min_disp = pa.disp;
+                min_addr_node = addr_idx;
+            }
+            if let Some(d) = disps.get_mut(k) {
+                *d = pa.disp;
+            }
+            if let Some(sh) = shifts.get_mut(k) {
+                *sh = shift_bytes;
+            }
+            if let Some(sn) = shl_nodes.get_mut(k) {
+                *sn = shl_opt;
+            }
+            if let Some(cn) = cast_nodes.get_mut(k) {
+                *cn = c_idx;
+            }
+            if let Some(ln) = load_nodes.get_mut(k) {
+                *ln = ld_idx;
+            }
+            if let Some(an) = addr_nodes.get_mut(k) {
+                *an = addr_idx;
+            }
+        }
+        if !ok
+            || scratch
+                .swar_skip
+                .get(min_addr_node)
+                .copied()
+                .unwrap_or(true)
+        {
+            continue;
+        }
+        let mut seen_mask = 0u8;
+        for k in 0..width {
+            let (Some(&d), Some(&sb)) = (disps.get(k), shifts.get(k)) else {
+                ok = false;
+                break;
+            };
+            let Some(rel) = d.checked_sub(min_disp).and_then(|r| u32::try_from(r).ok()) else {
+                ok = false;
+                break;
+            };
+            if rel != sb || (rel as usize) >= width {
+                ok = false;
+                break;
+            }
+            let bit = 1u8 << rel;
+            if (seen_mask & bit) != 0 {
+                ok = false;
+                break;
+            }
+            seen_mask |= bit;
+        }
+        let want_mask = if width == 8 { 0xFFu8 } else { 0x0Fu8 };
+        if !ok || seen_mask != want_mask {
+            continue;
+        }
+        let (Ok(slot_u16), Ok(min_addr_u32), Ok(width_u8)) = (
+            u16::try_from(slot_common.unwrap_or(usize::MAX)),
+            u32::try_from(min_addr_node),
+            u8::try_from(width),
+        ) else {
+            continue;
+        };
+        let plan_id = u32::try_from(scratch.swar_plans.len()).unwrap_or(u32::MAX);
+        if plan_id == u32::MAX {
+            continue;
+        }
+        scratch.swar_plans.push(SwarPlanKind::LeWordLoad {
+            slot: slot_u16,
+            width: width_u8,
+            min_addr_node: min_addr_u32,
+            all_proven,
+        });
+        if let Some(p) = scratch.swar_plan_idx.get_mut(root) {
+            *p = plan_id;
+        }
+        for &o_node in internal_ors.iter().take(or_len) {
+            if let Some(sk) = scratch.swar_skip.get_mut(o_node) {
+                *sk = true;
+            }
+        }
+        for k in 0..width {
+            if let Some(Some(shl_idx)) = shl_nodes.get(k).copied() {
+                if let Some(sk) = scratch.swar_skip.get_mut(shl_idx) {
+                    *sk = true;
+                }
+            }
+            if let Some(&cast_idx) = cast_nodes.get(k) {
+                if let Some(sk) = scratch.swar_skip.get_mut(cast_idx) {
+                    *sk = true;
+                }
+            }
+            if let Some(&ld_idx) = load_nodes.get(k) {
+                if let Some(sk) = scratch.swar_skip.get_mut(ld_idx) {
+                    *sk = true;
+                }
+            }
+            if let Some(&addr_idx) = addr_nodes.get(k) {
+                swar_skip_dead_addr_tree(
+                    unit_nodes,
+                    scratch,
+                    addr_idx,
+                    min_addr_node,
+                    min_addr_node,
+                    output_node_opt,
+                    3,
+                );
+            }
+        }
+        swar_extend_last_use(scratch, min_addr_node, root);
+        if width == 8 {
+            stats.le_load_8 += 1;
+        } else {
+            stats.le_load_4 += 1;
+        }
+    }
+
+    // Pattern 1 (forward scan): W consecutive constant u8x1 RegionStores (W=8 preferred, then W=4).
+    let mut i = start_idx;
+    while i < len {
+        let Some(f0) = unit_nodes.get(i) else {
+            break;
+        };
+        if f0.opcode != Opcode::RegionStore
+            || scratch.swar_skip.get(i).copied().unwrap_or(false)
+            || scratch.swar_plan_idx.get(i).copied().unwrap_or(u32::MAX) != u32::MAX
+        {
+            i += 1;
+            continue;
+        }
+        let slot0 = f0.in_a as usize;
+        if !swar_is_u8_region(regions, slot0) {
+            i += 1;
+            continue;
+        }
+        let (addr0, val0) = f0.decode_u16_pair();
+        let (Some(pa0), Some(b0)) = (
+            swar_parse_addr(unit_nodes, addr0 as usize),
+            swar_const_byte_eq_operand(unit_nodes, scratch, val0 as usize),
+        ) else {
+            i += 1;
+            continue;
+        };
+        let bb0 = scratch.swar_bb_id.get(i).copied().unwrap_or(0);
+        let ld0 = scratch.swar_load_epoch.get(i).copied().unwrap_or(0);
+        let st0 = scratch.swar_store_epoch.get(i).copied().unwrap_or(0);
+
+        let mut stores = [0usize; 8];
+        let mut addrs = [0usize; 8];
+        let mut parsed = [pa0; 8];
+        let mut bytes = [0u8; 8];
+        stores[0] = i;
+        addrs[0] = addr0 as usize;
+        parsed[0] = pa0;
+        bytes[0] = b0;
+        let mut count = 1usize;
+
+        let win_end = (i + SWAR_SCAN_WINDOW).min(len);
+        for j in (i + 1)..win_end {
+            if scratch.swar_bb_id.get(j).copied().unwrap_or(0) != bb0
+                || scratch.swar_load_epoch.get(j).copied().unwrap_or(0) != ld0
+            {
+                break;
+            }
+            let Some(fj) = unit_nodes.get(j) else {
+                break;
+            };
+            if fj.opcode != Opcode::RegionStore {
+                continue;
+            }
+            if scratch.swar_skip.get(j).copied().unwrap_or(false)
+                || scratch.swar_plan_idx.get(j).copied().unwrap_or(u32::MAX) != u32::MAX
+                || fj.in_a as usize != slot0
+            {
+                break;
+            }
+            let (addrj, valj) = fj.decode_u16_pair();
+            let (Some(paj), Some(bj)) = (
+                swar_parse_addr(unit_nodes, addrj as usize),
+                swar_const_byte_eq_operand(unit_nodes, scratch, valj as usize),
+            ) else {
+                break;
+            };
+            if paj.base != pa0.base {
+                break;
+            }
+            if let Some(s) = stores.get_mut(count) {
+                *s = j;
+            }
+            if let Some(a) = addrs.get_mut(count) {
+                *a = addrj as usize;
+            }
+            if let Some(p) = parsed.get_mut(count) {
+                *p = paj;
+            }
+            if let Some(b) = bytes.get_mut(count) {
+                *b = bj;
+            }
+            count += 1;
+            if count == 8 {
+                break;
+            }
+        }
+
+        let mut matched_w = 0usize;
+        for try_w in [8usize, 4usize] {
+            if count < try_w {
+                continue;
+            }
+            let Some(&emit_idx) = stores.get(try_w - 1) else {
+                continue;
+            };
+            if scratch.swar_store_epoch.get(emit_idx).copied().unwrap_or(0)
+                != st0.saturating_add(u32::try_from(try_w - 1).unwrap_or(0))
+            {
+                continue;
+            }
+            let mut min_disp = i64::MAX;
+            let mut min_addr_node = 0usize;
+            let mut all_proven = true;
+            let mut lgs_ok = true;
+            for k in 0..try_w {
+                let (Some(&st_idx), Some(&a_idx), Some(pk)) =
+                    (stores.get(k), addrs.get(k), parsed.get(k))
+                else {
+                    lgs_ok = false;
+                    break;
+                };
+                if !swar_local_gets_unmodified(scratch, pk, emit_idx) {
+                    lgs_ok = false;
+                    break;
+                }
+                if unit_nodes.get(st_idx).is_none_or(|sf| sf.proof_idx == 0) {
+                    all_proven = false;
+                }
+                if pk.disp < min_disp {
+                    min_disp = pk.disp;
+                    min_addr_node = a_idx;
+                }
+            }
+            if !lgs_ok
+                || scratch
+                    .swar_skip
+                    .get(min_addr_node)
+                    .copied()
+                    .unwrap_or(true)
+            {
+                continue;
+            }
+            let mut seen_mask = 0u8;
+            let mut packed_imm = 0u64;
+            let mut orig_order = [(0u8, 0u8); 8];
+            let mut contig = true;
+            for k in 0..try_w {
+                let (Some(pk), Some(&bv)) = (parsed.get(k), bytes.get(k)) else {
+                    contig = false;
+                    break;
+                };
+                let Some(rel) = pk
+                    .disp
+                    .checked_sub(min_disp)
+                    .and_then(|r| u32::try_from(r).ok())
+                else {
+                    contig = false;
+                    break;
+                };
+                if (rel as usize) >= try_w {
+                    contig = false;
+                    break;
+                }
+                let bit = 1u8 << rel;
+                if (seen_mask & bit) != 0 {
+                    contig = false;
+                    break;
+                }
+                seen_mask |= bit;
+                packed_imm |= u64::from(bv) << (rel * 8);
+                if let Some(oo) = orig_order.get_mut(k) {
+                    *oo = (u8::try_from(rel).unwrap_or(0), bv);
+                }
+            }
+            let want_mask = if try_w == 8 { 0xFFu8 } else { 0x0Fu8 };
+            if !contig || seen_mask != want_mask {
+                continue;
+            }
+            let (Ok(slot_u16), Ok(min_addr_u32), Ok(width_u8)) = (
+                u16::try_from(slot0),
+                u32::try_from(min_addr_node),
+                u8::try_from(try_w),
+            ) else {
+                continue;
+            };
+            let plan_id = u32::try_from(scratch.swar_plans.len()).unwrap_or(u32::MAX);
+            if plan_id == u32::MAX {
+                continue;
+            }
+            scratch.swar_plans.push(SwarPlanKind::ConstStore {
+                slot: slot_u16,
+                width: width_u8,
+                min_addr_node: min_addr_u32,
+                packed_imm,
+                all_proven,
+                orig_order,
+            });
+            if let Some(p) = scratch.swar_plan_idx.get_mut(emit_idx) {
+                *p = plan_id;
+            }
+            for k in 0..try_w {
+                if k + 1 < try_w {
+                    if let Some(&st_idx) = stores.get(k) {
+                        if let Some(sk) = scratch.swar_skip.get_mut(st_idx) {
+                            *sk = true;
+                        }
+                    }
+                }
+                if let Some(&a_idx) = addrs.get(k) {
+                    swar_skip_dead_addr_tree(
+                        unit_nodes,
+                        scratch,
+                        a_idx,
+                        min_addr_node,
+                        min_addr_node,
+                        output_node_opt,
+                        3,
+                    );
+                }
+            }
+            swar_extend_last_use(scratch, min_addr_node, emit_idx);
+            if try_w == 8 {
+                stats.const_store_8 += 1;
+            } else {
+                stats.const_store_4 += 1;
+            }
+            matched_w = try_w;
+            i = emit_idx + 1;
+            break;
+        }
+        if matched_w == 0 {
+            i += 1;
+        }
+    }
+
+    // Pattern 3 (forward scan): W consecutive byte copies (`src != dst` interleaved, or batched
+    // `W` loads followed by `W` stores which is also safe when `src == dst`).
+    let mut i = start_idx;
+    while i < len {
+        let Some(f0) = unit_nodes.get(i) else {
+            break;
+        };
+        if f0.opcode != Opcode::RegionLoad
+            || scratch.swar_skip.get(i).copied().unwrap_or(false)
+            || scratch.swar_plan_idx.get(i).copied().unwrap_or(u32::MAX) != u32::MAX
+            || scratch.total_uses.get(i) != Some(&1)
+        {
+            i += 1;
+            continue;
+        }
+        let src_slot0 = f0.in_a as usize;
+        if !swar_is_u8_region(regions, src_slot0) {
+            i += 1;
+            continue;
+        }
+        let bb0 = scratch.swar_bb_id.get(i).copied().unwrap_or(0);
+        let ld0 = scratch.swar_load_epoch.get(i).copied().unwrap_or(0);
+        let win_end = (i + SWAR_SCAN_WINDOW).min(len);
+
+        // Scan up to 8 RegionLoad u8x1 and 8 RegionStore u8x1 in the window.
+        let mut loads = [0usize; 8];
+        let mut load_cnt = 0usize;
+        let mut stores = [0usize; 8];
+        let mut store_cnt = 0usize;
+        let mut interleaved = true;
+        let mut batched = true;
+        for j in i..win_end {
+            if scratch.swar_bb_id.get(j).copied().unwrap_or(0) != bb0 {
+                break;
+            }
+            let Some(fj) = unit_nodes.get(j) else {
+                break;
+            };
+            if fj.opcode == Opcode::RegionLoad {
+                if scratch.swar_skip.get(j).copied().unwrap_or(false)
+                    || scratch.swar_plan_idx.get(j).copied().unwrap_or(u32::MAX) != u32::MAX
+                    || fj.in_a as usize != src_slot0
+                    || scratch.total_uses.get(j) != Some(&1)
+                {
+                    break;
+                }
+                if store_cnt > 0 {
+                    batched = false;
+                }
+                if load_cnt != store_cnt {
+                    interleaved = false;
+                }
+                if load_cnt < 8 {
+                    if let Some(slot) = loads.get_mut(load_cnt) {
+                        *slot = j;
+                    }
+                    load_cnt += 1;
+                } else {
+                    break;
+                }
+            } else if fj.opcode == Opcode::RegionStore {
+                if scratch.swar_skip.get(j).copied().unwrap_or(false)
+                    || scratch.swar_plan_idx.get(j).copied().unwrap_or(u32::MAX) != u32::MAX
+                {
+                    break;
+                }
+                if store_cnt + 1 != load_cnt {
+                    interleaved = false;
+                }
+                if store_cnt < load_cnt && store_cnt < 8 {
+                    if let Some(slot) = stores.get_mut(store_cnt) {
+                        *slot = j;
+                    }
+                    store_cnt += 1;
+                    if store_cnt == 8 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if !interleaved && !batched {
+            i += 1;
+            continue;
+        }
+        let max_pairs = load_cnt.min(store_cnt);
+        let mut matched = false;
+        for try_w in [8usize, 4usize] {
+            if max_pairs < try_w {
+                continue;
+            }
+            let is_batched = batched && load_cnt == try_w;
+            let is_interleaved = interleaved;
+            if !is_batched && !is_interleaved {
+                continue;
+            }
+            let (Some(&last_ld), Some(&first_st), Some(&last_st)) =
+                (loads.get(try_w - 1), stores.first(), stores.get(try_w - 1))
+            else {
+                continue;
+            };
+            let st0 = scratch.swar_store_epoch.get(first_st).copied().unwrap_or(0);
+            if scratch.swar_load_epoch.get(last_ld).copied().unwrap_or(0)
+                != ld0.saturating_add(u32::try_from(try_w - 1).unwrap_or(0))
+                || scratch.swar_store_epoch.get(last_st).copied().unwrap_or(0)
+                    != st0.saturating_add(u32::try_from(try_w - 1).unwrap_or(0))
+            {
+                continue;
+            }
+            if is_batched
+                && scratch.swar_load_epoch.get(last_st).copied().unwrap_or(0)
+                    != scratch.swar_load_epoch.get(last_ld).copied().unwrap_or(0)
+            {
+                continue;
+            }
+            let dst_slot = unit_nodes
+                .get(first_st)
+                .map_or(usize::MAX, |sf| sf.in_a as usize);
+            if !swar_is_u8_region(regions, dst_slot) {
+                continue;
+            }
+            if !is_batched && src_slot0 == dst_slot {
+                // Interleaved same-slot copy may alias; require batched loads-before-stores.
+                continue;
+            }
+            // Match each store's value back to one of `loads[0..try_w]` (direct or Cast u8(Cast i64(load))).
+            let mut src_addrs = [0usize; 8];
+            let mut dst_addrs = [0usize; 8];
+            let mut src_parsed = [SwarParsedAddr {
+                base: SwarBaseKey::ConstZero,
+                disp: 0,
+                local_gets: [0; 2],
+                local_get_len: 0,
+            }; 8];
+            let mut dst_parsed = src_parsed;
+            let mut extra_casts = [(None::<usize>, None::<usize>); 8];
+            let mut st_to_ld = [0usize; 8];
+            let mut ld_used_mask = 0u8;
+            let mut ok = true;
+            let mut src_base_common: Option<SwarBaseKey> = None;
+            let mut dst_base_common: Option<SwarBaseKey> = None;
+            let mut src_min_disp = i64::MAX;
+            let mut dst_min_disp = i64::MAX;
+            let mut src_min_addr_node = 0usize;
+            let mut dst_min_addr_node = 0usize;
+            let mut all_src_proven = true;
+            let mut all_dst_proven = true;
+
+            for k in 0..try_w {
+                let Some(&ld_idx) = loads.get(k) else {
+                    ok = false;
+                    break;
+                };
+                let Some(lf) = unit_nodes.get(ld_idx) else {
+                    ok = false;
+                    break;
+                };
+                let sa = lf.in_b as usize;
+                let Some(spa) = swar_parse_addr(unit_nodes, sa) else {
+                    ok = false;
+                    break;
+                };
+                if !swar_local_gets_unmodified(scratch, &spa, last_st) {
+                    ok = false;
+                    break;
+                }
+                if let Some(bc) = src_base_common {
+                    if bc != spa.base {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    src_base_common = Some(spa.base);
+                }
+                if lf.proof_idx == 0 {
+                    all_src_proven = false;
+                }
+                if spa.disp < src_min_disp {
+                    src_min_disp = spa.disp;
+                    src_min_addr_node = sa;
+                }
+                if let Some(a) = src_addrs.get_mut(k) {
+                    *a = sa;
+                }
+                if let Some(p) = src_parsed.get_mut(k) {
+                    *p = spa;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            for k in 0..try_w {
+                let Some(&st_idx) = stores.get(k) else {
+                    ok = false;
+                    break;
+                };
+                let Some(sf) = unit_nodes.get(st_idx) else {
+                    ok = false;
+                    break;
+                };
+                if sf.in_a as usize != dst_slot {
+                    ok = false;
+                    break;
+                }
+                let (da_u16, val_u16) = sf.decode_u16_pair();
+                let da = da_u16 as usize;
+                let val_idx = val_u16 as usize;
+                let Some(dpa) = swar_parse_addr(unit_nodes, da) else {
+                    ok = false;
+                    break;
+                };
+                if !swar_local_gets_unmodified(scratch, &dpa, last_st) {
+                    ok = false;
+                    break;
+                }
+                if let Some(bc) = dst_base_common {
+                    if bc != dpa.base {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    dst_base_common = Some(dpa.base);
+                }
+                if sf.proof_idx == 0 {
+                    all_dst_proven = false;
+                }
+                if dpa.disp < dst_min_disp {
+                    dst_min_disp = dpa.disp;
+                    dst_min_addr_node = da;
+                }
+                // Unwrap `val_idx` -> direct `RegionLoad` or `Cast u8 (Cast i64 (RegionLoad))`.
+                let (ld_node, c1, c2) = match unit_nodes.get(val_idx) {
+                    Some(vf) if vf.opcode == Opcode::RegionLoad => (val_idx, None, None),
+                    Some(vf)
+                        if vf.opcode == Opcode::Cast
+                            && vf.type_lane.elem == ElemType::U8
+                            && scratch.total_uses.get(val_idx) == Some(&1)
+                            && output_node_opt != Some(val_idx) =>
+                    {
+                        let inner = vf.in_a as usize;
+                        match unit_nodes.get(inner) {
+                            Some(inf)
+                                if inf.opcode == Opcode::Cast
+                                    && inf.type_lane.elem == ElemType::I64
+                                    && scratch.total_uses.get(inner) == Some(&1)
+                                    && output_node_opt != Some(inner) =>
+                            {
+                                (inf.in_a as usize, Some(val_idx), Some(inner))
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                let Some(ld_pos) = loads.iter().take(try_w).position(|&x| x == ld_node) else {
+                    ok = false;
+                    break;
+                };
+                if !is_batched && ld_pos != k {
+                    ok = false;
+                    break;
+                }
+                let bit = 1u8 << ld_pos;
+                if (ld_used_mask & bit) != 0 {
+                    ok = false;
+                    break;
+                }
+                ld_used_mask |= bit;
+                if let Some(a) = dst_addrs.get_mut(k) {
+                    *a = da;
+                }
+                if let Some(p) = dst_parsed.get_mut(k) {
+                    *p = dpa;
+                }
+                if let Some(ec) = extra_casts.get_mut(k) {
+                    *ec = (c1, c2);
+                }
+                if let Some(m) = st_to_ld.get_mut(k) {
+                    *m = ld_pos;
+                }
+            }
+            let want_mask = if try_w == 8 { 0xFFu8 } else { 0x0Fu8 };
+            if !ok
+                || ld_used_mask != want_mask
+                || scratch
+                    .swar_skip
+                    .get(src_min_addr_node)
+                    .copied()
+                    .unwrap_or(true)
+                || scratch
+                    .swar_skip
+                    .get(dst_min_addr_node)
+                    .copied()
+                    .unwrap_or(true)
+            {
+                continue;
+            }
+            let mut seen_rel = 0u8;
+            let mut orig_load_order = [0u8; 8];
+            let mut orig_store_order = [0u8; 8];
+            for k in 0..try_w {
+                let (Some(dpa), Some(&ld_pos)) = (dst_parsed.get(k), st_to_ld.get(k)) else {
+                    ok = false;
+                    break;
+                };
+                let Some(spa) = src_parsed.get(ld_pos) else {
+                    ok = false;
+                    break;
+                };
+                let (Some(s_rel), Some(d_rel)) = (
+                    spa.disp
+                        .checked_sub(src_min_disp)
+                        .and_then(|r| u32::try_from(r).ok()),
+                    dpa.disp
+                        .checked_sub(dst_min_disp)
+                        .and_then(|r| u32::try_from(r).ok()),
+                ) else {
+                    ok = false;
+                    break;
+                };
+                if s_rel != d_rel || (s_rel as usize) >= try_w {
+                    ok = false;
+                    break;
+                }
+                let bit = 1u8 << s_rel;
+                if (seen_rel & bit) != 0 {
+                    ok = false;
+                    break;
+                }
+                seen_rel |= bit;
+                if let Some(o) = orig_store_order.get_mut(k) {
+                    *o = u8::try_from(s_rel).unwrap_or(0);
+                }
+            }
+            if !ok || seen_rel != want_mask {
+                continue;
+            }
+            for k in 0..try_w {
+                let Some(spa) = src_parsed.get(k) else {
+                    ok = false;
+                    break;
+                };
+                let Some(s_rel) = spa
+                    .disp
+                    .checked_sub(src_min_disp)
+                    .and_then(|r| u8::try_from(r).ok())
+                else {
+                    ok = false;
+                    break;
+                };
+                if let Some(o) = orig_load_order.get_mut(k) {
+                    *o = s_rel;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let (
+                Ok(src_slot_u16),
+                Ok(dst_slot_u16),
+                Ok(width_u8),
+                Ok(src_min_u32),
+                Ok(dst_min_u32),
+            ) = (
+                u16::try_from(src_slot0),
+                u16::try_from(dst_slot),
+                u8::try_from(try_w),
+                u32::try_from(src_min_addr_node),
+                u32::try_from(dst_min_addr_node),
+            )
+            else {
+                continue;
+            };
+            let plan_id = u32::try_from(scratch.swar_plans.len()).unwrap_or(u32::MAX);
+            if plan_id == u32::MAX {
+                continue;
+            }
+            scratch.swar_plans.push(SwarPlanKind::ByteCopy {
+                src_slot: src_slot_u16,
+                dst_slot: dst_slot_u16,
+                width: width_u8,
+                src_min_addr_node: src_min_u32,
+                dst_min_addr_node: dst_min_u32,
+                all_src_proven,
+                all_dst_proven,
+                batched_loads_first: is_batched,
+                orig_load_order,
+                orig_store_order,
+            });
+            if let Some(p) = scratch.swar_plan_idx.get_mut(last_st) {
+                *p = plan_id;
+            }
+            for k in 0..try_w {
+                if let Some(&ld_idx) = loads.get(k) {
+                    if let Some(sk) = scratch.swar_skip.get_mut(ld_idx) {
+                        *sk = true;
+                    }
+                }
+                if k + 1 < try_w {
+                    if let Some(&st_idx) = stores.get(k) {
+                        if let Some(sk) = scratch.swar_skip.get_mut(st_idx) {
+                            *sk = true;
+                        }
+                    }
+                }
+                if let Some(&(c1, c2)) = extra_casts.get(k) {
+                    if let Some(n) = c1 {
+                        if let Some(sk) = scratch.swar_skip.get_mut(n) {
+                            *sk = true;
+                        }
+                    }
+                    if let Some(n) = c2 {
+                        if let Some(sk) = scratch.swar_skip.get_mut(n) {
+                            *sk = true;
+                        }
+                    }
+                }
+                if let Some(&sa) = src_addrs.get(k) {
+                    swar_skip_dead_addr_tree(
+                        unit_nodes,
+                        scratch,
+                        sa,
+                        src_min_addr_node,
+                        dst_min_addr_node,
+                        output_node_opt,
+                        3,
+                    );
+                }
+                if let Some(&da) = dst_addrs.get(k) {
+                    swar_skip_dead_addr_tree(
+                        unit_nodes,
+                        scratch,
+                        da,
+                        src_min_addr_node,
+                        dst_min_addr_node,
+                        output_node_opt,
+                        3,
+                    );
+                }
+            }
+            swar_extend_last_use(scratch, src_min_addr_node, last_st);
+            swar_extend_last_use(scratch, dst_min_addr_node, last_st);
+            if try_w == 8 {
+                stats.copy_8 += 1;
+            } else {
+                stats.copy_4 += 1;
+            }
+            matched = true;
+            i = last_st + 1;
+            break;
+        }
+        if !matched {
+            i += 1;
+        }
+    }
+
+    stats
+}
+
+/// Analyzes every scalar function (or top-level unit) in `program` and aggregates SWAR 4/8-byte
+/// peephole hit statistics without mutating codegen state.
+#[cfg(test)]
+pub(crate) fn analyze_program_swar_stats(program: &RulProgram) -> Result<SwarUnitStats, AotError> {
+    let scan = ScProgramFlags::scan_program(program)?;
+    let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
+    let mut func_sigs: Vec<Option<FuncSigInfo>> = Vec::new();
+    for p in &program.proofs {
+        match p.rule_kind {
+            ProofRuleKind::RegionDecl => {
+                if let Some((elem, role)) = ProofEntry::decode_region_decl_witness(p.witness_node) {
+                    let slot = usize::from(p.target_arena);
+                    if let Some(r) = regions.get_mut(slot) {
+                        *r = Some(AotRegionDecl {
+                            elem,
+                            role,
+                            min_len: u64::from(p.bound_lo),
+                            max_len: u64::from(p.bound_hi),
+                        });
+                    }
+                }
+            }
+            ProofRuleKind::FuncSig => {
+                if let Some(sig) = p.decode_func_sig() {
+                    let fid = usize::from(sig.func_id);
+                    if fid >= func_sigs.len() {
+                        func_sigs.resize(fid + 1, None);
+                    }
+                    if let Some(slot) = func_sigs.get_mut(fid) {
+                        *slot = Some(sig);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let tables = AotDispatchTables {
+        const_segs: Vec::new(),
+        br_tables: Vec::new(),
+        call_tables: Vec::new(),
+        chans: [None; 64],
+        task_table_offset: 0,
+        shared_trap_code_offset: 0,
+        has_task_table: false,
+        total_chan_bytes: 0,
+        ffi_meta: FfiMetadata::default(),
+        pthread_create_got_id: None,
+        pthread_join_got_id: None,
+        shared_lib: false,
+        func_proof_windows: Vec::new(),
+    };
+    let mut scratch = ScUnitScratch::new(scan.flags);
+    let mut total = SwarUnitStats::default();
+    if scan.func_spans.is_empty() {
+        sc_analyze_unit(
+            &program.nodes,
+            &regions,
+            &func_sigs,
+            &tables,
+            None,
+            Some(program.output_node as usize),
+            &mut scratch,
+        )?;
+        let st = sc_mark_swar_peepholes(
+            &program.nodes,
+            &regions,
+            0,
+            Some(program.output_node as usize),
+            &mut scratch,
+        );
+        total.add_assign(st);
+    } else {
+        for &(fid, fn_start, fn_end, _) in &scan.func_spans {
+            let Some(unit) = program.nodes.get(fn_start..=fn_end) else {
+                continue;
+            };
+            let cur_sig = func_sigs.get(fid).copied().flatten();
+            sc_analyze_unit(
+                unit,
+                &regions,
+                &func_sigs,
+                &tables,
+                cur_sig,
+                None,
+                &mut scratch,
+            )?;
+            let early_guard =
+                cur_sig.and_then(|sig| detect_early_return_guard(unit, &scratch, sig));
+            let start_idx = early_guard.map_or(0, |(_, guard_end)| guard_end + 1);
+            let st = sc_mark_swar_peepholes(unit, &regions, start_idx, None, &mut scratch);
+            total.add_assign(st);
+        }
+    }
+    Ok(total)
+}
+
+enum SwarColdBlock {
+    ConstStore {
+        slot: usize,
+        width: u8,
+        r_idx: u8,
+        orig_order: [(u8, u8); 8],
+        js_patch: usize,
+        ja_patch: usize,
+        ja_needs_sub_w: bool,
+    },
+    ByteCopy {
+        src_slot: usize,
+        dst_slot: usize,
+        width: u8,
+        src_home: ScHome,
+        dst_home: ScHome,
+        batched_loads_first: bool,
+        orig_load_order: [u8; 8],
+        orig_store_order: [u8; 8],
+        patches: [Option<usize>; 4],
+    },
+}
+
+fn emit_swar_oob_jcc(
+    out: &mut Vec<u8>,
+    jcc_second_byte: u8,
+    func_mode: bool,
+    patches: &mut AotPatchLists,
+) {
+    if func_mode {
+        out.extend_from_slice(&[0x0F, jcc_second_byte, 0x00, 0x00, 0x00, 0x00]);
+        patches
+            .stub_patches
+            .push((out.len() - 4, RuntimeStubKind::ExitOob71));
+    } else {
+        // Inverted short jump over 12-byte `emit_sys_exit`.
+        out.extend_from_slice(&[0x70 | ((jcc_second_byte ^ 1) & 0x0F), 0x0C]);
+        emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+    }
+}
+
+fn emit_swar_oob_uncond(out: &mut Vec<u8>, func_mode: bool, patches: &mut AotPatchLists) {
+    if func_mode {
+        out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+        patches
+            .stub_patches
+            .push((out.len() - 4, RuntimeStubKind::ExitOob71));
+    } else {
+        emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+    }
+}
+
+/// Emits an overflow-proof bounds check `0 <= r_idx && r_idx + width <= region[slot].len`
+/// jumping directly to `ExitOob71` on failure. Preserves `r_idx` and `REG_R11`.
+fn emit_swar_bounds_check_direct(
+    out: &mut Vec<u8>,
+    r_idx: u8,
+    slot: usize,
+    width: u8,
+    func_mode: bool,
+    patches: &mut AotPatchLists,
+) {
+    let off_len = sc_region_off(slot, 8);
+    // test r_idx, r_idx; js ExitOob71
+    out.extend_from_slice(&[
+        sc_rex(true, r_idx, 0, r_idx),
+        0x85,
+        0xC0 | ((r_idx & 7) << 3) | (r_idx & 7),
+    ]);
+    emit_swar_oob_jcc(out, 0x88, func_mode, patches);
+    if r_idx == REG_RAX {
+        out.extend_from_slice(&[0x48, 0x83, 0xC0, width]); // add rax, width
+        emit_cmp_reg_r15(out, REG_RAX, off_len);
+        emit_swar_oob_jcc(out, 0x87, func_mode, patches); // ja ExitOob71
+        out.extend_from_slice(&[0x48, 0x83, 0xE8, width]); // sub rax, width (restore r_idx)
+    } else {
+        emit_lea_reg_disp(out, REG_RAX, r_idx, i32::from(width));
+        emit_cmp_reg_r15(out, REG_RAX, off_len);
+        emit_swar_oob_jcc(out, 0x87, func_mode, patches); // ja ExitOob71
+    }
+}
+
+/// Emits an overflow-proof bounds check jumping to a deferred cold block.
+/// Returns `(js_patch, ja_patch, ja_needs_sub_w)`. Preserves `r_idx` and `REG_R11` on hot fallthrough.
+fn emit_swar_bounds_check_cold(
+    out: &mut Vec<u8>,
+    r_idx: u8,
+    slot: usize,
+    width: u8,
+) -> (usize, usize, bool) {
+    let off_len = sc_region_off(slot, 8);
+    out.extend_from_slice(&[
+        sc_rex(true, r_idx, 0, r_idx),
+        0x85,
+        0xC0 | ((r_idx & 7) << 3) | (r_idx & 7),
+    ]);
+    let js_patch = emit_jump32(out, &[0x0F, 0x88]); // js cold
+    if r_idx == REG_RAX {
+        out.extend_from_slice(&[0x48, 0x83, 0xC0, width]); // add rax, width
+        emit_cmp_reg_r15(out, REG_RAX, off_len);
+        let ja_patch = emit_jump32(out, &[0x0F, 0x87]); // ja cold_sub_w
+        out.extend_from_slice(&[0x48, 0x83, 0xE8, width]); // sub rax, width
+        (js_patch, ja_patch, true)
+    } else {
+        emit_lea_reg_disp(out, REG_RAX, r_idx, i32::from(width));
+        emit_cmp_reg_r15(out, REG_RAX, off_len);
+        let ja_patch = emit_jump32(out, &[0x0F, 0x87]); // ja cold
+        (js_patch, ja_patch, false)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits fused 4/8-byte SWAR store, literal match, LE load, or copy"
+)]
+fn emit_sc_swar_plan(
+    out: &mut Vec<u8>,
+    plan: SwarPlanKind,
+    idx: usize,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &mut ScUnitScratch,
+    alloc: &mut ScRegAllocState,
+    local_home: &[ScLocalHome; 64],
+    uc: u8,
+    eff_lu: usize,
+    spans_bar: bool,
+    spill_base_slot: u32,
+    func_mode: bool,
+    patches: &mut AotPatchLists,
+    r11_cached_region_base: &mut Option<usize>,
+    cold_blocks: &mut Vec<SwarColdBlock>,
+) -> Result<(), AotError> {
+    match plan {
+        SwarPlanKind::ConstStore {
+            slot,
+            width,
+            min_addr_node,
+            packed_imm,
+            all_proven,
+            orig_order,
+        } => {
+            let slot_u = usize::from(slot);
+            let off_base = sc_region_off(slot_u, 0);
+            let addr_home = scratch.get_home(min_addr_node as usize, unit_nodes);
+            let r_idx = if let Some(r) = addr_home.gpr_reg() {
+                r
+            } else {
+                emit_load_home_into_gpr(out, REG_RAX, addr_home, spill_base_slot);
+                REG_RAX
+            };
+            if !all_proven {
+                let (js_patch, ja_patch, ja_needs_sub_w) =
+                    emit_swar_bounds_check_cold(out, r_idx, slot_u, width);
+                cold_blocks.push(SwarColdBlock::ConstStore {
+                    slot: slot_u,
+                    width,
+                    r_idx,
+                    orig_order,
+                    js_patch,
+                    ja_patch,
+                    ja_needs_sub_w,
+                });
+            }
+            if *r11_cached_region_base != Some(slot_u) {
+                emit_load_reg_r15(out, REG_R11, off_base);
+                *r11_cached_region_base = Some(slot_u);
+            }
+            if width == 4 {
+                let imm32 = u32::try_from(packed_imm & 0xFFFF_FFFF).unwrap_or(0);
+                // mov dword ptr [r11 + r_idx], imm32
+                out.extend_from_slice(&[
+                    sc_rex(false, 0, r_idx, REG_R11),
+                    0xC7,
+                    0x04,
+                    ((r_idx & 7) << 3) | 0x03,
+                ]);
+                out.extend_from_slice(&imm32.to_le_bytes());
+            } else if r_idx != REG_RAX {
+                emit_mov_gpr_imm64(out, REG_RAX, packed_imm);
+                // mov qword ptr [r11 + r_idx], rax
+                out.extend_from_slice(&[
+                    sc_rex(true, REG_RAX, r_idx, REG_R11),
+                    0x89,
+                    0x04,
+                    ((r_idx & 7) << 3) | 0x03,
+                ]);
+            } else {
+                #[expect(clippy::cast_possible_wrap, reason = "exact 64-bit bit pattern")]
+                let signed_imm = packed_imm as i64;
+                if let Ok(imm32) = i32::try_from(signed_imm) {
+                    // mov qword ptr [r11 + rax], sign_ext(imm32)
+                    out.extend_from_slice(&[sc_rex(true, 0, REG_RAX, REG_R11), 0xC7, 0x04, 0x03]);
+                    out.extend_from_slice(&imm32.to_le_bytes());
+                } else {
+                    emit_alu64_rr(out, 0x03, REG_R11, REG_RAX); // add r11, rax
+                    *r11_cached_region_base = None;
+                    emit_mov_gpr_imm64(out, REG_RAX, packed_imm);
+                    out.extend_from_slice(&[0x49, 0x89, 0x03]); // mov qword ptr [r11], rax
+                }
+            }
+        }
+        SwarPlanKind::LiteralMatch {
+            slot,
+            width,
+            min_addr_node,
+            packed_imm,
+            all_proven,
+        } => {
+            let slot_u = usize::from(slot);
+            let off_base = sc_region_off(slot_u, 0);
+            let addr_home = scratch.get_home(min_addr_node as usize, unit_nodes);
+            let r_idx = if let Some(r) = addr_home.gpr_reg() {
+                r
+            } else {
+                emit_load_home_into_gpr(out, REG_RAX, addr_home, spill_base_slot);
+                REG_RAX
+            };
+            if !all_proven {
+                emit_swar_bounds_check_direct(out, r_idx, slot_u, width, func_mode, patches);
+            }
+            if uc > 0 {
+                if *r11_cached_region_base != Some(slot_u) {
+                    emit_load_reg_r15(out, REG_R11, off_base);
+                    *r11_cached_region_base = Some(slot_u);
+                }
+                let dst = sc_direct_local_dst(unit_nodes, scratch, local_home, idx).unwrap_or_else(
+                    || alloc.alloc_home(idx, ElemType::BoolMask, eff_lu, spans_bar, scratch),
+                );
+                let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
+                if width == 4 {
+                    let imm32 = u32::try_from(packed_imm & 0xFFFF_FFFF).unwrap_or(0);
+                    // cmp dword ptr [r11 + r_idx], imm32
+                    out.extend_from_slice(&[
+                        sc_rex(false, 0, r_idx, REG_R11),
+                        0x81,
+                        0x3C,
+                        ((r_idx & 7) << 3) | 0x03,
+                    ]);
+                    out.extend_from_slice(&imm32.to_le_bytes());
+                } else if r_idx != REG_RAX {
+                    emit_mov_gpr_imm64(out, REG_RAX, packed_imm);
+                    // cmp qword ptr [r11 + r_idx], rax
+                    out.extend_from_slice(&[
+                        sc_rex(true, REG_RAX, r_idx, REG_R11),
+                        0x39,
+                        0x04,
+                        ((r_idx & 7) << 3) | 0x03,
+                    ]);
+                } else {
+                    emit_alu64_rr(out, 0x03, REG_R11, REG_RAX); // add r11, rax
+                    *r11_cached_region_base = None;
+                    emit_mov_gpr_imm64(out, REG_RAX, packed_imm);
+                    out.extend_from_slice(&[0x49, 0x39, 0x03]); // cmp qword ptr [r11], rax
+                }
+                // sete dst_r8; movzx dst_r32, dst_r8
+                out.extend_from_slice(&[
+                    sc_rex(false, 0, 0, dst_r),
+                    0x0F,
+                    0x94,
+                    0xC0 | (dst_r & 7),
+                ]);
+                emit_movzx_gpr32_gpr8(out, dst_r, dst_r);
+                emit_store_gpr_into_home(out, dst, dst_r, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+        }
+        SwarPlanKind::LeWordLoad {
+            slot,
+            width,
+            min_addr_node,
+            all_proven,
+        } => {
+            let slot_u = usize::from(slot);
+            let off_base = sc_region_off(slot_u, 0);
+            let addr_home = scratch.get_home(min_addr_node as usize, unit_nodes);
+            let r_idx = if let Some(r) = addr_home.gpr_reg() {
+                r
+            } else {
+                emit_load_home_into_gpr(out, REG_RAX, addr_home, spill_base_slot);
+                REG_RAX
+            };
+            if !all_proven {
+                emit_swar_bounds_check_direct(out, r_idx, slot_u, width, func_mode, patches);
+            }
+            if uc > 0 {
+                if *r11_cached_region_base != Some(slot_u) {
+                    emit_load_reg_r15(out, REG_R11, off_base);
+                    *r11_cached_region_base = Some(slot_u);
+                }
+                let dst = sc_direct_local_dst(unit_nodes, scratch, local_home, idx).unwrap_or_else(
+                    || alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch),
+                );
+                let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
+                if width == 4 {
+                    // mov dst_r32, dword ptr [r11 + r_idx] (zero-extends to 64-bit)
+                    out.extend_from_slice(&[
+                        sc_rex(false, dst_r, r_idx, REG_R11),
+                        0x8B,
+                        ((dst_r & 7) << 3) | 0x04,
+                        ((r_idx & 7) << 3) | 0x03,
+                    ]);
+                } else {
+                    // mov dst_r64, qword ptr [r11 + r_idx]
+                    out.extend_from_slice(&[
+                        sc_rex(true, dst_r, r_idx, REG_R11),
+                        0x8B,
+                        ((dst_r & 7) << 3) | 0x04,
+                        ((r_idx & 7) << 3) | 0x03,
+                    ]);
+                }
+                emit_store_gpr_into_home(out, dst, dst_r, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+        }
+        SwarPlanKind::ByteCopy {
+            src_slot,
+            dst_slot,
+            width,
+            src_min_addr_node,
+            dst_min_addr_node,
+            all_src_proven,
+            all_dst_proven,
+            batched_loads_first,
+            orig_load_order,
+            orig_store_order,
+        } => {
+            let src_u = usize::from(src_slot);
+            let dst_u = usize::from(dst_slot);
+            let src_off_base = sc_region_off(src_u, 0);
+            let dst_off_base = sc_region_off(dst_u, 0);
+            let src_home = scratch.get_home(src_min_addr_node as usize, unit_nodes);
+            let dst_home = scratch.get_home(dst_min_addr_node as usize, unit_nodes);
+
+            let mut cold_patches = [None; 4];
+            let mut cp_len = 0usize;
+            if !all_src_proven {
+                let r_src = if let Some(r) = src_home.gpr_reg() {
+                    r
+                } else {
+                    emit_load_home_into_gpr(out, REG_RAX, src_home, spill_base_slot);
+                    REG_RAX
+                };
+                if batched_loads_first {
+                    emit_swar_bounds_check_direct(out, r_src, src_u, width, func_mode, patches);
+                } else {
+                    let (p0, p1, _) = emit_swar_bounds_check_cold(out, r_src, src_u, width);
+                    if let Some(s) = cold_patches.get_mut(cp_len) {
+                        *s = Some(p0);
+                        cp_len += 1;
+                    }
+                    if let Some(s) = cold_patches.get_mut(cp_len) {
+                        *s = Some(p1);
+                        cp_len += 1;
+                    }
+                }
+            }
+            if !all_dst_proven {
+                let r_dst = if let Some(r) = dst_home.gpr_reg() {
+                    r
+                } else {
+                    emit_load_home_into_gpr(out, REG_RAX, dst_home, spill_base_slot);
+                    REG_RAX
+                };
+                let (p0, p1, _) = emit_swar_bounds_check_cold(out, r_dst, dst_u, width);
+                if let Some(s) = cold_patches.get_mut(cp_len) {
+                    *s = Some(p0);
+                    cp_len += 1;
+                }
+                if let Some(s) = cold_patches.get_mut(cp_len) {
+                    *s = Some(p1);
+                    cp_len += 1;
+                }
+            }
+            if cp_len > 0 {
+                cold_blocks.push(SwarColdBlock::ByteCopy {
+                    src_slot: src_u,
+                    dst_slot: dst_u,
+                    width,
+                    src_home,
+                    dst_home,
+                    batched_loads_first,
+                    orig_load_order,
+                    orig_store_order,
+                    patches: cold_patches,
+                });
+            }
+
+            // Hot path: 1 word load from `src` into `rax`, 1 word store from `rax` into `dst`.
+            let r_src = if let Some(r) = src_home.gpr_reg() {
+                r
+            } else {
+                emit_load_home_into_gpr(out, REG_RAX, src_home, spill_base_slot);
+                REG_RAX
+            };
+            if *r11_cached_region_base != Some(src_u) {
+                emit_load_reg_r15(out, REG_R11, src_off_base);
+                *r11_cached_region_base = Some(src_u);
+            }
+            let wide = width == 8;
+            out.extend_from_slice(&[
+                sc_rex(wide, REG_RAX, r_src, REG_R11),
+                0x8B,
+                0x04,
+                ((r_src & 7) << 3) | 0x03,
+            ]);
+            if *r11_cached_region_base != Some(dst_u) {
+                emit_load_reg_r15(out, REG_R11, dst_off_base);
+                *r11_cached_region_base = Some(dst_u);
+            }
+            if let Some(r_dst) = dst_home.gpr_reg().filter(|&r| r != REG_RAX) {
+                out.extend_from_slice(&[
+                    sc_rex(wide, REG_RAX, r_dst, REG_R11),
+                    0x89,
+                    0x04,
+                    ((r_dst & 7) << 3) | 0x03,
+                ]);
+            } else {
+                emit_push_gpr(out, REG_RAX);
+                emit_load_home_into_gpr(out, REG_RAX, dst_home, spill_base_slot);
+                emit_alu64_rr(out, 0x03, REG_R11, REG_RAX); // add r11, rax
+                *r11_cached_region_base = None;
+                emit_pop_gpr(out, REG_RAX);
+                if wide {
+                    out.extend_from_slice(&[0x49, 0x89, 0x03]); // mov qword ptr [r11], rax
+                } else {
+                    out.extend_from_slice(&[0x41, 0x89, 0x03]); // mov dword ptr [r11], eax
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Emits deferred SWAR cold blocks at the end of a scalar unit to guarantee bit-exact
+/// Tier 0 trap `71` ordering and prefix writes before OOB. Every cold block terminates in trap `71`.
+fn emit_sc_swar_cold_blocks(
+    out: &mut Vec<u8>,
+    cold_blocks: &[SwarColdBlock],
+    spill_base_slot: u32,
+    func_mode: bool,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
+    if cold_blocks.is_empty() {
+        return Ok(());
+    }
+    let over_patch = if func_mode {
+        None
+    } else {
+        Some(emit_jump32(out, &[0xE9]))
+    };
+
+    for cb in cold_blocks {
+        match *cb {
+            SwarColdBlock::ConstStore {
+                slot,
+                width,
+                r_idx,
+                orig_order,
+                js_patch,
+                ja_patch,
+                ja_needs_sub_w,
+            } => {
+                let off_base = sc_region_off(slot, 0);
+                let off_len = sc_region_off(slot, 8);
+                if ja_needs_sub_w {
+                    let sub_pos = out.len();
+                    patch_rel32(out, ja_patch, sub_pos)?;
+                    out.extend_from_slice(&[0x48, 0x83, 0xE8, width]); // sub rax, width
+                }
+                let entry_pos = out.len();
+                patch_rel32(out, js_patch, entry_pos)?;
+                if !ja_needs_sub_w {
+                    patch_rel32(out, ja_patch, entry_pos)?;
+                }
+                emit_load_reg_r15(out, REG_R11, off_base);
+                let mut prev_rel: i64 = 0;
+                for &(rel_off, byte_val) in orig_order.iter().take(usize::from(width)) {
+                    if r_idx == REG_RAX {
+                        let delta = i64::from(rel_off) - prev_rel;
+                        if delta != 0 {
+                            emit_alu64_ri(out, 0, REG_RAX, delta);
+                        }
+                        prev_rel = i64::from(rel_off);
+                    } else {
+                        emit_lea_reg_disp(out, REG_RAX, r_idx, i32::from(rel_off));
+                    }
+                    emit_cmp_reg_r15(out, REG_RAX, off_len);
+                    emit_swar_oob_jcc(out, 0x83, func_mode, patches); // jae ExitOob71
+                                                                      // mov byte ptr [r11 + rax], byte_val
+                    out.extend_from_slice(&[0x41, 0xC6, 0x04, 0x03, byte_val]);
+                }
+                emit_swar_oob_uncond(out, func_mode, patches);
+            }
+            SwarColdBlock::ByteCopy {
+                src_slot,
+                dst_slot,
+                width,
+                src_home,
+                dst_home,
+                batched_loads_first,
+                orig_load_order,
+                orig_store_order,
+                patches: cb_patches,
+            } => {
+                let entry_pos = out.len();
+                for p in cb_patches.into_iter().flatten() {
+                    patch_rel32(out, p, entry_pos)?;
+                }
+                let src_off_base = sc_region_off(src_slot, 0);
+                let src_off_len = sc_region_off(src_slot, 8);
+                let dst_off_base = sc_region_off(dst_slot, 0);
+                let dst_off_len = sc_region_off(dst_slot, 8);
+
+                // Push `src_start` ([rsp + 8]) and `dst_start` ([rsp + 0]).
+                emit_load_home_into_gpr(out, REG_RAX, src_home, spill_base_slot);
+                emit_push_gpr(out, REG_RAX);
+                emit_load_home_into_gpr(out, REG_RAX, dst_home, spill_base_slot);
+                emit_push_gpr(out, REG_RAX);
+
+                if batched_loads_first {
+                    // All W loads already verified in bounds (or re-verify defensively) -> load word
+                    // into `[rsp]` so even overlapping same-slot copies preserve pre-loaded bytes.
+                    for &rel_off in orig_load_order.iter().take(usize::from(width)) {
+                        out.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp + 8]
+                        if rel_off != 0 {
+                            out.extend_from_slice(&[0x48, 0x83, 0xC0, rel_off]);
+                            // add rax, rel_off
+                        }
+                        emit_cmp_reg_r15(out, REG_RAX, src_off_len);
+                        emit_swar_oob_jcc(out, 0x83, func_mode, patches); // jae ExitOob71
+                    }
+                    out.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp + 8]
+                    emit_load_reg_r15(out, REG_R11, src_off_base);
+                    if width == 8 {
+                        out.extend_from_slice(&[0x49, 0x8B, 0x04, 0x03]); // mov rax, [r11 + rax]
+                    } else {
+                        out.extend_from_slice(&[0x41, 0x8B, 0x04, 0x03]); // mov eax, [r11 + rax]
+                    }
+                    emit_push_gpr(out, REG_RAX); // [rsp] = loaded_word, [rsp + 8] = dst_start
+                    for &rel_off in orig_store_order.iter().take(usize::from(width)) {
+                        out.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp + 8]
+                        if rel_off != 0 {
+                            out.extend_from_slice(&[0x48, 0x83, 0xC0, rel_off]);
+                            // add rax, rel_off
+                        }
+                        emit_cmp_reg_r15(out, REG_RAX, dst_off_len);
+                        emit_swar_oob_jcc(out, 0x83, func_mode, patches); // jae ExitOob71
+                        emit_load_reg_r15(out, REG_R11, dst_off_base);
+                        emit_alu64_rr(out, 0x03, REG_R11, REG_RAX); // add r11, rax
+                                                                    // movzx eax, byte ptr [rsp + rel_off]
+                        out.extend_from_slice(&[0x0F, 0xB6, 0x44, 0x24, rel_off]);
+                        out.extend_from_slice(&[0x41, 0x88, 0x03]); // mov byte ptr [r11], al
+                    }
+                } else {
+                    // Interleaved `(Load_k, Store_k)` pairs in exact IR order.
+                    for &rel_off in orig_store_order.iter().take(usize::from(width)) {
+                        out.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp + 8] (src_start)
+                        if rel_off != 0 {
+                            out.extend_from_slice(&[0x48, 0x83, 0xC0, rel_off]);
+                        }
+                        emit_cmp_reg_r15(out, REG_RAX, src_off_len);
+                        emit_swar_oob_jcc(out, 0x83, func_mode, patches); // jae ExitOob71
+                        emit_load_reg_r15(out, REG_R11, src_off_base);
+                        out.extend_from_slice(&[0x41, 0x0F, 0xB6, 0x04, 0x03]); // movzx eax, byte [r11 + rax]
+                        emit_push_gpr(out, REG_RAX); // save byte; dst_start is now at [rsp + 8]
+                        out.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp + 8] (dst_start)
+                        if rel_off != 0 {
+                            out.extend_from_slice(&[0x48, 0x83, 0xC0, rel_off]);
+                        }
+                        emit_cmp_reg_r15(out, REG_RAX, dst_off_len);
+                        emit_swar_oob_jcc(out, 0x83, func_mode, patches); // jae ExitOob71
+                        emit_load_reg_r15(out, REG_R11, dst_off_base);
+                        emit_alu64_rr(out, 0x03, REG_R11, REG_RAX); // add r11, rax
+                        emit_pop_gpr(out, REG_RAX);
+                        out.extend_from_slice(&[0x41, 0x88, 0x03]); // mov byte ptr [r11], al
+                    }
+                }
+                emit_swar_oob_uncond(out, func_mode, patches);
+            }
+        }
+    }
+
+    if let Some(op) = over_patch {
+        let after_pos = out.len();
+        patch_rel32(out, op, after_pos)?;
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -13143,6 +20234,7 @@ fn sc_emit_unit(
     depth_dominates_stack_units: bool,
     patches: &mut AotPatchLists,
     scratch: &mut ScUnitScratch,
+    cpu_features: AotCpuFeatures,
 ) -> Result<(), AotError> {
     let func_mode = cur_sig.is_some();
     let len = unit_nodes.len();
@@ -13157,6 +20249,7 @@ fn sc_emit_unit(
         local_used,
         local_score,
         has_x87,
+        has_ssa_barrier_span,
     } = sc_analyze_unit(
         unit_nodes,
         regions,
@@ -13199,11 +20292,22 @@ fn sc_emit_unit(
     xmm_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut local_home: [ScLocalHome; 64] = [ScLocalHome::Unused; 64];
+    let mut local_cache_end: [u32; 64] = [u32::MAX; 64];
     let mut free_gpr_mask = SC_ALLOC_GPR_MASK;
     let mut free_xmm_mask = SC_ALLOC_XMM_MASK;
     let mut used_callee_saved_mask: u16 = 0;
 
-    let max_pinned_gpr = if has_any_barrier { 5usize } else { 7usize };
+    let has_nested_loop = scratch.loop_infos.iter().any(|l| l.has_inner_loop);
+    let max_pinned_gpr = if has_any_barrier {
+        let sixth_hot = gpr_candidates.get(5).is_some_and(|&(score, _)| score >= 4);
+        if !has_ssa_barrier_span && !has_nested_loop && sixth_hot {
+            6usize
+        } else {
+            5usize
+        }
+    } else {
+        7usize
+    };
     let winner_count = gpr_candidates.len().min(max_pinned_gpr);
     let gpr_winners = gpr_candidates.get(..winner_count).unwrap_or(&[]);
 
@@ -13303,6 +20407,8 @@ fn sc_emit_unit(
     let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
     let early_guard = cur_sig.and_then(|sig| detect_early_return_guard(unit_nodes, scratch, sig));
     let start_idx: usize = early_guard.map_or(0, |(_if_idx, guard_end)| guard_end + 1);
+    let _swar_stats =
+        sc_mark_swar_peepholes(unit_nodes, regions, start_idx, output_node_opt, scratch);
 
     if !func_mode {
         let has_any_region = regions.iter().any(Option::is_some);
@@ -13311,7 +20417,10 @@ fn sc_emit_unit(
             || scratch.has_any_chan_op
             || scratch.has_any_task_op
             || scratch.has_any_ffi_op
-            || tables.total_chan_bytes > 0;
+            || tables.total_chan_bytes > 0
+            // A checked FMA site caches the CPU features in the context.
+            || (crate::aot_fma::checks_cpu()
+                && unit_nodes.iter().any(|n| n.opcode == Opcode::Fma));
         if map_r15 {
             // Preserve original `_start` rsp before stack alignment for SysArgc/SysArgv.
             code.extend_from_slice(&[0x49, 0x89, 0xE5]); // mov r13, rsp
@@ -13333,6 +20442,12 @@ fn sc_emit_unit(
             } else {
                 emit_sc_map_r15(code, scratch.needs_path_scratch, scratch.needs_vfd_table);
                 emit_store_r15_reg(code, REG_R13, SC_INIT_RSP_OFF);
+                if unit_nodes
+                    .iter()
+                    .any(|n| n.opcode == Opcode::SysClockGettime)
+                {
+                    emit_sc_resolve_vdso_clock_gettime(code)?;
+                }
             }
             if has_any_region {
                 emit_sc_region_startup(code, regions, true)?;
@@ -13355,6 +20470,7 @@ fn sc_emit_unit(
         fn_body_buf.reserve(len.saturating_mul(8));
     }
     let body_call_patch_start = patches.call_patches.len();
+    let body_fma_mark = crate::aot_fma::mark();
     let body_call_table_patch_start = patches.call_table_patches.len();
     let body_rodata_patch_start = patches.rodata_patches.len();
     let body_worker_trampoline_patch_start = patches.worker_trampoline_patches.len();
@@ -13388,10 +20504,24 @@ fn sc_emit_unit(
                     && next_f.in_a as usize == cur_idx)
         };
 
+        let sc_home_const_i32_ok = |h: ScHome| -> bool {
+            matches!(
+                h,
+                ScHome::Gpr(_) | ScHome::AliasGpr(_) | ScHome::Spill(_) | ScHome::ConstU8(_)
+            ) || matches!(h, ScHome::ConstI64(v) if i32::try_from(v).is_ok())
+        };
+
         let mut next_barrier_cursor = 0usize;
+        let mut loop_info_cursor = 0usize;
         let mut skip_until_idx = 0usize;
+        let mut r11_cached_region_base: Option<usize> = None;
+        let mut swar_cold_blocks: Vec<SwarColdBlock> = Vec::new();
         for (idx, frame) in unit_nodes.iter().enumerate().skip(start_idx) {
             if idx < skip_until_idx {
+                continue;
+            }
+            if scratch.swar_skip.get(idx).copied().unwrap_or(false) {
+                alloc.expire_at(idx, scratch);
                 continue;
             }
             let a_idx = frame.in_a as usize;
@@ -13433,6 +20563,30 @@ fn sc_emit_unit(
                 .get(next_barrier_cursor)
                 .is_some_and(|&b| (b as usize) < eff_lu);
 
+            if let Some(&plan_id) = scratch.swar_plan_idx.get(idx).filter(|&&p| p != u32::MAX) {
+                if let Some(&plan) = scratch.swar_plans.get(plan_id as usize) {
+                    emit_sc_swar_plan(
+                        out,
+                        plan,
+                        idx,
+                        unit_nodes,
+                        scratch,
+                        &mut alloc,
+                        &local_home,
+                        uc,
+                        eff_lu,
+                        spans_bar,
+                        spill_base_slot,
+                        func_mode,
+                        patches,
+                        &mut r11_cached_region_base,
+                        &mut swar_cold_blocks,
+                    )?;
+                    alloc.expire_at(idx, scratch);
+                    continue;
+                }
+            }
+
             match frame.opcode {
                 Opcode::Func => {}
                 Opcode::ConstF64 => {
@@ -13445,7 +20599,9 @@ fn sc_emit_unit(
                     if uc > 0 {
                         let slot = frame.in_a as usize;
                         let nls = scratch.nodes.get(idx).map_or(u32::MAX, |n| n.aux) as usize;
-                        let can_alias = eff_lu < nls;
+                        let cache_end =
+                            local_cache_end.get(slot).copied().unwrap_or(u32::MAX) as usize;
+                        let can_alias = eff_lu < nls && eff_lu < cache_end;
                         let lh = local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused);
                         let dst = match lh {
                             ScLocalHome::Gpr(r) if can_alias => ScHome::AliasGpr(r),
@@ -13664,6 +20820,9 @@ fn sc_emit_unit(
                                 dst,
                                 spill_base_slot,
                             );
+                            if !sc_home_const_i32_ok(home_a) || !sc_home_const_i32_ok(home_b) {
+                                r11_cached_region_base = None;
+                            }
                             scratch.set_home(idx, dst)?;
                         }
                     }
@@ -13671,6 +20830,7 @@ fn sc_emit_unit(
                 Opcode::Div => {
                     let elem_a = scratch.node_elem(a_idx);
                     if matches!(elem_a, ElemType::I64 | ElemType::U8) {
+                        r11_cached_region_base = None;
                         // Integer division can trap (`exit(72)`), so always emit even if `uc == 0`.
                         let dst = if uc > 0 {
                             direct_local_dst(unit_nodes, scratch, &local_home, idx).unwrap_or_else(
@@ -13724,6 +20884,7 @@ fn sc_emit_unit(
                     }
                 }
                 Opcode::Rem => {
+                    r11_cached_region_base = None;
                     let elem_a = scratch.node_elem(a_idx);
                     let dst = if uc > 0 {
                         direct_local_dst(unit_nodes, scratch, &local_home, idx).unwrap_or_else(
@@ -13744,6 +20905,27 @@ fn sc_emit_unit(
                         spill_base_slot,
                     )?;
                     scratch.set_home(idx, dst)?;
+                }
+                Opcode::BitOr if scratch.rot.get(idx) == Some(&SC_ROT_JOIN) => {
+                    if uc > 0 {
+                        // The paired `ShrU` already holds the rotated value.
+                        let (src, src_idx) = if scratch.rot.get(a_idx) == Some(&SC_ROT_DEAD) {
+                            (home_b, b_idx)
+                        } else {
+                            (home_a, a_idx)
+                        };
+                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                            .or_else(|| {
+                                alloc.try_reuse_gpr(src_idx, idx, eff_lu, spans_bar, scratch)
+                            })
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                            });
+                        let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
+                        emit_load_home_into_gpr(out, dst_r, src, spill_base_slot);
+                        emit_store_gpr_into_home(out, dst, dst_r, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
                 }
                 Opcode::BitAnd
                 | Opcode::BitOr
@@ -13805,11 +20987,15 @@ fn sc_emit_unit(
                             dst,
                             spill_base_slot,
                         );
+                        if !sc_home_const_i32_ok(home_a) || !sc_home_const_i32_ok(home_b) {
+                            r11_cached_region_base = None;
+                        }
                         scratch.set_home(idx, dst)?;
                     }
                 }
                 Opcode::Shl | Opcode::ShrU | Opcode::ShrS => {
-                    if uc > 0 {
+                    let rot = scratch.rot.get(idx).copied().unwrap_or(0);
+                    if uc > 0 && rot != SC_ROT_DEAD {
                         let elem_a = scratch.node_elem(a_idx);
                         let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
                             .or_else(|| alloc.try_reuse_gpr(a_idx, idx, eff_lu, spans_bar, scratch))
@@ -13825,16 +21011,37 @@ fn sc_emit_unit(
                                 }
                             });
                         let rcx_live = (alloc.free_gpr_mask & (1u16 << REG_RCX)) == 0;
-                        emit_sc_shift(
-                            out,
-                            frame.opcode,
-                            elem_a,
-                            home_a,
-                            home_b,
-                            dst,
-                            rcx_live,
-                            spill_base_slot,
-                        );
+                        if rot == 0 {
+                            if !matches!(home_b, ScHome::ConstI64(_) | ScHome::ConstU8(_)) {
+                                r11_cached_region_base = None;
+                            }
+                            emit_sc_shift(
+                                out,
+                                frame.opcode,
+                                elem_a,
+                                home_a,
+                                home_b,
+                                dst,
+                                rcx_live,
+                                spill_base_slot,
+                                cpu_features.bmi2,
+                            );
+                        } else if cpu_features.bmi2 {
+                            let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
+                            let src_r = if let Some(r) = home_a.gpr_reg() {
+                                r
+                            } else {
+                                emit_load_home_into_gpr(out, dst_r, home_a, spill_base_slot);
+                                dst_r
+                            };
+                            emit_bmi2_rorx32_rri(out, dst_r, src_r, rot); // rorx r32, r32, k
+                            emit_store_gpr_into_home(out, dst, dst_r, spill_base_slot);
+                        } else {
+                            let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
+                            emit_load_home_into_gpr(out, dst_r, home_a, spill_base_slot);
+                            emit_shift32_ri(out, 1, dst_r, rot); // ror r32, k
+                            emit_store_gpr_into_home(out, dst, dst_r, spill_base_slot);
+                        }
                         scratch.set_home(idx, dst)?;
                     }
                 }
@@ -13890,7 +21097,18 @@ fn sc_emit_unit(
                         } else {
                             ScHome::None
                         };
-                        emit_sc_cast(out, src_elem, dst_elem, home_a, dst, spill_base_slot)?;
+                        let u8_clean = src_elem == ElemType::U8
+                            && (matches!(home_a, ScHome::ConstU8(_))
+                                || sc_u8_node_is_zero_extended(unit_nodes, scratch, a_idx));
+                        emit_sc_cast(
+                            out,
+                            src_elem,
+                            dst_elem,
+                            home_a,
+                            dst,
+                            spill_base_slot,
+                            u8_clean,
+                        )?;
                         scratch.set_home(idx, dst)?;
                     }
                 }
@@ -13983,7 +21201,7 @@ fn sc_emit_unit(
                                     }
                                     emit_push_gpr(out, REG_RAX);
                                     // vfmadd213sd xmm0, xmm1, [rsp]
-                                    out.extend_from_slice(&[0xC4, 0xE2, 0xF1, 0xA9, 0x04, 0x24]);
+                                    emit_vex_fma213_xmm_rm_rsp(out, 0, 1);
                                     out.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
                                     work_x = 0;
                                 } else {
@@ -14106,6 +21324,9 @@ fn sc_emit_unit(
                             });
                         let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
                         if elem_a == ElemType::I64 || elem_a == ElemType::U8 {
+                            if !sc_home_const_i32_ok(home_a) || !sc_home_const_i32_ok(home_b) {
+                                r11_cached_region_base = None;
+                            }
                             let jcc = emit_sc_int_cmp(
                                 out,
                                 frame.opcode,
@@ -14169,6 +21390,7 @@ fn sc_emit_unit(
                                 );
                             }
                             _ => {
+                                r11_cached_region_base = None;
                                 emit_load_home_into_gpr(out, REG_R11, home_b, spill_base_slot);
                                 emit_alu64_rr(out, 0x23, REG_RAX, REG_R11);
                             }
@@ -14193,6 +21415,7 @@ fn sc_emit_unit(
                         ScHome::None
                     };
                     if el_a == ElemType::F64 {
+                        r11_cached_region_base = None;
                         emit_load_home_into_gpr(out, REG_RAX, home_a, spill_base_slot);
                         emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
                         emit_movabs_reg(out, REG_R11, 0x7FF0_0000_0000_0000);
@@ -14228,6 +21451,7 @@ fn sc_emit_unit(
                     });
                 }
                 Opcode::Loop => {
+                    r11_cached_region_base = None;
                     let end_idx = scratch.nodes.get(idx).map_or(0, |n| n.aux as usize);
                     let enclosing_block_no_result = scratch.ctrl_stack.last().is_some_and(|f| {
                         matches!(
@@ -14236,10 +21460,12 @@ fn sc_emit_unit(
                                 if unit_nodes.get(end_node_idx).is_some_and(|ef| ef.in_b == 0)
                         )
                     });
+                    let mut had_bulk_fast_path = false;
                     if enclosing_block_no_result {
                         if let Some(bulk_info) = detect_bulk_u8_loop(
                             unit_nodes, scratch, regions, program, tables, cur_sig, idx, end_idx,
                         ) {
+                            had_bulk_fast_path = true;
                             let (block_exit_patches, replaced_scalar) = emit_sc_bulk_u8_loop(
                                 out,
                                 unit_nodes,
@@ -14249,6 +21475,7 @@ fn sc_emit_unit(
                                 spill_base_slot,
                                 patches,
                                 bulk_info,
+                                SC_ALLOC_XMM_MASK & !alloc.free_xmm_mask,
                             )?;
                             if let Some(enclosing) = scratch.ctrl_stack.last_mut() {
                                 enclosing.end_patches.extend_from_slice(&block_exit_patches);
@@ -14299,12 +21526,141 @@ fn sc_emit_unit(
                     } else {
                         false
                     };
+                    let mut cache = LoopCacheSet::EMPTY;
+                    while scratch
+                        .loop_infos
+                        .get(loop_info_cursor)
+                        .is_some_and(|l| (l.loop_node_idx as usize) < idx)
+                    {
+                        loop_info_cursor += 1;
+                    }
+                    if let Some(&loop_info) = scratch
+                        .loop_infos
+                        .get(loop_info_cursor)
+                        .filter(|l| l.loop_node_idx as usize == idx)
+                    {
+                        loop_info_cursor += 1;
+                        if !had_bulk_fast_path {
+                            let mut cands = [(0u16, false, 0usize, 0i32); 64];
+                            let mut cand_len = 0usize;
+                            let mut um = loop_info.used_mask;
+                            while um != 0 {
+                                let slot = um.trailing_zeros() as usize;
+                                um &= um - 1;
+                                if local_elem.get(slot).copied() == Some(ElemType::F64) {
+                                    continue;
+                                }
+                                if let Some(ScLocalHome::Slot(slot_disp)) =
+                                    local_home.get(slot).copied()
+                                {
+                                    let weight =
+                                        loop_info.access_weight.get(slot).copied().unwrap_or(0);
+                                    let dirty = (loop_info.dirty_mask & (1u64 << slot)) != 0;
+                                    let wide_disp = slot_disp < -128;
+                                    let eligible = if !dirty {
+                                        if !wide_disp && !loop_info.has_barrier {
+                                            weight >= 2
+                                        } else {
+                                            weight >= 3
+                                        }
+                                    } else if wide_disp
+                                        || loop_info.has_barrier
+                                        || loop_info.has_inner_loop
+                                    {
+                                        weight >= 4
+                                    } else {
+                                        weight >= 3
+                                    };
+                                    if eligible {
+                                        if let Some(dst) = cands.get_mut(cand_len) {
+                                            *dst = (weight, dirty, slot, slot_disp);
+                                            cand_len += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if cand_len > 0 {
+                                let cand_slice = cands.get_mut(..cand_len).unwrap_or(&mut []);
+                                cand_slice.sort_by(|a, b| {
+                                    b.0.cmp(&a.0)
+                                        .then_with(|| a.1.cmp(&b.1))
+                                        .then_with(|| a.2.cmp(&b.2))
+                                });
+                                let min_scratch = MIN_LOOP_SCRATCH_GPRS_X64
+                                    .max(u32::from(loop_info.peak_ssa_gprs));
+                                let (pool, max_from_pool): (&[u8], usize) = if !loop_info
+                                    .has_barrier
+                                {
+                                    (
+                                        &SC_ALL_GPRS_ORDER,
+                                        alloc.free_gpr_mask.count_ones().saturating_sub(min_scratch)
+                                            as usize,
+                                    )
+                                } else {
+                                    let avail_cs =
+                                        (alloc.free_gpr_mask & SC_CALLEE_SAVED_MASK).count_ones();
+                                    let reserve_cs = u32::from(loop_info.has_ssa_barrier_span);
+                                    let avail_total = alloc
+                                        .free_gpr_mask
+                                        .count_ones()
+                                        .saturating_sub(min_scratch);
+                                    (
+                                        &SC_CALLEE_SAVED_GPRS,
+                                        avail_cs.saturating_sub(reserve_cs).min(avail_total)
+                                            as usize,
+                                    )
+                                };
+                                let budget = max_from_pool.min(MAX_LOOP_CACHE_X64);
+                                let end_u32 = u32::try_from(end_idx).unwrap_or(u32::MAX);
+                                for &(weight, dirty, slot, slot_disp) in
+                                    cand_slice.iter().take(budget)
+                                {
+                                    if let Some(reg) = pool
+                                        .iter()
+                                        .copied()
+                                        .find(|&r| (alloc.free_gpr_mask & (1u16 << r)) != 0)
+                                    {
+                                        let adds_cs_save = (SC_CALLEE_SAVED_MASK & (1u16 << reg))
+                                            != 0
+                                            && (alloc.used_callee_saved_mask & (1u16 << reg)) == 0;
+                                        if adds_cs_save
+                                            && ((!dirty && weight < 4) || (dirty && weight < 5))
+                                        {
+                                            continue;
+                                        }
+                                        alloc.free_gpr_mask &= !(1u16 << reg);
+                                        if (SC_CALLEE_SAVED_MASK & (1u16 << reg)) != 0 {
+                                            alloc.used_callee_saved_mask |= 1u16 << reg;
+                                        }
+                                        emit_load_gpr_rbp(out, reg, slot_disp);
+                                        if let Some(lh) = local_home.get_mut(slot) {
+                                            *lh = ScLocalHome::Gpr(reg);
+                                        }
+                                        if let Some(ce) = local_cache_end.get_mut(slot) {
+                                            *ce = end_u32;
+                                        }
+                                        cache.push(LoopCachedLocal {
+                                            slot: u8::try_from(slot).unwrap_or(0),
+                                            reg,
+                                            slot_disp,
+                                            dirty,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let body_start_offset = out.len();
+                    if cache.has_dirty {
+                        scratch.dirty_loop_indices.push(scratch.ctrl_stack.len());
+                    }
                     scratch.ctrl_stack.push(AotCtrlFrame {
                         kind: AotCtrlKind::Loop {
                             body_start_offset,
                             loop_node_idx: idx,
                             bounded,
+                            cache,
+                            exit_wb_patches: Vec::new(),
                         },
                         end_patches: Vec::new(),
                         table_patches: Vec::new(),
@@ -14332,6 +21688,9 @@ fn sc_emit_unit(
                         let ca_home = scratch.get_home(cf.in_a as usize, unit_nodes);
                         let cb_home = scratch.get_home(cf.in_b as usize, unit_nodes);
                         let cel = scratch.node_elem(cf.in_a as usize);
+                        if !sc_home_const_i32_ok(ca_home) || !sc_home_const_i32_ok(cb_home) {
+                            r11_cached_region_base = None;
+                        }
                         let true_cc =
                             emit_sc_int_cmp(out, cf.opcode, cel, ca_home, cb_home, spill_base_slot);
                         if inverted {
@@ -14365,6 +21724,7 @@ fn sc_emit_unit(
                     });
                 }
                 Opcode::Else => {
+                    r11_cached_region_base = None;
                     let (end_node_idx, false_jump_patch) = {
                         let top = scratch
                             .ctrl_stack
@@ -14399,6 +21759,7 @@ fn sc_emit_unit(
                     }
                 }
                 Opcode::End => {
+                    r11_cached_region_base = None;
                     if let Some(popped) = scratch.ctrl_stack.pop() {
                         match popped.kind {
                             AotCtrlKind::Block { end_node_idx } => {
@@ -14414,7 +21775,94 @@ fn sc_emit_unit(
                                     patch_table_rel32(out, slot_pos, table_base, end_pos)?;
                                 }
                             }
-                            AotCtrlKind::Loop { .. } => {
+                            AotCtrlKind::Loop {
+                                cache,
+                                exit_wb_patches,
+                                ..
+                            } => {
+                                if cache.has_dirty {
+                                    let _ = scratch.dirty_loop_indices.pop();
+                                }
+                                let prev_terminates = idx > 0
+                                    && unit_nodes.get(idx - 1).is_some_and(|pf| {
+                                        matches!(
+                                            pf.opcode,
+                                            Opcode::Br
+                                                | Opcode::BrTable
+                                                | Opcode::Return
+                                                | Opcode::SysExit
+                                        )
+                                    });
+                                let falls_to_parent_block_end =
+                                    scratch.ctrl_stack.last().is_some_and(|parent| {
+                                        matches!(
+                                            parent.kind,
+                                            AotCtrlKind::Block { end_node_idx }
+                                                if end_node_idx == idx.saturating_add(1)
+                                                    && unit_nodes
+                                                        .get(end_node_idx)
+                                                        .is_some_and(|ef| ef.in_b == 0)
+                                        )
+                                    });
+                                if exit_wb_patches.is_empty() {
+                                    if cache.has_dirty && !prev_terminates {
+                                        for e in cache.as_slice() {
+                                            if e.dirty {
+                                                emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                                            }
+                                        }
+                                    }
+                                } else if falls_to_parent_block_end {
+                                    let wb_pad_pos = out.len();
+                                    for p in exit_wb_patches {
+                                        patch_rel32(out, p, wb_pad_pos)?;
+                                    }
+                                    for e in cache.as_slice() {
+                                        if e.dirty {
+                                            emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                                        }
+                                    }
+                                } else {
+                                    let mut skip_pad_patch = None;
+                                    if !prev_terminates {
+                                        if cache.has_dirty {
+                                            for e in cache.as_slice() {
+                                                if e.dirty {
+                                                    emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                                                }
+                                            }
+                                        }
+                                        out.extend_from_slice(&[0xEB, 0x00]); // jmp rel8
+                                        skip_pad_patch = Some(out.len() - 1);
+                                    }
+                                    let wb_pad_pos = out.len();
+                                    for p in exit_wb_patches {
+                                        patch_rel32(out, p, wb_pad_pos)?;
+                                    }
+                                    for e in cache.as_slice() {
+                                        if e.dirty {
+                                            emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                                        }
+                                    }
+                                    if let Some(parent) = scratch.ctrl_stack.last_mut() {
+                                        out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                        parent.end_patches.push(out.len() - 4);
+                                    }
+                                    if let Some(sp) = skip_pad_patch {
+                                        let after_pad = out.len();
+                                        patch_rel8(out, sp, after_pad)?;
+                                    }
+                                }
+                                for e in cache.as_slice() {
+                                    let slot = usize::from(e.slot);
+                                    if let Some(lh) = local_home.get_mut(slot) {
+                                        *lh = ScLocalHome::Slot(e.slot_disp);
+                                    }
+                                    if let Some(ce) = local_cache_end.get_mut(slot) {
+                                        *ce = u32::MAX;
+                                    }
+                                    alloc.free_gpr_mask |= 1u16 << e.reg;
+                                }
                                 let end_pos = out.len();
                                 for p in popped.end_patches {
                                     patch_rel32(out, p, end_pos)?;
@@ -14487,34 +21935,67 @@ fn sc_emit_unit(
                     }
                 }
                 Opcode::Br => {
+                    r11_cached_region_base = None;
                     let depth = frame.in_a as usize;
                     let pos = scratch
                         .ctrl_stack
                         .len()
                         .checked_sub(1 + depth)
                         .ok_or(AotError::UnsupportedGraph("Br depth overflow"))?;
-                    let target = scratch
+                    let target_is_non_loop = scratch
                         .ctrl_stack
-                        .get_mut(pos)
-                        .ok_or(AotError::UnsupportedGraph("Br target missing"))?;
-                    match target.kind {
-                        AotCtrlKind::Loop {
-                            body_start_offset,
-                            loop_node_idx,
-                            bounded,
-                        } => {
-                            let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
-                            emit_loop_backedge_jump(
-                                out,
-                                body_start_offset,
-                                fuel_home,
-                                spill_base_slot,
-                                bounded,
-                            )?;
+                        .get(pos)
+                        .is_some_and(|f| !matches!(f.kind, AotCtrlKind::Loop { .. }));
+                    let use_shared_wb = target_is_non_loop
+                        && !sc_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
+                        && scratch
+                            .ctrl_stack
+                            .get(pos + 1)
+                            .is_some_and(|f| matches!(&f.kind, AotCtrlKind::Loop { cache, .. } if cache.has_dirty));
+                    if use_shared_wb {
+                        out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                        let jp = out.len() - 4;
+                        if let Some(AotCtrlFrame {
+                            kind:
+                                AotCtrlKind::Loop {
+                                    exit_wb_patches, ..
+                                },
+                            ..
+                        }) = scratch.ctrl_stack.get_mut(pos + 1)
+                        {
+                            exit_wb_patches.push(jp);
                         }
-                        AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
-                            out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
-                            target.end_patches.push(out.len() - 4);
+                    } else {
+                        emit_sc_loop_cache_writebacks(
+                            out,
+                            &scratch.ctrl_stack,
+                            &scratch.dirty_loop_indices,
+                            pos + 1,
+                        );
+                        let target = scratch
+                            .ctrl_stack
+                            .get_mut(pos)
+                            .ok_or(AotError::UnsupportedGraph("Br target missing"))?;
+                        match target.kind {
+                            AotCtrlKind::Loop {
+                                body_start_offset,
+                                loop_node_idx,
+                                bounded,
+                                ..
+                            } => {
+                                let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
+                                emit_loop_backedge_jump(
+                                    out,
+                                    body_start_offset,
+                                    fuel_home,
+                                    spill_base_slot,
+                                    bounded,
+                                )?;
+                            }
+                            AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
+                                out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                target.end_patches.push(out.len() - 4);
+                            }
                         }
                     }
                 }
@@ -14532,6 +22013,9 @@ fn sc_emit_unit(
                         let ca_home = scratch.get_home(cf.in_a as usize, unit_nodes);
                         let cb_home = scratch.get_home(cf.in_b as usize, unit_nodes);
                         let cel = scratch.node_elem(cf.in_a as usize);
+                        if !sc_home_const_i32_ok(ca_home) || !sc_home_const_i32_ok(cb_home) {
+                            r11_cached_region_base = None;
+                        }
                         let cc =
                             emit_sc_int_cmp(out, cf.opcode, cel, ca_home, cb_home, spill_base_slot);
                         if inverted {
@@ -14553,26 +22037,40 @@ fn sc_emit_unit(
                         0x85 // jnz
                     };
 
+                    let dirty_wb_count = sc_count_dirty_cache(
+                        &scratch.ctrl_stack,
+                        &scratch.dirty_loop_indices,
+                        pos + 1,
+                    );
                     let target_kind = match scratch.ctrl_stack.get(pos).map(|f| &f.kind) {
                         Some(AotCtrlKind::Loop {
                             body_start_offset,
                             loop_node_idx,
                             bounded,
+                            ..
                         }) => Some((*body_start_offset, *loop_node_idx, *bounded)),
                         Some(AotCtrlKind::Block { .. } | AotCtrlKind::If { .. }) => None,
                         None => return Err(AotError::UnsupportedGraph("BrIf target missing")),
                     };
                     if let Some((body_start_offset, loop_node_idx, bounded)) = target_kind {
-                        if bounded {
+                        if bounded || dirty_wb_count > 0 {
                             out.extend_from_slice(&[0x0F, jcc_true ^ 1, 0x00, 0x00, 0x00, 0x00]);
                             let skip_patch = out.len() - 4;
+                            if dirty_wb_count > 0 {
+                                emit_sc_loop_cache_writebacks(
+                                    out,
+                                    &scratch.ctrl_stack,
+                                    &scratch.dirty_loop_indices,
+                                    pos + 1,
+                                );
+                            }
                             let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
                             emit_loop_backedge_jump(
                                 out,
                                 body_start_offset,
                                 fuel_home,
                                 spill_base_slot,
-                                true,
+                                bounded,
                             )?;
                             let after_pos = out.len();
                             patch_rel32(out, skip_patch, after_pos)?;
@@ -14581,12 +22079,64 @@ fn sc_emit_unit(
                             let patch_pos = out.len() - 4;
                             patch_rel32(out, patch_pos, body_start_offset)?;
                         }
+                    } else if dirty_wb_count > 0 {
+                        let use_shared_wb = !sc_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
+                            && scratch.ctrl_stack.get(pos + 1).is_some_and(
+                                |f| matches!(&f.kind, AotCtrlKind::Loop { cache, .. } if cache.has_dirty),
+                            );
+                        if use_shared_wb {
+                            out.extend_from_slice(&[0x0F, jcc_true, 0x00, 0x00, 0x00, 0x00]);
+                            let jp = out.len() - 4;
+                            if let Some(AotCtrlFrame {
+                                kind:
+                                    AotCtrlKind::Loop {
+                                        exit_wb_patches, ..
+                                    },
+                                ..
+                            }) = scratch.ctrl_stack.get_mut(pos + 1)
+                            {
+                                exit_wb_patches.push(jp);
+                            }
+                        } else {
+                            let use_short_skip = dirty_wb_count <= 14;
+                            let skip_patch = if use_short_skip {
+                                out.extend_from_slice(&[0x70 | ((jcc_true ^ 1) & 0x0F), 0x00]);
+                                out.len() - 1
+                            } else {
+                                out.extend_from_slice(&[
+                                    0x0F,
+                                    jcc_true ^ 1,
+                                    0x00,
+                                    0x00,
+                                    0x00,
+                                    0x00,
+                                ]);
+                                out.len() - 4
+                            };
+                            emit_sc_loop_cache_writebacks(
+                                out,
+                                &scratch.ctrl_stack,
+                                &scratch.dirty_loop_indices,
+                                pos + 1,
+                            );
+                            if let Some(target) = scratch.ctrl_stack.get_mut(pos) {
+                                out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                target.end_patches.push(out.len() - 4);
+                            }
+                            let after_pos = out.len();
+                            if use_short_skip {
+                                patch_rel8(out, skip_patch, after_pos)?;
+                            } else {
+                                patch_rel32(out, skip_patch, after_pos)?;
+                            }
+                        }
                     } else if let Some(target) = scratch.ctrl_stack.get_mut(pos) {
                         out.extend_from_slice(&[0x0F, jcc_true, 0x00, 0x00, 0x00, 0x00]);
                         target.end_patches.push(out.len() - 4);
                     }
                 }
                 Opcode::BrTable => {
+                    r11_cached_region_base = None;
                     let br_table_id = frame.in_b as usize;
                     let spec = tables
                         .br_tables
@@ -14620,20 +22170,26 @@ fn sc_emit_unit(
                         .len()
                         .checked_sub(1 + spec.default_depth)
                         .ok_or(AotError::UnsupportedGraph("BrTable default depth overflow"))?;
+                    let def_needs_wb = sc_has_dirty_cache(&scratch.dirty_loop_indices, def_pos + 1);
                     out.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae default
                     let def_patch = out.len() - 4;
-                    let def_target = scratch
-                        .ctrl_stack
-                        .get_mut(def_pos)
-                        .ok_or(AotError::UnsupportedGraph("BrTable default target missing"))?;
-                    match def_target.kind {
-                        AotCtrlKind::Loop {
-                            body_start_offset, ..
-                        } => {
-                            patch_rel32(out, def_patch, body_start_offset)?;
-                        }
-                        AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
-                            def_target.end_patches.push(def_patch);
+                    let mut wb_trampolines: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+                    if def_needs_wb {
+                        wb_trampolines.push((def_pos, Some(def_patch), Vec::new()));
+                    } else {
+                        let def_target = scratch
+                            .ctrl_stack
+                            .get_mut(def_pos)
+                            .ok_or(AotError::UnsupportedGraph("BrTable default target missing"))?;
+                        match def_target.kind {
+                            AotCtrlKind::Loop {
+                                body_start_offset, ..
+                            } => {
+                                patch_rel32(out, def_patch, body_start_offset)?;
+                            }
+                            AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
+                                def_target.end_patches.push(def_patch);
+                            }
                         }
                     }
 
@@ -14656,18 +22212,74 @@ fn sc_emit_unit(
                             .len()
                             .checked_sub(1 + depth)
                             .ok_or(AotError::UnsupportedGraph("BrTable case depth overflow"))?;
-                        let target = scratch
-                            .ctrl_stack
-                            .get_mut(pos)
-                            .ok_or(AotError::UnsupportedGraph("BrTable case target missing"))?;
+                        if sc_has_dirty_cache(&scratch.dirty_loop_indices, pos + 1) {
+                            if wb_trampolines.len() <= 32 {
+                                if let Some((_, _, slots)) =
+                                    wb_trampolines.iter_mut().find(|(p, _, _)| *p == pos)
+                                {
+                                    slots.push(slot_pos);
+                                } else {
+                                    wb_trampolines.push((pos, None, vec![slot_pos]));
+                                }
+                            } else {
+                                wb_trampolines.push((pos, None, vec![slot_pos]));
+                            }
+                        } else {
+                            let target = scratch
+                                .ctrl_stack
+                                .get_mut(pos)
+                                .ok_or(AotError::UnsupportedGraph("BrTable case target missing"))?;
+                            match target.kind {
+                                AotCtrlKind::Loop {
+                                    body_start_offset, ..
+                                } => {
+                                    patch_table_rel32(
+                                        out,
+                                        slot_pos,
+                                        table_base,
+                                        body_start_offset,
+                                    )?;
+                                }
+                                AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
+                                    target.table_patches.push((slot_pos, table_base));
+                                }
+                            }
+                        }
+                    }
+
+                    // Emit deduplicated write-back trampolines after the unreachable jump table.
+                    for (pos, opt_def_patch, slot_positions) in wb_trampolines {
+                        let tramp_pos = out.len();
+                        if let Some(dp) = opt_def_patch {
+                            patch_rel32(out, dp, tramp_pos)?;
+                        }
+                        for sp in slot_positions {
+                            patch_table_rel32(out, sp, table_base, tramp_pos)?;
+                        }
+                        emit_sc_loop_cache_writebacks(
+                            out,
+                            &scratch.ctrl_stack,
+                            &scratch.dirty_loop_indices,
+                            pos + 1,
+                        );
+                        let target =
+                            scratch
+                                .ctrl_stack
+                                .get_mut(pos)
+                                .ok_or(AotError::UnsupportedGraph(
+                                    "BrTable trampoline target missing",
+                                ))?;
                         match target.kind {
                             AotCtrlKind::Loop {
                                 body_start_offset, ..
                             } => {
-                                patch_table_rel32(out, slot_pos, table_base, body_start_offset)?;
+                                out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                let jp = out.len() - 4;
+                                patch_rel32(out, jp, body_start_offset)?;
                             }
                             AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
-                                target.table_patches.push((slot_pos, table_base));
+                                out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                target.end_patches.push(out.len() - 4);
                             }
                         }
                     }
@@ -14689,6 +22301,7 @@ fn sc_emit_unit(
                     }
                 }
                 Opcode::ConstDataLoad => {
+                    r11_cached_region_base = None;
                     let seg = tables
                         .const_segs
                         .get(frame.in_a as usize)
@@ -14810,6 +22423,7 @@ fn sc_emit_unit(
                     scratch.set_home(idx, dst)?;
                 }
                 Opcode::RegionNew => {
+                    r11_cached_region_base = None;
                     let slot = frame.in_a as usize;
                     let decl = regions
                         .get(slot)
@@ -14835,6 +22449,7 @@ fn sc_emit_unit(
                     }
                 }
                 Opcode::RegionGrow => {
+                    r11_cached_region_base = None;
                     let slot = frame.in_a as usize;
                     let decl = regions
                         .get(slot)
@@ -14923,7 +22538,10 @@ fn sc_emit_unit(
 
                     if let Some(byte_disp) = const_proven_disp {
                         if uc > 0 {
-                            emit_load_reg_r15(out, REG_R11, off_base);
+                            if r11_cached_region_base != Some(slot) {
+                                emit_load_reg_r15(out, REG_R11, off_base);
+                                r11_cached_region_base = Some(slot);
+                            }
                             if decl.elem == ElemType::F64 {
                                 let dx = dst.xmm_reg().unwrap_or(0);
                                 out.extend_from_slice(&[
@@ -14975,7 +22593,10 @@ fn sc_emit_unit(
                             }
                         }
                         if uc > 0 {
-                            emit_load_reg_r15(out, REG_R11, off_base);
+                            if r11_cached_region_base != Some(slot) {
+                                emit_load_reg_r15(out, REG_R11, off_base);
+                                r11_cached_region_base = Some(slot);
+                            }
                             if decl.elem == ElemType::F64 {
                                 let dx = dst.xmm_reg().unwrap_or(0);
                                 out.extend_from_slice(&[
@@ -15041,7 +22662,10 @@ fn sc_emit_unit(
                             emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
                         }
                     }
-                    emit_load_reg_r15(out, REG_R11, off_base);
+                    if r11_cached_region_base != Some(slot) {
+                        emit_load_reg_r15(out, REG_R11, off_base);
+                        r11_cached_region_base = Some(slot);
+                    }
 
                     match (decl.elem, val_home) {
                         (ElemType::U8 | ElemType::BoolMask, ScHome::ConstU8(b)) => {
@@ -15093,6 +22717,7 @@ fn sc_emit_unit(
                             ]);
                         }
                         _ => {
+                            r11_cached_region_base = None;
                             if matches!(decl.elem, ElemType::U8 | ElemType::BoolMask) {
                                 emit_alu64_rr(out, 0x03, REG_R11, r_idx);
                                 emit_load_home_into_gpr(out, REG_RAX, val_home, spill_base_slot);
@@ -15111,6 +22736,7 @@ fn sc_emit_unit(
                     }
                 }
                 Opcode::RegionFree | Opcode::RegionDrop => {
+                    r11_cached_region_base = None;
                     let slot = frame.in_a as usize;
                     if func_mode {
                         emit_mov_gpr_imm64(out, REG_RDI, sc_region_off(slot, 0) as u64);
@@ -15121,9 +22747,11 @@ fn sc_emit_unit(
                 }
                 Opcode::RegionLease | Opcode::RegionEndLease => {}
                 Opcode::RegionMove => {
+                    r11_cached_region_base = None;
                     emit_sc_region_move(out, frame.in_a as usize, frame.in_b as usize);
                 }
                 Opcode::Return => {
+                    r11_cached_region_base = None;
                     if frame.in_a != 0 {
                         emit_load_home_into_gpr(out, REG_RAX, home_a, spill_base_slot);
                     }
@@ -15134,6 +22762,7 @@ fn sc_emit_unit(
                     pending_call_args = Some((frame.in_a, frame.in_b));
                 }
                 Opcode::Call => {
+                    r11_cached_region_base = None;
                     let target_id = frame.in_a as usize;
                     let callee_sig = func_sigs
                         .get(target_id)
@@ -15223,10 +22852,17 @@ fn sc_emit_unit(
                                                     .get(k)
                                                     .map_or(u32::MAX, |n| n.aux)
                                                     as usize;
+                                                let cache_end = local_cache_end
+                                                    .get(kf.in_a as usize)
+                                                    .copied()
+                                                    .unwrap_or(u32::MAX)
+                                                    as usize;
+                                                let k_elu = scratch.eff_last_use(k);
                                                 if !matches!(
                                                     local_home.get(kf.in_a as usize).copied(),
                                                     Some(ScLocalHome::Gpr(_))
-                                                ) || scratch.eff_last_use(k) >= nls
+                                                ) || k_elu >= nls
+                                                    || k_elu >= cache_end
                                                 {
                                                     window_ok = false;
                                                     break;
@@ -15325,6 +22961,7 @@ fn sc_emit_unit(
                     continue;
                 }
                 Opcode::CallIndirect => {
+                    r11_cached_region_base = None;
                     let (table_id, index_node) = frame.decode_in_a_u16_pair();
                     let table = tables
                         .call_tables
@@ -15444,6 +23081,7 @@ fn sc_emit_unit(
                 | Opcode::TaskJoin
                 | Opcode::TaskSelf
                 | Opcode::SysCpuCount => {
+                    r11_cached_region_base = None;
                     let ctx = ScColdEmitCtx {
                         capability_mask: program.capability_mask,
                         unit_nodes,
@@ -15474,6 +23112,7 @@ fn sc_emit_unit(
                     continue;
                 }
                 Opcode::FfiBuf => {
+                    r11_cached_region_base = None;
                     let (slot_raw, mode_raw) = frame.decode_in_a_u16_pair();
                     let (off_node, len_node) = frame.decode_u16_pair();
                     let mode = u16::try_from(mode_raw)
@@ -15505,6 +23144,7 @@ fn sc_emit_unit(
                     continue;
                 }
                 Opcode::FfiCall => {
+                    r11_cached_region_base = None;
                     let (ffi_id_raw, arg0_raw) = frame.decode_in_a_u16_pair();
                     let (arg1_raw, arg2_raw) = frame.decode_u16_pair();
                     let imp = tables
@@ -15592,6 +23232,7 @@ fn sc_emit_unit(
 
             alloc.expire_at(idx, scratch);
         }
+        emit_sc_swar_cold_blocks(out, &swar_cold_blocks, spill_base_slot, func_mode, patches)?;
     }
 
     if let Some(sig) = cur_sig {
@@ -15733,6 +23374,7 @@ fn sc_emit_unit(
 
         let body_base = code.len();
         code.extend_from_slice(&fn_body_buf);
+        crate::aot_fma::relocate(body_fma_mark, body_base);
         if !short_oom_patches.is_empty() {
             let local_oom_pos = code.len();
             for p in short_oom_patches {
@@ -15838,13 +23480,14 @@ fn emit_x86_64_scalar_control_flow(
     func_spans: &[(usize, usize, usize, bool)],
     export_meta: Option<&ExportMetadata>,
     dll_name: Option<&str>,
+    cpu_features: AotCpuFeatures,
 ) -> Result<ScalarElfLayout, AotError> {
     let is_windows = is_win64_target();
     let shared_lib = export_meta.is_some();
+    let _fma_gate = FmaGateGuard::enter(cpu_features.fma, FmaGate::Context);
     let _trap_guard = SharedLibTrapGuard::enter(shared_lib);
     let node_count = program.nodes.len();
     let func_mode = flags.func_mode;
-    let has_const_data = !program.const_data.is_empty();
     let ffi_meta = program
         .decode_ffi_meta()
         .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5c ffi_meta"))?;
@@ -15861,43 +23504,6 @@ fn emit_x86_64_scalar_control_flow(
     } else {
         (ffi_meta.clone(), None, None)
     };
-    let dyn_prep = if is_windows {
-        None
-    } else if let Some(exports) = export_meta {
-        Some(prepare_shared_lib_elf64_prefix(
-            &effective_ffi_meta,
-            exports,
-            has_const_data,
-        )?)
-    } else if !use_pthread_workers && program.ffi_meta.is_empty() {
-        None
-    } else {
-        Some(prepare_dynamic_elf64_prefix(
-            &effective_ffi_meta,
-            has_const_data,
-        )?)
-    };
-    let code_offset = if is_windows {
-        0
-    } else if let Some(ref prep) = dyn_prep {
-        prep.code_offset
-    } else if has_const_data {
-        ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
-    } else {
-        ELF_CODE_OFFSET
-    };
-    let mut code: Vec<u8> = Vec::with_capacity(code_offset + 512 + node_count.saturating_mul(8));
-    if let Some(ref prep) = dyn_prep {
-        code.extend_from_slice(&prep.prefix_bytes);
-    } else {
-        code.resize(code_offset, 0);
-    }
-    if is_windows && shared_lib {
-        // `DllMain(hinstDLL, fdwReason, lpvReserved)` at RVA 0x1000 (`AddressOfEntryPoint`):
-        // drains the shared `(meta, guarded_stack)` context pool on `DLL_PROCESS_DETACH` (`0`)
-        // with `lpvReserved == NULL` (`FreeLibrary`) via `VirtualFree`.
-        emit_win64_shared_dll_main(&mut code)?;
-    }
 
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
     let mut raw_chans: [Option<crate::bytecode::ChanDeclInfo>; MAX_CHAN_SLOTS] =
@@ -16104,6 +23710,83 @@ fn emit_x86_64_scalar_control_flow(
         func_proof_windows,
     };
 
+    let mut sha256_plans: Vec<Option<Sha256CompressPlan>> = vec![None; func_count];
+    let mut has_any_sha256 = false;
+    if func_mode {
+        for &(func_id, fn_start, fn_end, is_columnar_kernel) in func_spans {
+            if is_columnar_kernel {
+                continue;
+            }
+            if let (Some(sig), Some(unit_slice)) = (
+                func_sigs.get(func_id).copied().flatten(),
+                program.nodes.get(fn_start..=fn_end),
+            ) {
+                if let Some(plan) = detect_sha256_compress_func(unit_slice, &regions, sig) {
+                    if let Some(slot) = sha256_plans.get_mut(func_id) {
+                        *slot = Some(plan);
+                        has_any_sha256 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let (effective_const_data, sha256_k_rodata_off): (std::borrow::Cow<'_, [u8]>, Option<u32>) =
+        if has_any_sha256 {
+            let mut ro = Vec::with_capacity(program.const_data.len() + 272);
+            ro.extend_from_slice(&program.const_data);
+            while (ro.len() & 15) != 0 {
+                ro.push(0);
+            }
+            let k_off = u32::try_from(ro.len())
+                .map_err(|_e| AotError::UnsupportedGraph("SHA-256 K rodata offset overflow"))?;
+            for &k in &SHA256_K {
+                ro.extend_from_slice(&k.to_le_bytes());
+            }
+            (std::borrow::Cow::Owned(ro), Some(k_off))
+        } else {
+            (std::borrow::Cow::Borrowed(&program.const_data), None)
+        };
+    let has_const_data = !effective_const_data.is_empty();
+
+    let dyn_prep = if is_windows {
+        None
+    } else if let Some(exports) = export_meta {
+        Some(prepare_shared_lib_elf64_prefix(
+            &effective_ffi_meta,
+            exports,
+            has_const_data,
+        )?)
+    } else if !use_pthread_workers && program.ffi_meta.is_empty() {
+        None
+    } else {
+        Some(prepare_dynamic_elf64_prefix(
+            &effective_ffi_meta,
+            has_const_data,
+        )?)
+    };
+    let code_offset = if is_windows {
+        0
+    } else if let Some(ref prep) = dyn_prep {
+        prep.code_offset
+    } else if has_const_data {
+        ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
+    } else {
+        ELF_CODE_OFFSET
+    };
+    let mut code: Vec<u8> = Vec::with_capacity(code_offset + 512 + node_count.saturating_mul(8));
+    if let Some(ref prep) = dyn_prep {
+        code.extend_from_slice(&prep.prefix_bytes);
+    } else {
+        code.resize(code_offset, 0);
+    }
+    if is_windows && shared_lib {
+        // `DllMain(hinstDLL, fdwReason, lpvReserved)` at RVA 0x1000 (`AddressOfEntryPoint`):
+        // drains the shared `(meta, guarded_stack)` context pool on `DLL_PROCESS_DETACH` (`0`)
+        // with `lpvReserved == NULL` (`FreeLibrary`) via `VirtualFree`.
+        emit_win64_shared_dll_main(&mut code)?;
+    }
+
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
     let mut patches = AotPatchLists {
         call_patches: Vec::new(),
@@ -16178,6 +23861,7 @@ fn emit_x86_64_scalar_control_flow(
             let epilogue_off = emit_sc_shared_trap_and_epilogue(
                 &mut code,
                 flags.needs_vfd_table,
+                flags.has_epoll_create,
                 &tables,
                 stack_total_bytes,
                 &mut patches,
@@ -16226,6 +23910,18 @@ fn emit_x86_64_scalar_control_flow(
                 // Preserve original `_start` rsp before switching to the private guarded stack.
                 code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
                 emit_store_r15_reg(&mut code, REG_RAX, SC_INIT_RSP_OFF);
+                if program
+                    .nodes
+                    .iter()
+                    .any(|n| n.opcode == Opcode::SysClockGettime)
+                {
+                    emit_sc_resolve_vdso_clock_gettime(&mut code)?;
+                }
+            }
+            if has_any_sha256
+                && !(cpu_features.static_x86_sha_ni() && !test_force_sha256_scalar_fallback())
+            {
+                emit_sc_probe_cpu_features(&mut code)?;
             }
 
             // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom guard page.
@@ -16284,6 +23980,11 @@ fn emit_x86_64_scalar_control_flow(
                 .ok_or(AotError::UnsupportedGraph("empty function table"))?;
             code.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]);
             patches.call_patches.push((code.len() - 4, entry_func_id));
+            if flags.has_epoll_create && !is_windows {
+                code.push(0x50); // push rax (preserve return value)
+                emit_call_runtime_stub(&mut code, &mut patches, RuntimeStubKind::IoUringFlushAll);
+                code.push(0x58); // pop rax
+            }
 
             if let Some(out_slot) = output_region_slot {
                 emit_sc_output_region_epilogue(&mut code, out_slot)?;
@@ -16396,6 +24097,20 @@ fn emit_x86_64_scalar_control_flow(
                 if used_avx2 {
                     any_avx2_vectorized = true;
                 }
+            } else if let (Some(plan), Some(k_off)) = (
+                sha256_plans.get(func_id).copied().flatten(),
+                sha256_k_rodata_off,
+            ) {
+                emit_sc_sha256_compress_func(
+                    &mut code,
+                    unit_slice,
+                    plan,
+                    k_off,
+                    stack_overflow_stub,
+                    depth_dominates_stack_units,
+                    &mut patches,
+                    cpu_features.static_x86_sha_ni(),
+                )?;
             } else {
                 sc_emit_unit(
                     &mut code,
@@ -16410,6 +24125,7 @@ fn emit_x86_64_scalar_control_flow(
                     depth_dominates_stack_units,
                     &mut patches,
                     scratch,
+                    cpu_features,
                 )?;
             }
             covered_nodes = fn_end + 1;
@@ -16442,7 +24158,7 @@ fn emit_x86_64_scalar_control_flow(
             }
         }
 
-        for (patch_pos, target_id) in patches.call_patches {
+        for &(patch_pos, target_id) in &patches.call_patches {
             let target_offset = func_offsets
                 .get(target_id)
                 .copied()
@@ -16450,7 +24166,7 @@ fn emit_x86_64_scalar_control_flow(
                 .ok_or(AotError::UnsupportedGraph("unresolved Call target"))?;
             patch_rel32(&mut code, patch_pos, target_offset)?;
         }
-        for (patch_pos, table_id) in patches.call_table_patches {
+        for &(patch_pos, table_id) in &patches.call_table_patches {
             let table_offset = call_table_offsets
                 .get(table_id)
                 .copied()
@@ -16458,7 +24174,7 @@ fn emit_x86_64_scalar_control_flow(
             patch_rel32(&mut code, patch_pos, table_offset)?;
         }
         if let Some(tramp_off) = worker_trampoline_off {
-            for patch_pos in patches.worker_trampoline_patches {
+            for &patch_pos in &patches.worker_trampoline_patches {
                 patch_rel32(&mut code, patch_pos, tramp_off)?;
             }
         }
@@ -16476,11 +24192,14 @@ fn emit_x86_64_scalar_control_flow(
             false,
             &mut patches,
             scratch,
+            cpu_features,
         )?;
     }
 
+    crate::aot_fma::finish(&mut code)?;
+
     // 7. Emit shared out-of-line runtime helper stubs (only those actually referenced) and patch calls.
-    if !patches.stub_patches.is_empty() {
+    if !patches.stub_patches.is_empty() || (flags.has_epoll_create && !is_windows) {
         let mut used = [false; RUNTIME_STUB_COUNT];
         for &(_, kind) in &patches.stub_patches {
             if let Some(u) = used.get_mut(kind as usize) {
@@ -16488,6 +24207,32 @@ fn emit_x86_64_scalar_control_flow(
             }
         }
         let mut stub_offsets: [Option<usize>; RUNTIME_STUB_COUNT] = [None; RUNTIME_STUB_COUNT];
+        if flags.has_epoll_create && !is_windows {
+            let single_threaded = !flags.has_task_spawn_or_join && !shared_lib;
+            let io_uring_offs =
+                crate::aot_io_uring::emit_x86_64_io_uring_bundle(&mut code, single_threaded)?;
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringCreate as usize) {
+                *s = Some(io_uring_offs.create);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringCtl as usize) {
+                *s = Some(io_uring_offs.ctl);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringWait as usize) {
+                *s = Some(io_uring_offs.wait);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringRead as usize) {
+                *s = Some(io_uring_offs.read);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringWrite as usize) {
+                *s = Some(io_uring_offs.write);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringClose as usize) {
+                *s = Some(io_uring_offs.close);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringFlushAll as usize) {
+                *s = Some(io_uring_offs.flush_all);
+            }
+        }
         let bulk_copy_core_off = if used
             .get(RuntimeStubKind::BulkCopyRegU8 as usize)
             .copied()
@@ -16501,7 +24246,7 @@ fn emit_x86_64_scalar_control_flow(
                 code.push(0x90);
             }
             let off = code.len();
-            emit_sc_bulk_copy_u8_stub(&mut code)?;
+            emit_sc_bulk_copy_u8_stub(&mut code, cpu_features.avx2)?;
             Some(off)
         } else {
             None
@@ -16519,7 +24264,7 @@ fn emit_x86_64_scalar_control_flow(
                 code.push(0x90);
             }
             let off = code.len();
-            emit_sc_bulk_eq_u8_stub(&mut code)?;
+            emit_sc_bulk_eq_u8_stub(&mut code, cpu_features.avx2)?;
             Some(off)
         } else {
             None
@@ -16544,6 +24289,10 @@ fn emit_x86_64_scalar_control_flow(
             RuntimeStubKind::BulkCopyConstRegU8,
             RuntimeStubKind::BulkEqRegU8,
             RuntimeStubKind::BulkEqConstRegU8,
+            RuntimeStubKind::BulkScanU8x1,
+            RuntimeStubKind::BulkScanU8x2,
+            RuntimeStubKind::BulkScanU8x3,
+            RuntimeStubKind::BulkScanU8x4,
         ];
         for kind in all_kinds {
             if !used.get(kind as usize).copied().unwrap_or(false) {
@@ -16561,13 +24310,20 @@ fn emit_x86_64_scalar_control_flow(
                     emit_sc_sys_close_body(
                         &mut code,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         flags.has_chan_bind_eventfd,
                         &tables.chans,
+                        &mut patches,
                     )?;
                     code.push(0xC3);
                 }
                 RuntimeStubKind::SysEpollCtl => {
-                    emit_sc_sys_epoll_ctl_body(&mut code, flags.needs_vfd_table)?;
+                    emit_sc_sys_epoll_ctl_body(
+                        &mut code,
+                        flags.needs_vfd_table,
+                        flags.has_epoll_create,
+                        &mut patches,
+                    )?;
                     code.push(0xC3);
                 }
                 RuntimeStubKind::ChanSendRegion => {
@@ -16602,7 +24358,9 @@ fn emit_x86_64_scalar_control_flow(
                         &mut code,
                         program.capability_mask,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         None,
+                        &mut patches,
                     )?;
                     code.push(0xC3);
                 }
@@ -16611,7 +24369,9 @@ fn emit_x86_64_scalar_control_flow(
                         &mut code,
                         program.capability_mask,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         None,
+                        &mut patches,
                     )?;
                     code.push(0xC3);
                 }
@@ -16642,6 +24402,25 @@ fn emit_x86_64_scalar_control_flow(
                         .ok_or(AotError::UnsupportedGraph("missing BulkEq core stub"))?;
                     emit_sc_bulk_const_reg_wrapper(&mut code, core)?;
                 }
+                RuntimeStubKind::BulkScanU8x1 => {
+                    emit_sc_bulk_scan_u8_stub(&mut code, 1, cpu_features.avx2)?
+                }
+                RuntimeStubKind::BulkScanU8x2 => {
+                    emit_sc_bulk_scan_u8_stub(&mut code, 2, cpu_features.avx2)?
+                }
+                RuntimeStubKind::BulkScanU8x3 => {
+                    emit_sc_bulk_scan_u8_stub(&mut code, 3, cpu_features.avx2)?
+                }
+                RuntimeStubKind::BulkScanU8x4 => {
+                    emit_sc_bulk_scan_u8_stub(&mut code, 4, cpu_features.avx2)?
+                }
+                RuntimeStubKind::IoUringCreate
+                | RuntimeStubKind::IoUringCtl
+                | RuntimeStubKind::IoUringWait
+                | RuntimeStubKind::IoUringRead
+                | RuntimeStubKind::IoUringWrite
+                | RuntimeStubKind::IoUringClose
+                | RuntimeStubKind::IoUringFlushAll => {}
             }
         }
         for (patch_pos, kind) in patches.stub_patches {
@@ -16677,7 +24456,7 @@ fn emit_x86_64_scalar_control_flow(
         let pe = crate::aot_windows::build_pe64_image(crate::aot_windows::Pe64BuildInput {
             text_code: code,
             entry_point_text_offset: 0,
-            const_data: &program.const_data,
+            const_data: &effective_const_data,
             rodata_patches: &patches.rodata_patches,
             ffi_meta: &effective_ffi_meta,
             got_patches: &patches.got_patches,
@@ -16685,6 +24464,7 @@ fn emit_x86_64_scalar_control_flow(
             win_data_patches: &win_data,
             exports: exports_ref,
         })?;
+        crate::aot_fma::ensure_linked()?;
         return Ok(ScalarElfLayout {
             elf: pe,
             code_offset: 0,
@@ -16706,8 +24486,8 @@ fn emit_x86_64_scalar_control_flow(
             let target_pos = rodata_file_offset.saturating_add(seg_offset as usize);
             patch_rel32(&mut code, patch_pos, target_pos)?;
         }
-        code.extend_from_slice(&program.const_data);
-        Some((rodata_file_offset as u64, program.const_data.len() as u64))
+        code.extend_from_slice(&effective_const_data);
+        Some((rodata_file_offset as u64, effective_const_data.len() as u64))
     } else {
         None
     };
@@ -16738,6 +24518,7 @@ fn emit_x86_64_scalar_control_flow(
         false
     };
 
+    crate::aot_fma::ensure_linked()?;
     Ok(ScalarElfLayout {
         elf: code,
         code_offset,
@@ -17170,7 +24951,7 @@ fn emit_col_scalar_node(
                 col_node_spill_home(a)?
             };
             let hd = col_node_spill_home(idx)?;
-            emit_sc_cast(code, elem_a, elem, ha, hd, 0)?;
+            emit_sc_cast(code, elem_a, elem, ha, hd, 0, false)?;
         }
         Opcode::AssertContract => {
             if elem_a == ElemType::BoolMask {
@@ -18805,7 +26586,9 @@ fn emit_x86_64_machine_code(
     avx2_vectorized: bool,
     arena_byte_offsets: &[u64],
     total_arena_bytes: u64,
+    cpu_features: AotCpuFeatures,
 ) -> Result<Vec<u8>, AotError> {
+    let _fma_gate = FmaGateGuard::enter(cpu_features.fma, FmaGate::Frame);
     let mut code: Vec<u8> = Vec::with_capacity(1024);
     let node_count = program.nodes.len();
 
@@ -18860,6 +26643,7 @@ fn emit_x86_64_machine_code(
     // sub rsp, frame_bytes
     code.extend_from_slice(&[0x48, 0x81, 0xEC]);
     code.extend_from_slice(&frame_bytes.to_le_bytes());
+    crate::aot_fma::emit_frame_gate_init(&mut code);
 
     // 2. Zero-copy `mmap` (or Win32 `CreateFileW` + `VirtualAlloc` + `ReadFile`) of the arena data file (`argv[1]`) if `total_arena_bytes > 0`.
     if total_arena_bytes > 0 && is_win64_target() {
@@ -20326,6 +28110,8 @@ fn emit_x86_64_machine_code(
 
         emit_sys_exit(&mut code, 0);
     }
+    crate::aot_fma::finish(&mut code)?;
+    crate::aot_fma::ensure_linked()?;
     Ok(code)
 }
 
@@ -20453,7 +28239,8 @@ fn emit_vex_fma_ymm_rr(code: &mut Vec<u8>, opcode: u8, dst: u8, src1: u8, src2: 
     let vvvv_inv = (!src1) & 0x0F;
     let byte2 = 0x80 | (vvvv_inv << 3) | 0x05; // W = 1 (f64), L = 1 (256b), pp = 01 (0x66)
     let modrm = 0xC0 | ((dst & 7) << 3) | (src2 & 7);
-    code.extend_from_slice(&[0xC4, byte1, byte2, opcode, modrm]);
+    let srcs = fma_form_srcs(opcode, dst, src1, FmaSrc::Reg(src2));
+    emit_fma(code, dst, srcs, 4, &[0xC4, byte1, byte2, opcode, modrm]);
 }
 
 fn emit_vex_fma_ymm_rm_rbp(code: &mut Vec<u8>, opcode: u8, dst: u8, src1: u8, disp: i32) {
@@ -20462,8 +28249,10 @@ fn emit_vex_fma_ymm_rm_rbp(code: &mut Vec<u8>, opcode: u8, dst: u8, src1: u8, di
     let vvvv_inv = (!src1) & 0x0F;
     let byte2 = 0x80 | (vvvv_inv << 3) | 0x05; // W = 1 (f64), L = 1 (256b), pp = 01 (0x66)
     let modrm = 0x85 | ((dst & 7) << 3);
-    code.extend_from_slice(&[0xC4, byte1, byte2, opcode, modrm]);
-    code.extend_from_slice(&disp.to_le_bytes());
+    let [d0, d1, d2, d3] = disp.to_le_bytes();
+    let srcs = fma_form_srcs(opcode, dst, src1, FmaSrc::Rbp(disp));
+    let native = [0xC4, byte1, byte2, opcode, modrm, d0, d1, d2, d3];
+    emit_fma(code, dst, srcs, 4, &native);
 }
 
 fn emit_vex_fma213_xmm_rm_rbp(code: &mut Vec<u8>, dst: u8, src1: u8, disp: i32) {
@@ -20472,8 +28261,10 @@ fn emit_vex_fma213_xmm_rm_rbp(code: &mut Vec<u8>, dst: u8, src1: u8, disp: i32) 
     let vvvv_inv = (!src1) & 0x0F;
     let byte2 = 0x80 | (vvvv_inv << 3) | 0x01; // W = 1 (f64), L = 0 (scalar), pp = 01 (0x66)
     let modrm = 0x85 | ((dst & 7) << 3);
-    code.extend_from_slice(&[0xC4, byte1, byte2, 0xA9, modrm]);
-    code.extend_from_slice(&disp.to_le_bytes());
+    let [d0, d1, d2, d3] = disp.to_le_bytes();
+    let srcs = [FmaSrc::Reg(src1), FmaSrc::Reg(dst), FmaSrc::Rbp(disp)];
+    let native = [0xC4, byte1, byte2, 0xA9, modrm, d0, d1, d2, d3];
+    emit_fma(code, dst, srcs, 1, &native);
 }
 
 fn emit_vex_vpsrlq_ymm(code: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
@@ -21122,7 +28913,11 @@ fn emit_sys_exit(code: &mut Vec<u8>, status: u32) {
     }
 }
 
-fn patch_rel32(code: &mut [u8], patch_pos: usize, target_pos: usize) -> Result<(), AotError> {
+pub(crate) fn patch_rel32(
+    code: &mut [u8],
+    patch_pos: usize,
+    target_pos: usize,
+) -> Result<(), AotError> {
     let next_ip = i64::try_from(patch_pos + 4).unwrap_or(0);
     let target = i64::try_from(target_pos).unwrap_or(0);
     let rel = i32::try_from(target - next_ip)
@@ -22224,6 +30019,7 @@ fn emit_sc_shared_ctx_pool_fini(
 fn emit_sc_shared_trap_and_epilogue(
     code: &mut Vec<u8>,
     needs_vfd_table: bool,
+    has_epoll_create: bool,
     tables: &AotDispatchTables,
     stack_total_bytes: u64,
     patches: &mut AotPatchLists,
@@ -22399,10 +30195,9 @@ fn emit_sc_shared_trap_and_epilogue(
         let vfd_back = code.len() - 4;
         patch_rel32(code, vfd_back, vfd_loop)?;
     } else if needs_vfd_table {
-        // r14 = r15 + SC_VFD_TABLE_OFF + 3*8; rbx = 1021
+        // r14 = r15 + SC_VFD_TABLE_OFF + 3*8; rbx = 3 (guest vfd index)
         emit_lea_r15_disp(code, REG_R14, SC_VFD_TABLE_OFF + 24);
-        code.extend_from_slice(&[0xBB]); // mov ebx, 1021
-        code.extend_from_slice(&((SC_VFD_MAX_FDS - 3) as u32).to_le_bytes());
+        code.extend_from_slice(&[0xBB, 3, 0, 0, 0]); // mov ebx, 3
         let vfd_loop = code.len();
         code.extend_from_slice(&[0x41, 0x8B, 0x46, 0x04]); // mov eax, dword ptr [r14 + 4] (tag_flags)
         code.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
@@ -22411,6 +30206,15 @@ fn emit_sc_shared_trap_and_epilogue(
         code.extend_from_slice(&[0xA8, SC_VFD_KIND_MASK]); // test al, 0x0F
         code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz vfd_next
         let skip_vfd_1 = code.len() - 4;
+        let mut skip_vfd_io_uring: Option<usize> = None;
+        if has_epoll_create {
+            emit_mov_gpr_gpr(code, REG_RDI, REG_RBX); // guest vfd
+            emit_mov_gpr_gpr(code, REG_RSI, REG_RAX); // tag_flags
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringClose);
+            code.extend_from_slice(&[0xA8, crate::aot_io_uring::IOURING_CLOSE_SKIP_OS]); // test al, 1
+            code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz vfd_next
+            skip_vfd_io_uring = Some(code.len() - 4);
+        }
         code.extend_from_slice(&[0x49, 0x63, 0x3E]); // movsxd rdi, dword ptr [r14] (os_fd)
         code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
         code.extend_from_slice(&[0x0F, 0x88, 0, 0, 0, 0]); // js vfd_next
@@ -22419,12 +30223,35 @@ fn emit_sc_shared_trap_and_epilogue(
         let vfd_next = code.len();
         patch_rel32(code, skip_vfd_0, vfd_next)?;
         patch_rel32(code, skip_vfd_1, vfd_next)?;
+        if let Some(p) = skip_vfd_io_uring {
+            patch_rel32(code, p, vfd_next)?;
+        }
         patch_rel32(code, skip_vfd_2, vfd_next)?;
         code.extend_from_slice(&[0x49, 0x83, 0xC6, 0x08]); // add r14, 8
-        code.extend_from_slice(&[0xFF, 0xCB]); // dec ebx
-        code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz vfd_loop
+        code.extend_from_slice(&[0xFF, 0xC3, 0x81, 0xFB]); // inc ebx; cmp ebx, 1024
+        code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb vfd_loop
         let vfd_back = code.len() - 4;
         patch_rel32(code, vfd_back, vfd_loop)?;
+        // N5: Unmap the 16 KiB `IoUringGlobal` table if lazily allocated during this `ET_DYN` call.
+        if has_epoll_create {
+            emit_load_reg_r15(code, REG_RAX, SC_VFD_BASE_OFF);
+            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
+            let skip_iou_g1 = code.len() - 4;
+            code.extend_from_slice(&[0x48, 0x8B, 0x38]); // mov rdi, [rax + 0] (VFD_HDR_GLOBAL_PTR_OFF)
+            code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]);
+            let skip_iou_g2 = code.len() - 4;
+            code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword ptr [rax], 0
+            emit_movabs_reg(
+                code,
+                REG_RSI,
+                u64::from(crate::aot_io_uring::GLOBAL_MMAP_BYTES),
+            );
+            emit_sc_sys_munmap(code);
+            let skip_iou_g_pos = code.len();
+            patch_rel32(code, skip_iou_g1, skip_iou_g_pos)?;
+            patch_rel32(code, skip_iou_g2, skip_iou_g_pos)?;
+        }
     }
 
     // 2. Unmap all unpinned regions (`slot = 0..64`, `cap > 0 && ((pinned_mask >> slot) & 1) == 0`).

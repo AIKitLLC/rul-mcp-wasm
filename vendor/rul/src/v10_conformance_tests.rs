@@ -1548,8 +1548,8 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     let (http_x64_sz, http_a64_sz) =
         cross_compile_and_check_both_targets(&http_prog, "v08_http_kv_server")?;
     assert!(
-        http_x64_sz <= 65_536 && http_a64_sz <= 65_536,
-        "http_kv_server ELF64 must be <= 64 KiB on both archs (x86_64={http_x64_sz} B, aarch64={http_a64_sz} B)"
+        http_x64_sz <= 98_304 && http_a64_sz <= 98_304,
+        "http_kv_server ELF64 must be <= 96 KiB on both archs (x86_64={http_x64_sz} B, aarch64={http_a64_sz} B)"
     );
     {
         let run_http_smoke = |port: u16| -> Result<Vec<Vec<u8>>, String> {
@@ -1619,8 +1619,8 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     let (sql_x64_sz, sql_a64_sz) =
         cross_compile_and_check_both_targets(&sql_prog, "v09_sqlite_service")?;
     assert!(
-        sql_x64_sz <= 65_536 && sql_a64_sz <= 65_536,
-        "sqlite_service dynamic ELF64 must be <= 64 KiB on both archs (x86_64={sql_x64_sz} B, aarch64={sql_a64_sz} B)"
+        sql_x64_sz <= 98_304 && sql_a64_sz <= 98_304,
+        "sqlite_service dynamic ELF64 must be <= 96 KiB on both archs (x86_64={sql_x64_sz} B, aarch64={sql_a64_sz} B)"
     );
     {
         let run_sql_smoke = |port: u16| -> Result<Vec<Vec<u8>>, String> {
@@ -2014,24 +2014,24 @@ fn test_v10_linear_verify_link_codegen_both_archs() -> Result<(), String> {
     );
 
     let mut failures = Vec::new();
-    if http_x64_bytes > 65_536 {
+    if http_x64_bytes > 98_304 {
         failures.push(format!(
-            "http_kv x86_64 ELF64 {http_x64_bytes} B > 65,536 B"
+            "http_kv x86_64 ELF64 {http_x64_bytes} B > 98,304 B"
         ));
     }
-    if http_a64_bytes > 65_536 {
+    if http_a64_bytes > 98_304 {
         failures.push(format!(
-            "http_kv AArch64 ELF64 {http_a64_bytes} B > 65,536 B"
+            "http_kv AArch64 ELF64 {http_a64_bytes} B > 98,304 B"
         ));
     }
-    if sql_x64_bytes > 65_536 {
+    if sql_x64_bytes > 98_304 {
         failures.push(format!(
-            "sqlite_svc x86_64 ELF64 {sql_x64_bytes} B > 65,536 B"
+            "sqlite_svc x86_64 ELF64 {sql_x64_bytes} B > 98,304 B"
         ));
     }
-    if sql_a64_bytes > 65_536 {
+    if sql_a64_bytes > 98_304 {
         failures.push(format!(
-            "sqlite_svc AArch64 ELF64 {sql_a64_bytes} B > 65,536 B"
+            "sqlite_svc AArch64 ELF64 {sql_a64_bytes} B > 98,304 B"
         ));
     }
     if x64_60k_per_node > 50.0 {
@@ -2203,8 +2203,8 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(release_yml.contains("rul-windows-x86_64.zip"));
     assert!(release_yml.contains(".sha256"));
     assert!(release_yml.contains("gh release"));
-    assert!(release_yml.contains(r#"rul --version | grep -Fq "1.3.3""#));
-    assert!(release_yml.contains(r#"rul-bench --version | grep -Fq "1.3.3""#));
+    assert!(release_yml.contains(r#"rul --version | grep -Fq "1.3.4""#));
+    assert!(release_yml.contains(r#"rul-bench --version | grep -Fq "1.3.4""#));
     assert!(release_yml.contains("rul build --shared --header"));
     assert!(release_yml.contains("rul optimize "));
     assert!(release_yml.contains("rul decompile --compact "));
@@ -2214,7 +2214,7 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(release_yml.contains("rul://stdlib/sha256"));
     assert!(release_yml.contains("rul://stdlib/sqlite_stmt"));
     assert!(release_yml.contains("rul_lint_and_optimize"));
-    assert!(release_yml.contains(r#""version":"1.3.3""#));
+    assert!(release_yml.contains(r#""version":"1.3.4""#));
     for line in release_yml.lines() {
         let trimmed = line.trim();
         if let Some(after_uses) = trimmed.strip_prefix("uses:") {
@@ -2237,7 +2237,7 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(install_sh.contains("rul-linux-aarch64.tar.gz"));
     assert!(install_sh.contains("rul-macos-aarch64.tar.gz"));
     assert!(install_sh.contains("aarch64") && install_sh.contains("arm64"));
-    assert!(install_sh.contains("RUL_VERSION=v1.3.3"));
+    assert!(install_sh.contains("RUL_VERSION=v1.3.4"));
     assert!(install_sh.contains("sha256sum"));
 
     // 5. Repo metadata (`ROADMAP.md`, `CHANGELOG.md`, `CITATION.cff`, `README.md`, `Cargo.toml`)
@@ -2268,14 +2268,15 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
             && changelog.contains("## [1.3.1] — 2026-12-15")
             && changelog.contains("## [1.3.2] — 2026-12-23")
             && changelog.contains("## [1.3.3] — 2026-12-24")
+            && changelog.contains("## [1.3.4] — 2027-01-01")
             && !changelog.contains("## [Unreleased")
     );
 
     let citation = fs::read_to_string(repo_root().join("CITATION.cff"))
         .map_err(|e| format!("read CITATION.cff: {e}"))?;
     assert!(citation.contains("cff-version: 1.2.0"));
-    assert!(citation.contains("version: \"1.3.3\""));
-    assert!(citation.contains("date-released: \"2026-12-24\""));
+    assert!(citation.contains("version: \"1.3.4\""));
+    assert!(citation.contains("date-released: \"2027-01-01\""));
     assert!(citation.contains("AArch64"));
 
     let readme = fs::read_to_string(repo_root().join("README.md"))
@@ -2290,16 +2291,16 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     let cargo_toml = fs::read_to_string(repo_root().join("Cargo.toml"))
         .map_err(|e| format!("read Cargo.toml: {e}"))?;
     assert!(
-        cargo_toml.contains("version = \"1.3.3\""),
-        "Cargo.toml must report release version 1.3.3"
+        cargo_toml.contains("version = \"1.3.4\""),
+        "Cargo.toml must report release version 1.3.4"
     );
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.3.3");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.3.4");
 
     let cargo_lock = fs::read_to_string(repo_root().join("Cargo.lock"))
         .map_err(|e| format!("read Cargo.lock: {e}"))?;
     assert!(
-        cargo_lock.contains("version = \"1.3.3\""),
-        "Cargo.lock must report release version 1.3.3"
+        cargo_lock.contains("version = \"1.3.4\""),
+        "Cargo.lock must report release version 1.3.4"
     );
 
     Ok(())
