@@ -141,8 +141,8 @@ Legacy flow (initialize-first):
 ## Build & run
 
 The repo is **self-contained**: the rul library is vendored under
-`vendor/rul`, pinned at upstream Rul v1.3.1 GA commit
-`1ea5e16257e304383fa7b3463037b6bde48da723` (tag `v1.3.1`, including
+`vendor/rul`, pinned at upstream Rul v1.3.4 commit
+`8cbb4f446a695b0d4310beebbb5e6b20b84698a2` (tag `v1.3.4`, including
 upstream `wasm32-unknown-unknown` library support, `.rul` + `.rl`
 standardization, and the immutable `VerifiedProgram` verify-once
 handle; see `vendor/PROVENANCE.md` and ADR-003 §2). No checkout
