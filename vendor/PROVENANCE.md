@@ -8,12 +8,12 @@
 | Upstream repo | https://github.com/rul-lang/rul |
 | Source used | Official upstream `rul-lang/rul` `main` |
 | Branch | `main` |
-| **Pinned commit** | **`e63c76b5af0c539a3f598c9ca81a812d28ad1fe4`** |
-| Vendored on | 2026-12-24 |
-| Crate version | `rul 1.3.3` |
+| **Pinned commit** | **`8cbb4f446a695b0d4310beebbb5e6b20b84698a2`** |
+| Vendored on | 2027-01-01 |
+| Crate version | `rul 1.3.4` |
 | License | MIT OR Apache-2.0 (`vendor/rul/LICENSE-MIT`, `vendor/rul/LICENSE-APACHE`, `vendor/rul/NOTICE` retained) |
 
-Why this commit: latest upstream `rul-lang/rul` `main` building on Rul v1.3.1 GA (`1ea5e162`). Includes upstream `wasm32-unknown-unknown` support (PR #74), `.rul` + `.rl` standardization (PRs #94–#96), O(N) SSA peephole optimizer (PR #90), CAP_NONE codecs (`hex`, `base64`, `sha256`, PR #88), the immutable `VerifiedProgram` verify-once handle (PR #93/#97) enabling zero per-call re-verification inside `guest_execute`, multi-column NaN-aware `ArenaZoneMap` pruning (PR #99), segmented group-by over sorted keys with `-0.0`/NaN polish (`stdlib/group_by.rul`, PR #101/#105), pair-emitting hash join & constant-set membership (PR #107/#113), opt-in per-tile Bloom filters for `CmpEq` pruning (PR #108), transpiler import/export name preservation (PR #110), and OpenSSL TLS error-queue draining (`bf422e18`).
+Why this commit: the official `v1.3.4` release. It adds bit-identical conditional sums with and without a zone map (PR #154), fused `>=`/`<=`/`<` predicates in Tier 2 (PR #132) and faster `stdlib/json_tape.rul` hot paths (PR #146) on top of v1.3.3. Includes upstream `wasm32-unknown-unknown` support (PR #74), `.rul` + `.rl` standardization (PRs #94–#96), O(N) SSA peephole optimizer (PR #90), CAP_NONE codecs (`hex`, `base64`, `sha256`, PR #88), the immutable `VerifiedProgram` verify-once handle (PR #93/#97) enabling zero per-call re-verification inside `guest_execute`, multi-column NaN-aware `ArenaZoneMap` pruning (PR #99), segmented group-by over sorted keys with `-0.0`/NaN polish (`stdlib/group_by.rul`, PR #101/#105), pair-emitting hash join & constant-set membership (PR #107/#113), opt-in per-tile Bloom filters for `CmpEq` pruning (PR #108), transpiler import/export name preservation (PR #110), and OpenSSL TLS error-queue draining (`bf422e18`).
 
 ### What was copied (and what was not)
 

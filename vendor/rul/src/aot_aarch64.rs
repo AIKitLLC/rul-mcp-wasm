@@ -23,22 +23,26 @@ use std::time::Instant;
 
 use crate::aot::{
     align_up_4096, analyze_columnar_program, append_shared_lib_section_headers,
-    build_pthread_augmented_ffi_meta, build_sysv_dt_hash, detect_bulk_u8_loop, sc_analyze_unit,
-    sc_region_off, AotBrTable, AotCallTable, AotChanDecl, AotColMeta, AotCompileReport,
-    AotConstSeg, AotDispatchTables, AotError, AotNodePhase, AotReduction, AotRegionDecl, AotTarget,
-    BulkByteSrc, BulkLoopVal, BulkU8LoopInfo, BulkU8LoopKind, ColumnarAnalysis, ScHome,
-    ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch, AOT_EXIT_CAST_ERR,
+    build_pthread_augmented_ffi_meta, build_sysv_dt_hash, detect_bulk_u8_loop,
+    detect_sha256_compress_func, sc_analyze_unit, sc_region_off, test_force_sha256_scalar_fallback,
+    AotBrTable, AotCallTable, AotChanDecl, AotColMeta, AotCompileReport, AotConstSeg,
+    AotCpuFeatures, AotDispatchTables, AotError, AotNodePhase, AotReduction, AotRegionDecl,
+    AotTarget, BulkByteSrc, BulkLoopVal, BulkScanTest, BulkU8LoopInfo, BulkU8LoopKind,
+    ColumnarAnalysis, LoopCacheSet, LoopCachedLocal, ScHome, ScLocalHome, ScProgramFlags,
+    ScUnitMeta, ScUnitScratch, Sha256CompressPlan, TargetCpu, AOT_EXIT_CAST_ERR,
     AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
-    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, ELF_BASE_VADDR,
-    ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE,
-    MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5,
-    MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9, MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO,
-    MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1, MATH_LG2, MATH_LG3, MATH_LG4,
-    MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK,
-    MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022,
-    MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO, SC_CALLER_PINNED_MASK_OFF, SC_INIT_RSP_OFF,
-    SC_LANDING_IP_OFF, SC_LANDING_SP_OFF, SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_SCRATCH_IO_OFF,
-    SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF, SC_WORKER_SLOT_PTR_OFF,
+    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, BULK_SCAN_MIN_TRIPS,
+    ELF_BASE_VADDR, ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT,
+    MATH_CONST_TABLE, MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3,
+    MATH_EXP_C4, MATH_EXP_C5, MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9,
+    MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO, MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1,
+    MATH_LG2, MATH_LG3, MATH_LG4, MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO,
+    MATH_LOG2_E, MATH_MANT_MASK, MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF,
+    MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO,
+    MAX_LOOP_CACHE_REGS, SC_CALLER_PINNED_MASK_OFF, SC_CPU_FEATURES_OFF, SC_CPU_FEAT_PROBED,
+    SC_CPU_FEAT_SHA256, SC_INIT_RSP_OFF, SC_LANDING_IP_OFF, SC_LANDING_SP_OFF, SC_META_BYTES_OFF,
+    SC_R15_SAVE_OFF, SC_ROT_DEAD, SC_ROT_JOIN, SC_SCRATCH_IO_OFF, SC_SHARED_ZERO_ARGC_OFF,
+    SC_STACK_BASE_OFF, SC_VDSO_CLOCK_GETTIME_OFF, SC_WORKER_SLOT_PTR_OFF, SHA256_K,
 };
 use crate::aot_macos::{
     align_up_16384, build_macho64_image, DarwinSym, Macho64BuildInput, DARWIN_AF_INET6,
@@ -99,7 +103,10 @@ const SYS_MREMAP: u64 = 216;
 const SYS_CLONE: u64 = 220;
 const SYS_MMAP: u64 = 222;
 const SYS_MPROTECT: u64 = 226;
+const SYS_MADVISE: u64 = 233;
 const SYS_ACCEPT4: u64 = 242;
+/// Linux `MADV_NOHUGEPAGE` advice constant (`<asm-generic/mman-common.h>`).
+const LINUX_MADV_NOHUGEPAGE: u16 = 15;
 
 const AT_FDCWD_U64: u64 = (-100_i64).cast_unsigned();
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -178,7 +185,9 @@ const _A64_X28_META_LAYOUT_NON_OVERLAPPING: [(); 1] = [(); (A64_SHARED_CONC_OFF 
     && (SC_META_BYTES_OFF as u32) + 8 <= SC_CALLER_PINNED_MASK_OFF as u32
     && (SC_CALLER_PINNED_MASK_OFF as u32) + 8 <= SC_SHARED_ZERO_ARGC_OFF as u32
     && (SC_SHARED_ZERO_ARGC_OFF as u32) + 8 <= SC_WORKER_SLOT_PTR_OFF as u32
-    && (SC_WORKER_SLOT_PTR_OFF as u32) + 8 <= A64_PATH_SCRATCH_OFF)
+    && (SC_WORKER_SLOT_PTR_OFF as u32) + 8 <= SC_VDSO_CLOCK_GETTIME_OFF as u32
+    && (SC_VDSO_CLOCK_GETTIME_OFF as u32) + 8 <= SC_CPU_FEATURES_OFF as u32
+    && (SC_CPU_FEATURES_OFF as u32) + 8 <= A64_PATH_SCRATCH_OFF)
     as usize];
 
 const A64_VFD_KIND_FILE: u32 = 1;
@@ -885,6 +894,155 @@ impl Arm64Asm {
         self.emit(0x9240_0000 | (imms << 10) | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
     }
 
+    /// `ROR Wd, Wn, #shift` (`EXTR Wd, Wn, Wn, #shift`); clears bits `32..64` of `Xd`.
+    #[inline]
+    fn ror_w_imm(&mut self, rd: u8, rn: u8, shift: u8) {
+        let rn_bits = u32::from(rn & 31);
+        self.emit(
+            0x1380_0000
+                | (rn_bits << 16)
+                | (u32::from(shift & 31) << 10)
+                | (rn_bits << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `LSR Wd, Wn, #shift` (`UBFM Wd, Wn, #shift, #31`); clears bits `32..64` of `Xd`.
+    #[inline]
+    fn lsr_w_imm(&mut self, rd: u8, rn: u8, shift: u8) {
+        self.emit(
+            0x5300_7C00
+                | (u32::from(shift & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `ADD Wd, Wn, Wm` (32-bit add; clears bits `32..64` of `Xd`).
+    #[inline]
+    fn add_w(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x0B00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `AND Wd, Wn, Wm` (32-bit bitwise AND; clears bits `32..64` of `Xd`).
+    #[inline]
+    fn and_w(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x0A00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `EOR Wd, Wn, Wm` (32-bit bitwise XOR; clears bits `32..64` of `Xd`).
+    #[inline]
+    fn eor_w(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x4A00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `LDR Wt, [Xn], #8` (post-index 32-bit zero-extending load, advancing `Xn` by 8).
+    #[inline]
+    fn ldr_w_post8(&mut self, wt: u8, rn: u8) {
+        self.emit(0xB840_8400 | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+    }
+
+    /// `LDR Wt, [Xn, Xm, LSL #2]` (32-bit zero-extending indexed load; `Xn = SP` supported).
+    #[inline]
+    fn ldr_w_reg_lsl2(&mut self, wt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xB860_7800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(wt & 31),
+        );
+    }
+
+    /// `STR Wt, [Xn, Xm, LSL #2]` (32-bit indexed store; `Xn = SP` supported).
+    #[inline]
+    fn str_w_reg_lsl2(&mut self, wt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xB820_7800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(wt & 31),
+        );
+    }
+
+    /// `ADD Vd.4S, Vn.4S, Vm.4S` (4x32-bit lane wrapping vector add).
+    #[inline]
+    fn add_v4s(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4EA0_8400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    /// `INS Vd.S[lane], Wn` (insert 32-bit GPR into vector lane `0..4`).
+    #[inline]
+    fn ins_vs_w(&mut self, vd: u8, lane: u8, wn: u8) {
+        let imm5 = u32::from(((lane & 3) << 3) | 4);
+        self.emit(0x4E00_1C00 | (imm5 << 16) | (u32::from(wn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    /// `UMOV Wd, Vn.S[lane]` (extract 32-bit vector lane `0..4` zero-extended into `Xd`).
+    #[inline]
+    fn umov_w_vs(&mut self, wd: u8, vn: u8, lane: u8) {
+        let imm5 = u32::from(((lane & 3) << 3) | 4);
+        self.emit(0x0E00_3C00 | (imm5 << 16) | (u32::from(vn & 31) << 5) | u32::from(wd & 31));
+    }
+
+    /// `SHA256H Qd, Qn, Vm.4S` (ARMv8 Crypto SHA-256 hash update part 1).
+    #[inline]
+    fn sha256h(&mut self, qd: u8, qn: u8, vm: u8) {
+        self.emit(
+            0x5E00_4000
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(qn & 31) << 5)
+                | u32::from(qd & 31),
+        );
+    }
+
+    /// `SHA256H2 Qd, Qn, Vm.4S` (ARMv8 Crypto SHA-256 hash update part 2).
+    #[inline]
+    fn sha256h2(&mut self, qd: u8, qn: u8, vm: u8) {
+        self.emit(
+            0x5E00_5000
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(qn & 31) << 5)
+                | u32::from(qd & 31),
+        );
+    }
+
+    /// `SHA256SU0 Vd.4S, Vn.4S` (ARMv8 Crypto SHA-256 schedule update 0).
+    #[inline]
+    fn sha256su0(&mut self, vd: u8, vn: u8) {
+        self.emit(0x5E28_2800 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    /// `SHA256SU1 Vd.4S, Vn.4S, Vm.4S` (ARMv8 Crypto SHA-256 schedule update 1).
+    #[inline]
+    fn sha256su1(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x5E00_6000
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
     /// `AND Xd, Xn, #-4096` (`~0xFFF`).
     #[inline]
     fn and_neg4096(&mut self, rd: u8, rn: u8) {
@@ -998,6 +1156,18 @@ impl Arm64Asm {
                 | (u32::from(rn & 31) << 5)
                 | u32::from(rd & 31),
         );
+    }
+
+    /// `RBIT Xd, Xn` (reverse bit order across all 64 bits).
+    #[inline]
+    fn rbit_x(&mut self, rd: u8, rn: u8) {
+        self.emit(0xDAC0_0000 | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// `CLZ Xd, Xn` (count leading zero bits in 64-bit register).
+    #[inline]
+    fn clz_x(&mut self, rd: u8, rn: u8) {
+        self.emit(0xDAC0_1000 | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
     }
 
     #[inline]
@@ -1639,6 +1809,12 @@ impl Arm64Asm {
         self.emit(0x4E08_0C00 | (u32::from(xn & 31) << 5) | u32::from(vd & 31));
     }
 
+    /// `DUP Vd.16B, Wn` (broadcast low 8 bits of `Wn` into all 16 byte lanes).
+    #[inline]
+    fn dup_v16b_w(&mut self, vd: u8, wn: u8) {
+        self.emit(0x4E01_0C00 | (u32::from(wn & 31) << 5) | u32::from(vd & 31));
+    }
+
     #[inline]
     fn dup_v2d_lane0(&mut self, vd: u8, vn: u8) {
         self.emit(0x4E08_0400 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
@@ -1825,6 +2001,35 @@ impl Arm64Asm {
                 | (u32::from(vn & 31) << 5)
                 | u32::from(vd & 31),
         );
+    }
+
+    /// `SUB Vd.16B, Vn.16B, Vm.16B` (16-lane wrapping byte subtraction).
+    #[inline]
+    fn sub_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6E20_8400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    /// `CMHS Vd.16B, Vn.16B, Vm.16B` (16-lane unsigned `>=`, lane = `0xFF` or `0x00`).
+    #[inline]
+    fn cmhs_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6E20_3C00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    /// `SHRN Vd.8B, Vn.8H, #shift` (`shift` in `1..=8`, e.g. `4` packs 16 byte masks into 16 nibbles).
+    #[inline]
+    fn shrn_v8b_v8h(&mut self, vd: u8, vn: u8, shift: u8) {
+        let imm = u32::from(16u8.saturating_sub(shift.clamp(1, 8)));
+        self.emit(0x0F00_8400 | (imm << 16) | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
     }
 
     #[inline]
@@ -2043,8 +2248,22 @@ impl Arm64Asm {
         self.svc0();
     }
 
+    /// Best-effort Linux `madvise(x0=addr, x1=len, MADV_NOHUGEPAGE)` when `x1 >= 2 MiB`.
+    /// Preserves `x0` (mapped base) and `x1` (length) unconditionally, ignoring kernel errors.
+    fn sys_madvise_nohugepage_if_large_x0_x1(&mut self) {
+        self.movz(X3, 0x20, 1); // x3 = 0x20_0000 (2 MiB)
+        self.cmp_x(X1, X3);
+        self.b_cond_insns(CC_LO, 6); // skip 5 insns if len < 2 MiB
+        self.mov_x(X3, X0); // save mapped base across SYS_madvise
+        self.movz(X2, LINUX_MADV_NOHUGEPAGE, 0);
+        self.movz(X8, SYS_MADVISE as u16, 0);
+        self.svc0();
+        self.mov_x(X0, X3); // restore mapped base unconditionally
+    }
+
     /// Emits `mmap(NULL, x1=len, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON, -1, 0)`
     /// and traps with exit `74` (`AOT_EXIT_REGION_OOM`) on error.
+    /// On Linux, advises `MADV_NOHUGEPAGE` (best-effort) whenever `x1 >= 2 MiB`.
     fn sys_mmap_anon_x1(&mut self) {
         self.movz(X0, 0, 0);
         self.movz(X2, 3, 0);
@@ -2065,6 +2284,7 @@ impl Arm64Asm {
             self.cmn_imm(X0, 4095);
             self.b_cond_insns(CC_LO, 4); // skip 3-insn exit(74)
             self.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+            self.sys_madvise_nohugepage_if_large_x0_x1();
         }
     }
 
@@ -2087,6 +2307,7 @@ impl Arm64Asm {
             self.svc0();
             self.cmn_imm(X0, 4095);
             fail_patches.push((self.b_cond_placeholder(CC_HS), true));
+            self.sys_madvise_nohugepage_if_large_x0_x1();
         }
     }
 
@@ -2122,6 +2343,8 @@ impl Arm64Asm {
             self.cmn_imm(X0, 4095);
             self.b_cond_insns(CC_LO, 4);
             self.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+            self.mov_x(X1, X2); // x1 = new_size
+            self.sys_madvise_nohugepage_if_large_x0_x1();
         }
     }
 
@@ -2608,19 +2831,49 @@ fn emit_neon_exp_subroutine(asm: &mut Arm64Asm) -> usize {
 // Top-Level AArch64 Entry Point
 // =========================================================================
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal AArch64 entrypoint threads target, CPU features, and rl_sha256 metadata"
+)]
 pub(crate) fn compile_aarch64_to_elf64_bytes(
     program: &RulProgram,
     summary: &VerifiedSummary,
     verify_ns: u64,
     t_cg: Instant,
     target: AotTarget,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if program.uses_structured_control_or_locals() {
-        return compile_aarch64_structured(program, summary, verify_ns, t_cg, None, target, None);
+        return compile_aarch64_structured(
+            program,
+            summary,
+            verify_ns,
+            t_cg,
+            None,
+            target,
+            None,
+            target_cpu,
+            cpu_features,
+            rl_sha256,
+        );
     }
-    compile_aarch64_columnar(program, verify_ns, t_cg, target)
+    compile_aarch64_columnar(
+        program,
+        verify_ns,
+        t_cg,
+        target,
+        target_cpu,
+        cpu_features,
+        rl_sha256,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal AArch64 shared-library entrypoint threads target, CPU features, and rl_sha256"
+)]
 pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
     program: &RulProgram,
     summary: &VerifiedSummary,
@@ -2628,6 +2881,9 @@ pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
     t_cg: Instant,
     target: AotTarget,
     dylib_id: Option<&str>,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     let export_meta = program
         .decode_export_meta()
@@ -2640,6 +2896,9 @@ pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
         Some(&export_meta),
         target,
         dylib_id,
+        target_cpu,
+        cpu_features,
+        rl_sha256,
     )
 }
 
@@ -2717,6 +2976,9 @@ fn compile_aarch64_columnar(
     verify_ns: u64,
     t_cg: Instant,
     target: AotTarget,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     let is_macos = target.is_macho();
     let ColumnarAnalysis {
@@ -3787,6 +4049,9 @@ fn compile_aarch64_columnar(
             verify_ns,
             codegen_ns,
             total_compile_ns: verify_ns.saturating_add(codegen_ns),
+            rl_sha256,
+            target_cpu,
+            cpu_features,
         };
         return Ok((macho, report));
     }
@@ -3835,6 +4100,9 @@ fn compile_aarch64_columnar(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
@@ -3866,9 +4134,20 @@ enum A64StubKind {
     ChanClose = 17,
     BulkCopyU8 = 18,
     BulkEqU8 = 19,
+    BulkScanU8x1 = 20,
+    BulkScanU8x2 = 21,
+    BulkScanU8x3 = 22,
+    BulkScanU8x4 = 23,
+    IoUringCreate = 24,
+    IoUringCtl = 25,
+    IoUringWait = 26,
+    IoUringRead = 27,
+    IoUringWrite = 28,
+    IoUringClose = 29,
+    IoUringFlushAll = 30,
 }
 
-const A64_STUB_COUNT: usize = 20;
+const A64_STUB_COUNT: usize = 31;
 
 enum A64BrTableEntry {
     /// Already-resolved target byte offset inside `asm.code` (e.g. `Loop` header).
@@ -3907,7 +4186,11 @@ struct A64PatchLists {
     shared_dso_hdr_adrp_patches: Vec<usize>,
     /// Collected `BrTable`s to serialize into `PF_R` rodata.
     br_tables: Vec<A64PendingBrTable>,
+    /// `adrp_pos` sites loading the shared 256-byte `SHA256_K` constant table in `PF_R` rodata.
+    sha256_k_adrp_patches: Vec<usize>,
 }
+
+const MIN_LOOP_SCRATCH_GPRS_A64: u32 = 3;
 
 enum A64CtrlKind {
     Block {
@@ -3917,6 +4200,8 @@ enum A64CtrlKind {
         body_start_offset: usize,
         loop_node_idx: usize,
         bounded: bool,
+        cache: LoopCacheSet,
+        exit_wb_patches: Vec<(usize, bool)>,
     },
     If {
         end_node_idx: usize,
@@ -3931,6 +4216,37 @@ struct A64CtrlFrame {
     end_patches: Vec<(usize, bool)>,
     /// `(br_table_idx, entry_idx)` pointing into `A64PatchLists::br_tables`
     table_patches: Vec<(usize, usize)>,
+}
+
+#[inline]
+fn a64_has_dirty_cache(dirty_loop_indices: &[usize], from_pos: usize) -> bool {
+    dirty_loop_indices
+        .last()
+        .is_some_and(|&idx| idx >= from_pos)
+}
+
+fn emit_a64_loop_cache_writebacks(
+    asm: &mut Arm64Asm,
+    ctrl_stack: &[A64CtrlFrame],
+    dirty_loop_indices: &[usize],
+    from_pos: usize,
+) {
+    for &idx in dirty_loop_indices.iter().rev() {
+        if idx < from_pos {
+            break;
+        }
+        if let Some(A64CtrlFrame {
+            kind: A64CtrlKind::Loop { cache, .. },
+            ..
+        }) = ctrl_stack.get(idx)
+        {
+            for e in cache.as_slice() {
+                if e.dirty {
+                    asm.str_x_uoff(e.reg, SP, e.slot_disp.cast_unsigned());
+                }
+            }
+        }
+    }
 }
 
 struct A64RegAllocState {
@@ -4725,6 +5041,311 @@ fn emit_a64_bulk_eq_u8_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
     Ok(())
 }
 
+/// Shared out-of-line `AArch64` `NEON` 16-byte scan stub, specialised by test count (`1..=4`).
+///
+/// Advances only the induction variable (`X4`); the original scalar loop then runs the matching
+/// (or exiting) iteration itself so every trap (`70`/`71`) and side effect matches `Tier 0`.
+/// Never reads outside `[src_ptr, src_ptr + src_len)`: the trailing partial chunk is loaded from
+/// `src_ptr + src_len - 16`.
+///
+/// - Inputs: `X4 = i_init`, `X5 = limit`, `X6 = base`, `X8` = `lo` bytes (bits `8*t`) and `span`
+///   bytes (bits `32 + 8*t`), `X13 = src_ptr`, `X14 = src_len`, `X16 = bound_hi` (`u64::MAX` when
+///   unbounded).
+/// - Returns `X4` = new `i`. Preserves `X15` (caller's saved `LR`), `SP`, all allocatable GPRs,
+///   and all allocatable `v4..=v27` registers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear AArch64 NEON 16-byte bulk scan stub with tail and trap-preserving guards"
+)]
+fn emit_a64_bulk_scan_u8_stub(asm: &mut Arm64Asm, tests: u8) -> Result<(), AotError> {
+    const DATA: u8 = 0;
+    const TMP: u8 = 1;
+    const ACC: u8 = 2;
+    const LO_REGS: [u8; 4] = [3, 28, 29, 30];
+    const SPAN_REGS: [u8; 4] = [31, 4, 5, 6];
+    let n_tests = usize::from(tests);
+    let mut keep_patches: Vec<usize> = Vec::new();
+
+    // Guards: any 0-trip, signed overflow, negative/OOB start, or `src_len < 16` returns `i_init`.
+    asm.cmp_x(X4, X5);
+    keep_patches.push(asm.b_cond_placeholder(CC_GE));
+    asm.subs_x(X5, X5, X4); // X5 = trips
+    keep_patches.push(asm.b_cond_placeholder(CC_VS));
+    asm.adds_x(X6, X6, X4); // X6 = start = base + i_init
+    keep_patches.push(asm.b_cond_placeholder(CC_VS));
+    keep_patches.push(asm.b_cond_placeholder(CC_MI));
+    asm.cmp_imm(X14, 16);
+    keep_patches.push(asm.b_cond_placeholder(CC_LO));
+    asm.cmp_x(X6, X14);
+    keep_patches.push(asm.b_cond_placeholder(CC_HS));
+
+    // Pointers and `n_cap = min(bytes_left, bound_hi, trips)`.
+    asm.add_x(X6, X6, X13); // X6 = cursor = src_ptr + start
+    asm.add_x(X13, X13, X14); // X13 = src_end
+    asm.sub_x(X14, X13, X6); // X14 = bytes_left
+    asm.sub_imm(X13, X13, 16); // X13 = last_chunk = src_end - 16
+    asm.cmp_x(X14, X16);
+    asm.csel_x(X14, X16, X14, CC_HI); // min(bytes_left, bound_hi)
+    asm.cmp_x(X14, X5);
+    asm.csel_x(X14, X5, X14, CC_HI); // X14 = n_cap
+                                     // Result when nothing matches: `limit` if every iteration is in range, else `i_init`.
+    asm.add_x(X16, X4, X5); // X16 = limit
+    asm.cmp_x(X14, X5);
+    asm.csel_x(X5, X16, X4, CC_EQ); // X5 = nomatch_result
+
+    // Save any allocatable NEON registers touched (`v4..=v6` when `tests >= 2`).
+    if tests >= 2 {
+        asm.stp_q_pre(4, 5, SP, -32);
+    }
+    if tests >= 4 {
+        asm.stp_q_pre(6, 7, SP, -32);
+    }
+
+    // Broadcast each `(lo_t, span_t)` byte into its 16-lane vector register.
+    for (idx, (&lo_reg, &span_reg)) in LO_REGS
+        .iter()
+        .zip(SPAN_REGS.iter())
+        .take(n_tests)
+        .enumerate()
+    {
+        asm.dup_v16b_w(lo_reg, X8);
+        asm.lsr_imm(X16, X8, 32);
+        asm.dup_v16b_w(span_reg, X16);
+        if idx + 1 < n_tests {
+            asm.lsr_imm(X8, X8, 8);
+        }
+    }
+    asm.movz(X8, 0, 0); // X8 = k (offset from i_init)
+
+    // Produces a 64-bit nibble mask in `X16`: nibble `j` (bits `4j..4j+3`) is `0xF` iff lane `j` matched.
+    let emit_match_mask = |buf: &mut Arm64Asm| {
+        for (idx, (&lo_reg, &span_reg)) in LO_REGS
+            .iter()
+            .zip(SPAN_REGS.iter())
+            .take(n_tests)
+            .enumerate()
+        {
+            buf.sub_v16b(TMP, DATA, lo_reg);
+            if idx == 0 {
+                buf.cmhs_v16b(ACC, span_reg, TMP);
+            } else {
+                buf.cmhs_v16b(TMP, span_reg, TMP);
+                buf.orr_v16b(ACC, ACC, TMP);
+            }
+        }
+        buf.shrn_v8b_v8h(ACC, ACC, 4);
+        buf.fmov_x_d(X16, ACC);
+    };
+
+    let loop_pos = asm.pos();
+    asm.cmp_x(X6, X13);
+    let tail_patch = asm.b_cond_placeholder(CC_HI);
+    asm.ldr_q_uoff(DATA, X6, 0);
+    emit_match_mask(asm);
+    let found_patch = asm.cbnz_placeholder(X16);
+    asm.add_imm(X6, X6, 16);
+    asm.add_imm(X8, X8, 16);
+    asm.cmp_x(X8, X14);
+    asm.b_cond_to(CC_LO, loop_pos)?;
+    let nomatch_uncond_patch = asm.b_placeholder();
+
+    let tail_pos = asm.pos();
+    asm.patch_b_cond(tail_patch, tail_pos)?;
+    asm.ldr_q_uoff(DATA, X13, 0);
+    emit_match_mask(asm);
+    asm.sub_x(X17, X6, X13); // 1..=15 bytes before cursor
+    asm.lsl_imm(X17, X17, 2); // 4..=60 bits
+    asm.lsrv_x(X16, X16, X17);
+    let mut nomatch_cond_patches = vec![asm.cbz_placeholder(X16)];
+
+    let found_pos = asm.pos();
+    asm.patch_b_cond(found_patch, found_pos)?;
+    asm.rbit_x(X16, X16);
+    asm.clz_x(X16, X16);
+    asm.lsr_imm(X16, X16, 2); // lane index 0..=15
+    asm.add_x(X8, X8, X16);
+    asm.cmp_x(X8, X14);
+    nomatch_cond_patches.push(asm.b_cond_placeholder(CC_HS));
+    asm.add_x(X4, X4, X8);
+    let done_patch = asm.b_placeholder();
+
+    let nomatch_pos = asm.pos();
+    asm.patch_b(nomatch_uncond_patch, nomatch_pos)?;
+    for p in nomatch_cond_patches {
+        asm.patch_b_cond(p, nomatch_pos)?;
+    }
+    asm.mov_x(X4, X5);
+
+    let done_pos = asm.pos();
+    asm.patch_b(done_patch, done_pos)?;
+    if tests >= 4 {
+        asm.ldp_q_post(6, 7, SP, 32);
+    }
+    if tests >= 2 {
+        asm.ldp_q_post(4, 5, SP, 32);
+    }
+    asm.ret();
+
+    let keep_pos = asm.pos();
+    for p in keep_patches {
+        asm.patch_b_cond(p, keep_pos)?;
+    }
+    asm.ret();
+    Ok(())
+}
+
+/// Emits the call to the shared `AArch64` `NEON` byte scan stub in front of a scalar scan `Loop`.
+/// Uses exclusively unallocated scratch GPRs (`X4, X5, X6, X8, X13, X14, X15, X16, X17`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AArch64 bulk scan emitter needs asm buffer, tables, homes, patches and the kernel"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear AArch64 bulk scan call-site sequence with short-trip and needle guards"
+)]
+fn emit_a64_bulk_scan_u8(
+    asm: &mut Arm64Asm,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    tables: &AotDispatchTables,
+    spill_base_slot: u32,
+    patches: &mut A64PatchLists,
+    info: BulkU8LoopInfo,
+    src: BulkByteSrc,
+    base: BulkLoopVal,
+    tests: &[BulkScanTest],
+) -> Result<(), AotError> {
+    let count = u8::try_from(tests.len()).unwrap_or(u8::MAX);
+    let kind = match count {
+        1 => A64StubKind::BulkScanU8x1,
+        2 => A64StubKind::BulkScanU8x2,
+        3 => A64StubKind::BulkScanU8x3,
+        4 => A64StubKind::BulkScanU8x4,
+        _ => return Ok(()),
+    };
+    let const_seg = match src {
+        BulkByteSrc::ConstData(seg_id) => {
+            let seg = tables
+                .const_segs
+                .get(seg_id)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+            if seg.len < u32::from(BULK_SCAN_MIN_TRIPS) {
+                return Ok(());
+            }
+            Some(seg)
+        }
+        BulkByteSrc::Region(_) => None,
+    };
+
+    let mut skip_patches: Vec<usize> = Vec::new();
+    a64_load_bulk_val(
+        asm,
+        X4,
+        BulkLoopVal::Local(info.i_slot),
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    a64_load_bulk_val(
+        asm,
+        X5,
+        info.limit,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    asm.cmp_x(X4, X5);
+    skip_patches.push(asm.b_cond_placeholder(CC_GE));
+    asm.subs_x(X16, X5, X4);
+    skip_patches.push(asm.b_cond_placeholder(CC_VS));
+    asm.cmp_imm(X16, u16::from(BULK_SCAN_MIN_TRIPS));
+    skip_patches.push(asm.b_cond_placeholder(CC_LO));
+
+    // A needle outside `0..=255` never matches: stay in the scalar loop.
+    for test in tests {
+        if let BulkScanTest::Needle(val) = *test {
+            a64_load_bulk_val(
+                asm,
+                X16,
+                val,
+                unit_nodes,
+                scratch,
+                local_home,
+                spill_base_slot,
+            );
+            asm.cmp_imm(X16, 255);
+            skip_patches.push(asm.b_cond_placeholder(CC_HI));
+        }
+    }
+
+    a64_load_bulk_val(
+        asm,
+        X6,
+        base,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    let mut pack = 0u64;
+    for (shift, test) in (0u8..).step_by(8).zip(tests) {
+        if let BulkScanTest::Range { lo, span } = *test {
+            pack |= (u64::from(lo) << shift) | (u64::from(span) << (32 + shift));
+        }
+    }
+    asm.mov_imm64(X8, pack);
+    for (shift, test) in (0u8..).step_by(8).zip(tests) {
+        if let BulkScanTest::Needle(val) = *test {
+            a64_load_bulk_val(
+                asm,
+                X16,
+                val,
+                unit_nodes,
+                scratch,
+                local_home,
+                spill_base_slot,
+            );
+            asm.orr_x_lsl(X8, X8, X16, shift);
+        }
+    }
+
+    if let (Some(seg), BulkByteSrc::ConstData(_)) = (const_seg, src) {
+        let adrp_pos = asm.adrp_add_placeholder(X13);
+        patches.const_data_patches.push((adrp_pos, seg.offset));
+        asm.mov_imm64(X14, u64::from(seg.len));
+    } else if let BulkByteSrc::Region(slot) = src {
+        asm.ldr_x_uoff(X13, X28_META, sc_region_off(slot, 0).cast_unsigned());
+        asm.ldr_x_uoff(X14, X28_META, sc_region_off(slot, 8).cast_unsigned());
+    }
+    if let Some(bound) = info.loop_bound {
+        asm.mov_imm64(X16, u64::from(bound));
+    } else {
+        asm.movn(X16, 0, 0); // u64::MAX
+    }
+
+    asm.mov_x(X15, X30_LR);
+    let bl_pos = asm.bl_placeholder();
+    patches.stub_patches.push((bl_pos, kind, false));
+    asm.mov_x(X30_LR, X15);
+
+    let i_lh = local_home
+        .get(info.i_slot)
+        .copied()
+        .unwrap_or(ScLocalHome::Unused);
+    a64_store_gpr_into_local(asm, i_lh, X4);
+
+    let skip_pos = asm.pos();
+    for p in skip_patches {
+        asm.patch_b_cond(p, skip_pos)?;
+    }
+    Ok(())
+}
+
 /// Returns `(patch_pos, is_cond)` jump patches targeting the enclosing `Block`'s `End`.
 #[expect(
     clippy::too_many_arguments,
@@ -4751,6 +5372,29 @@ fn emit_a64_bulk_u8_loop(
     if !matches!(i_lh, ScLocalHome::Gpr(_) | ScLocalHome::Slot(_)) {
         return Ok(Vec::new());
     }
+    if let BulkU8LoopKind::Scan {
+        src,
+        base,
+        tests,
+        count,
+    } = info.kind
+    {
+        let tests = tests.get(..usize::from(count)).unwrap_or_default();
+        emit_a64_bulk_scan_u8(
+            asm,
+            unit_nodes,
+            scratch,
+            local_home,
+            tables,
+            spill_base_slot,
+            patches,
+            info,
+            src,
+            base,
+            tests,
+        )?;
+        return Ok(Vec::new());
+    }
 
     let (base_a, base_b, src_a_kind, src_b_kind) = match info.kind {
         BulkU8LoopKind::Copy {
@@ -4765,6 +5409,7 @@ fn emit_a64_bulk_u8_loop(
             src_b,
             b_base,
         } => (a_base, b_base, src_a, src_b),
+        BulkU8LoopKind::Scan { .. } => return Ok(Vec::new()),
     };
 
     // Load operands into unallocated scratch registers:
@@ -4980,6 +5625,7 @@ fn emit_a64_bulk_u8_loop(
                 asm.patch_b_cond(p, fallback_pos)?;
             }
         }
+        BulkU8LoopKind::Scan { .. } => {}
     }
 
     Ok(block_exit_patches)
@@ -6384,7 +7030,9 @@ fn emit_a64_sys_read_body(
     asm: &mut Arm64Asm,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     dst_slot_opt: Option<usize>,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
 
@@ -6541,6 +7189,18 @@ fn emit_a64_sys_read_body(
 
             let norm_r_pos = asm.pos();
             asm.patch_b(norm_r_p, norm_r_pos)?;
+        } else if !asm.is_macos && has_epoll_create && (cap & CAP_NET) != 0 {
+            asm.mov_x(X0, X22); // guest vfd
+            asm.add_x(X1, X19, X20); // dst_ptr
+            asm.mov_x(X2, X21); // len
+            asm.mov_x(X3, X9); // tag_flags
+            let bl_pos = asm.bl_placeholder();
+            patches
+                .stub_patches
+                .push((bl_pos, A64StubKind::IoUringRead, false));
+            asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            asm.cmp_x(X0, X10);
+            done_patches.push((asm.b_cond_placeholder(CC_NE), true));
         }
     }
 
@@ -6592,7 +7252,9 @@ fn emit_a64_sys_write_body(
     asm: &mut Arm64Asm,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     src_slot_opt: Option<usize>,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
     if asm.is_macos && (cap & CAP_NET) != 0 {
@@ -6738,6 +7400,21 @@ fn emit_a64_sys_write_body(
             let norm_w_pos = asm.pos();
             asm.patch_b(norm_w_p, norm_w_pos)?;
         } else if !asm.is_macos && (cap & CAP_NET) != 0 {
+            if has_epoll_create {
+                asm.mov_x(X25, X11); // preserve kind across IoUringWrite
+                asm.mov_x(X0, X22); // guest vfd
+                asm.add_x(X1, X19, X20); // src_ptr
+                asm.mov_x(X2, X21); // len
+                asm.mov_x(X3, X9); // tag_flags
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringWrite, false));
+                asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+                asm.cmp_x(X0, X10);
+                done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+                asm.mov_x(X11, X25);
+            }
             asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
             socket_sendto_patch = Some(asm.b_cond_placeholder(CC_EQ));
         }
@@ -6822,8 +7499,10 @@ fn emit_a64_sys_write_body(
 fn emit_a64_sys_close_body(
     asm: &mut Arm64Asm,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     has_chan_bind_eventfd: bool,
     chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
     asm.mov_x(X19, X0); // guest fd
@@ -6846,10 +7525,10 @@ fn emit_a64_sys_close_body(
         asm.ldr_x_uoff(X20, X28_META, A64_VFD_BASE_OFF);
         asm.add_x_lsl(X20, X20, X19, 3); // X20 = &vfd_table[vfd]
 
-        // 64-bit atomic claim: on Linux zero immediately (`stlxr xzr`); on macOS hold
-        // `A64_VFD_TAG_CLAIMING` (negative tag_flags) during aux/epoll/fd teardown so a
-        // concurrent allocator cannot reuse slot `X19` before cleanup finishes.
-        if asm.is_macos {
+        // 64-bit atomic claim: hold `A64_VFD_TAG_CLAIMING` during macOS or Linux io_uring teardown
+        // so a concurrent allocator cannot reuse slot `X19` before DMA/CQE cleanup finishes.
+        let hold_claiming = asm.is_macos || has_epoll_create;
+        if hold_claiming {
             asm.mov_imm64(X12, u64::from(A64_VFD_TAG_CLAIMING) << 32);
         }
         let cas_retry = asm.pos();
@@ -6857,7 +7536,7 @@ fn emit_a64_sys_close_body(
         asm.asr_imm(X10, X9, 32); // signed tag_flags
         asm.cmp_imm(X10, 0);
         let ebadf_clrex = asm.b_cond_placeholder(CC_LE);
-        asm.stlxr_x(X11, if asm.is_macos { X12 } else { XZR }, X20);
+        asm.stlxr_x(X11, if hold_claiming { X12 } else { XZR }, X20);
         let retry_p = asm.cbnz_w_placeholder(X11);
         asm.patch_b_cond(retry_p, cas_retry)?;
         let claimed_p = asm.b_placeholder();
@@ -6981,6 +7660,23 @@ fn emit_a64_sys_close_body(
             asm.stlr_w(XZR, X9);
             done_patches.push((asm.b_placeholder(), false));
         } else {
+            let mut skip_os_close_p: Option<usize> = None;
+            if has_epoll_create {
+                asm.mov_x(X23, X10); // preserve old tag_flags
+                asm.mov_x(X0, X19); // guest vfd
+                asm.mov_x(X1, X10); // old tag_flags
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringClose, false));
+                asm.mov_x(X10, X23);
+                // x23 = -EIO when acknowledged bytes could not be sent (result bit 1), else 0.
+                asm.movn(X9, 4, 0);
+                asm.tst_bit(X0, 1);
+                asm.csel_x(X23, X9, XZR, CC_NE);
+                asm.tst_bit(X0, 0); // bit 0: ring fd already closed
+                skip_os_close_p = Some(asm.b_cond_placeholder(CC_NE));
+            }
             if has_chan_bind_eventfd && chans.iter().any(Option::is_some) {
                 asm.and_w_low_bits(X11, X10, 4);
                 asm.cmp_w_imm(X11, A64_VFD_KIND_EVENTFD as u16);
@@ -7005,6 +7701,18 @@ fn emit_a64_sys_close_body(
             // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
             asm.cmn_imm(X0, 4);
             asm.csel_x(X0, XZR, X0, CC_EQ);
+            if let Some(p) = skip_os_close_p {
+                let release_slot_b = asm.b_placeholder();
+                let already_closed_pos = asm.pos();
+                asm.patch_b_cond(p, already_closed_pos)?;
+                asm.movz(X0, 0, 0);
+                let release_slot_pos = asm.pos();
+                asm.patch_b(release_slot_b, release_slot_pos)?;
+                asm.cmp_imm(X23, 0);
+                asm.csel_x(X0, X23, X0, CC_NE);
+                asm.add_imm(X9, X20, 4);
+                asm.stlr_w(XZR, X9);
+            }
             done_patches.push((asm.b_placeholder(), false));
         }
     }
@@ -7253,7 +7961,777 @@ fn emit_a64_sys_stat(
     Ok(())
 }
 
-/// Emits `SysClockGettime(clock_id)` via `SYS_clock_gettime (113)` returning nanoseconds in `X0`.
+/// Emits an inline check/normalization of a `vDSO` address in `reg` given:
+/// - `X4` = `ehdr` (base of mapped vDSO ELF64 image)
+/// - `X5` = `load_bias` (`ehdr + pt_load.p_offset - pt_load.p_vaddr`)
+/// - `X6` = `ehdr_end` (`ehdr + img_len`)
+///
+/// Accepts both already-relocated absolute pointers inside `[ehdr, ehdr_end)` and
+/// relative/link-time virtual addresses (`reg + load_bias` inside `[ehdr, ehdr_end)`).
+/// Branches to `bail_patches` if the resulting address lies outside `[ehdr, ehdr_end)`.
+fn emit_a64_vdso_normalize_ptr(
+    asm: &mut Arm64Asm,
+    reg: u8,
+    bail_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    asm.cmp_x(reg, X4);
+    let add_bias_p = asm.b_cond_placeholder(CC_LO);
+    asm.cmp_x(reg, X6);
+    let ok_p = asm.b_cond_placeholder(CC_LO);
+
+    let add_bias_pos = asm.pos();
+    asm.patch_b_cond(add_bias_p, add_bias_pos)?;
+    asm.add_x(reg, reg, X5);
+    asm.cmp_x(reg, X4);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(reg, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+    let ok_pos = asm.pos();
+    asm.patch_b_cond(ok_p, ok_pos)
+}
+
+/// Emits a fail-safe Linux `AArch64` startup `auxv` walk (and optional `vDSO` symbol resolver).
+///
+/// Walks `init_sp` (`[X28_META + SC_INIT_RSP_OFF]`): `argc -> argv[NULL] -> envp[NULL] -> auxv`.
+/// - When `need_cpu_features` is true, captures `AT_HWCAP (16)` bit 6 (`HWCAP_SHA2 = 1 << 6`) and
+///   caches `SC_CPU_FEAT_PROBED | (SC_CPU_FEAT_SHA256 if set)` in `[X28_META + SC_CPU_FEATURES_OFF]`.
+/// - When `need_vdso` is true, captures `AT_SYSINFO_EHDR (33)`, validates the mapped `ELF64` header,
+///   program headers (`PT_LOAD`, `PT_DYNAMIC`), `DT_STRTAB`/`DT_SYMTAB`, and `DT_HASH`/`DT_GNU_HASH`
+///   symbol bounds, then caches `"__kernel_clock_gettime"` in `[X28_META + SC_VDSO_CLOCK_GETTIME_OFF]`.
+///
+/// On any missing, disabled, malformed, or out-of-bounds structure, leaves the corresponding cache
+/// slot as `0` so callers transparently fall back to the kernel syscall / compact scalar loop.
+/// Uses only caller-saved registers `X0..X17`; preserves `X19..X30` and `SP`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained fail-safe ELF64 auxv/HWCAP/vDSO parser emitted once at Linux AArch64 ELF startup"
+)]
+fn emit_a64_resolve_startup_auxv(
+    asm: &mut Arm64Asm,
+    need_vdso: bool,
+    need_cpu_features: bool,
+) -> Result<(), AotError> {
+    if !need_vdso && !need_cpu_features {
+        return Ok(());
+    }
+    let mut bail_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. Load & validate `init_sp` (`!= 0` and `!= &X28_META[SC_SHARED_ZERO_ARGC_OFF]`).
+    asm.ldr_x_uoff(X3, X28_META, SC_INIT_RSP_OFF as u32);
+    bail_patches.push((asm.cbz_placeholder(X3), true));
+    asm.addr_uoff(X16, X28_META, SC_SHARED_ZERO_ARGC_OFF as u32);
+    asm.cmp_x(X3, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+
+    // 2. Validate `argc <= 0x10_0000` and `argv[argc] == NULL`, then advance `X3 = &envp[0]`.
+    asm.ldr_x_uoff(X0, X3, 0);
+    asm.mov_imm64(X16, 0x10_0000);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.add_imm(X3, X3, 8);
+    asm.add_x_lsl(X3, X3, X0, 3); // X3 = &argv[argc]
+    asm.ldr_x_uoff(X0, X3, 0);
+    bail_patches.push((asm.cbnz_placeholder(X0), true));
+    asm.add_imm(X3, X3, 8); // X3 = &envp[0]
+
+    // 3. Skip `envp` until NULL terminator (hard cap: 65,536 entries).
+    asm.mov_imm64(X2, 65_536);
+    let env_loop = asm.pos();
+    bail_patches.push((asm.cbz_placeholder(X2), true));
+    asm.sub_imm(X2, X2, 1);
+    asm.ldr_x_uoff(X0, X3, 0);
+    asm.add_imm(X3, X3, 8);
+    asm.cmp_imm(X0, 0);
+    asm.b_cond_to(CC_NE, env_loop)?;
+
+    // 4. Walk `auxv` `(a_type, a_val)` pairs (hard cap: 512) for `AT_HWCAP (16)` and/or `AT_SYSINFO_EHDR (33)`.
+    asm.movz(X4, 0, 0); // ehdr
+    asm.movz(X5, 0, 0); // cpu_features
+    asm.movz(X2, 512, 0);
+    let mut aux_done_patches: Vec<(usize, bool)> = Vec::new();
+    let aux_loop = asm.pos();
+    aux_done_patches.push((asm.cbz_placeholder(X2), true));
+    asm.sub_imm(X2, X2, 1);
+    asm.ldr_x_uoff(X0, X3, 0); // a_type
+    asm.ldr_x_uoff(X1, X3, 8); // a_val
+    asm.add_imm(X3, X3, 16);
+    aux_done_patches.push((asm.cbz_placeholder(X0), true)); // AT_NULL
+    if need_cpu_features {
+        asm.cmp_imm(X0, 16); // AT_HWCAP
+        let not_hwcap_p = asm.b_cond_placeholder(CC_NE);
+        asm.movz(X5, SC_CPU_FEAT_PROBED as u16, 0);
+        asm.movz(X16, (SC_CPU_FEAT_PROBED | SC_CPU_FEAT_SHA256) as u16, 0);
+        asm.tst_bit(X1, 6); // HWCAP_SHA2 = 1 << 6
+        asm.csel_x(X5, X16, X5, CC_NE);
+        let after_hwcap = asm.pos();
+        asm.patch_b_cond(not_hwcap_p, after_hwcap)?;
+    }
+    if need_vdso {
+        asm.cmp_imm(X0, 33); // AT_SYSINFO_EHDR
+        asm.csel_x(X4, X1, X4, CC_EQ);
+    }
+    asm.b_to(aux_loop)?;
+
+    let aux_done_pos = asm.pos();
+    a64_patch_branch_list(asm, &aux_done_patches, aux_done_pos)?;
+    if need_cpu_features {
+        if test_force_sha256_scalar_fallback() {
+            asm.and_low_bits(X5, X5, 1);
+        }
+        asm.str_x_uoff(X5, X28_META, SC_CPU_FEATURES_OFF as u32);
+    }
+    if !need_vdso {
+        let done_pos = asm.pos();
+        return a64_patch_branch_list(asm, &bail_patches, done_pos);
+    }
+    bail_patches.push((asm.cbz_placeholder(X4), true));
+
+    // 5. Validate `Elf64_Ehdr` at `X4`: magic `\x7fELF`, ELFCLASS64 (2), ELFDATA2LSB (1),
+    //    `e_phentsize == 56`, `1 <= e_phnum <= 64`, `64 <= e_phoff`, `e_phoff + e_phnum*56 <= 4096`.
+    asm.ldr_w_uoff(X0, X4, 0);
+    asm.mov_imm64(X16, 0x464C_457F);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrh_uoff(X0, X4, 4);
+    asm.movz(X16, 0x0102, 0);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldr_x_uoff(X3, X4, 32); // e_phoff
+    asm.cmp_imm(X3, 64);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.ldrh_uoff(X0, X4, 54); // e_phentsize
+    asm.cmp_imm(X0, 56);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrh_uoff(X2, X4, 56); // e_phnum
+    bail_patches.push((asm.cbz_placeholder(X2), true));
+    asm.cmp_imm(X2, 64);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.movz(X16, 56, 0);
+    asm.mul_x(X0, X2, X16);
+    asm.adds_x(X0, X0, X3);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true)); // overflow
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    // 6. Scan `Elf64_Phdr` entries (`X3 = ehdr + e_phoff`) for `PT_LOAD (1)` and `PT_DYNAMIC (2)`.
+    //    `X5 = load_bias`, `X6 = img_len`, `X8 = pt_dyn_off`, `X9 = flags (bit0=load, bit1=dyn)`.
+    asm.add_x(X3, X3, X4);
+    asm.movz(X5, 0, 0);
+    asm.movz(X6, 0, 0);
+    asm.movz(X8, 0, 0);
+    asm.movz(X9, 0, 0);
+    let phdr_loop = asm.pos();
+    asm.ldr_w_uoff(X0, X3, 0); // p_type
+    asm.cmp_imm(X0, 1); // PT_LOAD
+    let check_dyn_p = asm.b_cond_placeholder(CC_NE);
+    // PT_LOAD:
+    asm.ldr_x_uoff(X0, X3, 8); // p_offset
+    asm.ldr_x_uoff(X1, X3, 40); // p_memsz
+    asm.adds_x(X1, X1, X0); // seg_end = p_offset + p_memsz
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    asm.mov_imm64(X16, 0x10_0000);
+    asm.cmp_x(X1, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.cmp_x(X1, X6);
+    asm.csel_x(X6, X1, X6, CC_HI);
+    asm.tst_bit(X9, 0);
+    let load_already_p = asm.b_cond_placeholder(CC_NE);
+    asm.orr_x_imm_bit(X9, X9, 0);
+    asm.add_x(X5, X4, X0); // ehdr + p_offset
+    asm.ldr_x_uoff(X1, X3, 16); // p_vaddr
+    asm.sub_x(X5, X5, X1); // load_bias = ehdr + p_offset - p_vaddr
+    let after_load_p = asm.b_placeholder();
+
+    let check_dyn_pos = asm.pos();
+    asm.patch_b_cond(check_dyn_p, check_dyn_pos)?;
+    asm.cmp_imm(X0, 2); // PT_DYNAMIC
+    let not_dyn_p = asm.b_cond_placeholder(CC_NE);
+    asm.orr_x_imm_bit(X9, X9, 1);
+    asm.ldr_x_uoff(X8, X3, 8); // p_offset
+
+    let phdr_next_pos = asm.pos();
+    asm.patch_b_cond(load_already_p, phdr_next_pos)?;
+    asm.patch_b(after_load_p, phdr_next_pos)?;
+    asm.patch_b_cond(not_dyn_p, phdr_next_pos)?;
+    asm.add_imm(X3, X3, 56);
+    asm.sub_imm(X2, X2, 1);
+    asm.cmp_imm(X2, 0);
+    asm.b_cond_to(CC_NE, phdr_loop)?;
+
+    // Require both PT_LOAD and PT_DYNAMIC, `img_len >= 64`, and compute `X6 = ehdr_end`.
+    asm.cmp_imm(X9, 3);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.cmp_imm(X6, 64);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.adds_x(X6, X6, X4); // X6 = ehdr + img_len (ehdr_end)
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    asm.mov_imm64(X16, 0x10_0000);
+    asm.cmp_x(X8, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    asm.add_x(X8, X8, X4); // dyn_ptr = ehdr + pt_dyn_off
+    asm.cmp_x(X8, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+    // 7. Scan `PT_DYNAMIC` entries (hard cap: 128) for `DT_STRTAB (5)`, `DT_SYMTAB (6)`,
+    //    `DT_HASH (4)`, `DT_GNU_HASH (0x6ffffef5)`, and verify `DT_SYMENT (11) == 24` if present.
+    //    `X9 = strtab`, `X10 = symtab`, `X11 = dt_hash`, `X12 = dt_gnu_hash`.
+    asm.movz(X9, 0, 0);
+    asm.movz(X10, 0, 0);
+    asm.movz(X11, 0, 0);
+    asm.movz(X12, 0, 0);
+    asm.movz(X2, 128, 0);
+    asm.mov_imm64(X17, 0x6FFF_FEF5); // DT_GNU_HASH
+    let dyn_loop = asm.pos();
+    asm.add_imm(X0, X8, 16);
+    asm.cmp_x(X0, X8);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.ldr_x_uoff(X0, X8, 0); // d_tag
+    asm.ldr_x_uoff(X1, X8, 8); // d_val
+    asm.add_imm(X8, X8, 16);
+    let dyn_done_p = asm.cbz_placeholder(X0); // DT_NULL
+
+    asm.cmp_imm(X0, 5); // DT_STRTAB
+    asm.csel_x(X9, X1, X9, CC_EQ);
+    asm.cmp_imm(X0, 6); // DT_SYMTAB
+    asm.csel_x(X10, X1, X10, CC_EQ);
+    asm.cmp_imm(X0, 4); // DT_HASH
+    asm.csel_x(X11, X1, X11, CC_EQ);
+    asm.cmp_x(X0, X17); // DT_GNU_HASH
+    asm.csel_x(X12, X1, X12, CC_EQ);
+    asm.cmp_imm(X0, 11); // DT_SYMENT
+    let not_syment_p = asm.b_cond_placeholder(CC_NE);
+    asm.cmp_imm(X1, 24);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    let not_syment_pos = asm.pos();
+    asm.patch_b_cond(not_syment_p, not_syment_pos)?;
+
+    asm.sub_imm(X2, X2, 1);
+    asm.cmp_imm(X2, 0);
+    asm.b_cond_to(CC_NE, dyn_loop)?;
+
+    let dyn_done_pos = asm.pos();
+    asm.patch_b_cond(dyn_done_p, dyn_done_pos)?;
+
+    // Require non-zero DT_STRTAB and DT_SYMTAB and normalize both into `[ehdr, ehdr_end)`.
+    bail_patches.push((asm.cbz_placeholder(X9), true));
+    bail_patches.push((asm.cbz_placeholder(X10), true));
+    emit_a64_vdso_normalize_ptr(asm, X9, &mut bail_patches)?;
+    emit_a64_vdso_normalize_ptr(asm, X10, &mut bail_patches)?;
+
+    // 8. Derive `nsyms` (`X13`) from `DT_HASH` (`X11`) or fallback `DT_GNU_HASH` (`X12`).
+    let try_gnu_hash_p = asm.cbz_placeholder(X11);
+    emit_a64_vdso_normalize_ptr(asm, X11, &mut bail_patches)?;
+    asm.add_imm(X0, X11, 8);
+    asm.cmp_x(X0, X11);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.ldr_w_uoff(X13, X11, 4); // nchain
+    let have_nsyms_from_sysv_p = asm.b_placeholder();
+
+    let try_gnu_hash_pos = asm.pos();
+    asm.patch_b_cond(try_gnu_hash_p, try_gnu_hash_pos)?;
+    bail_patches.push((asm.cbz_placeholder(X12), true));
+    emit_a64_vdso_normalize_ptr(asm, X12, &mut bail_patches)?;
+    asm.add_imm(X0, X12, 16);
+    asm.cmp_x(X0, X12);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.ldr_w_uoff(X0, X12, 0); // nbuckets
+    asm.ldr_w_uoff(X1, X12, 4); // symoffset
+    asm.ldr_w_uoff(X14, X12, 8); // bloom_size
+    bail_patches.push((asm.cbz_w_placeholder(X0), true));
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.cmp_x(X1, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.cmp_x(X14, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    // `X3 = buckets_ptr = X12 + 16 + bloom_size * 8`; `X8 = chains_ptr = X3 + nbuckets * 4`.
+    asm.add_imm(X3, X12, 16);
+    asm.add_x_lsl(X3, X3, X14, 3);
+    asm.cmp_x(X3, X12);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.add_x_lsl(X8, X3, X0, 2);
+    asm.cmp_x(X8, X3);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X8, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    // Find `max_sym` (`X13`) across `buckets[0..nbuckets]`.
+    asm.movz(X13, 0, 0);
+    asm.mov_x(X2, X0);
+    let gh_bucket_loop = asm.pos();
+    asm.ldr_w_uoff(X15, X3, 0);
+    asm.add_imm(X3, X3, 4);
+    asm.cmp_x(X15, X13);
+    asm.csel_x(X13, X15, X13, CC_HI);
+    asm.sub_imm(X2, X2, 1);
+    asm.cmp_imm(X2, 0);
+    asm.b_cond_to(CC_NE, gh_bucket_loop)?;
+    // Require `symoffset <= max_sym < 4096`.
+    asm.cmp_x(X13, X1);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X13, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    // Walk GNU hash chain from `max_sym` until stop bit `(chain_word & 1) != 0`.
+    asm.sub_x(X15, X13, X1);
+    asm.add_x_lsl(X8, X8, X15, 2);
+    let gh_chain_loop = asm.pos();
+    asm.add_imm(X0, X8, 4);
+    asm.cmp_x(X0, X8);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.ldr_w_uoff(X0, X8, 0);
+    asm.add_imm(X8, X8, 4);
+    asm.add_imm(X13, X13, 1);
+    asm.tst_bit(X0, 0);
+    let have_nsyms_from_gnu_p = asm.b_cond_placeholder(CC_NE);
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X13, X16);
+    asm.b_cond_to(CC_LO, gh_chain_loop)?;
+
+    let have_nsyms_pos = asm.pos();
+    asm.patch_b(have_nsyms_from_sysv_p, have_nsyms_pos)?;
+    asm.patch_b_cond(have_nsyms_from_gnu_p, have_nsyms_pos)?;
+    // Validate `1 <= nsyms` and clamp `nsyms <= 4096`.
+    bail_patches.push((asm.cbz_placeholder(X13), true));
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X13, X16);
+    asm.csel_x(X13, X16, X13, CC_HI);
+
+    // 9. Scan `.dynsym` (`X3 = X10`, `X2 = nsyms`, 24 bytes each) for `"__kernel_clock_gettime\0"`.
+    asm.mov_x(X3, X10);
+    asm.mov_x(X2, X13);
+    let sym_loop = asm.pos();
+    asm.add_imm(X0, X3, 24);
+    asm.cmp_x(X0, X3);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    let mut next_patches: Vec<(usize, bool)> = Vec::new();
+    // Require `st_shndx != 0`, `ELF64_ST_TYPE(st_info) == STT_FUNC (2)`, and `st_value != 0`.
+    asm.ldrh_uoff(X0, X3, 6); // st_shndx
+    next_patches.push((asm.cbz_placeholder(X0), true));
+    asm.ldrb_uoff(X0, X3, 4); // st_info
+    asm.and_low_bits(X0, X0, 4); // st_info & 0x0F
+    asm.cmp_imm(X0, 2); // STT_FUNC
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldr_x_uoff(X15, X3, 8); // st_value
+    next_patches.push((asm.cbz_placeholder(X15), true));
+
+    // `X14 = strtab + st_name`; require `[X14 .. X14 + 23)` within `[X9, ehdr_end)`.
+    asm.ldr_w_uoff(X0, X3, 0); // st_name (zero-extended)
+    asm.add_x(X14, X9, X0);
+    asm.cmp_x(X14, X9);
+    next_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.add_imm(X0, X14, 23);
+    asm.cmp_x(X0, X14);
+    next_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    next_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    // Exact 23-byte comparison against `"__kernel_clock_gettime\0"`.
+    asm.ldr_x_uoff(X0, X14, 0);
+    asm.mov_imm64(X16, u64::from_le_bytes(*b"__kernel"));
+    asm.cmp_x(X0, X16);
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldr_x_uoff(X0, X14, 8);
+    asm.mov_imm64(X16, u64::from_le_bytes(*b"_clock_g"));
+    asm.cmp_x(X0, X16);
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldr_w_uoff(X0, X14, 16);
+    asm.mov_imm64(X16, u64::from(u32::from_le_bytes(*b"etti")));
+    asm.cmp_x(X0, X16);
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrh_uoff(X0, X14, 20);
+    asm.movz(X16, u16::from_le_bytes(*b"me"), 0);
+    asm.cmp_x(X0, X16);
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrb_uoff(X0, X14, 22);
+    next_patches.push((asm.cbnz_placeholder(X0), true));
+
+    // Matched! Normalize symbol address into `[ehdr, ehdr_end)` and cache in `X28_META`.
+    emit_a64_vdso_normalize_ptr(asm, X15, &mut bail_patches)?;
+    asm.str_x_uoff(X15, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+    bail_patches.push((asm.b_placeholder(), false));
+
+    let sym_next_pos = asm.pos();
+    a64_patch_branch_list(asm, &next_patches, sym_next_pos)?;
+    asm.add_imm(X3, X3, 24);
+    asm.sub_imm(X2, X2, 1);
+    asm.cmp_imm(X2, 0);
+    asm.b_cond_to(CC_NE, sym_loop)?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &bail_patches, done_pos)
+}
+
+fn emit_a64_resolve_vdso_clock_gettime(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    emit_a64_resolve_startup_auxv(asm, true, false)
+}
+
+/// Test-only helper emitting an AAPCS64 C-ABI probe function:
+/// `uint64_t resolve_vdso_probe(void *meta_page_4k, void *init_sp)`
+/// wrapping the exact production [`emit_a64_resolve_vdso_clock_gettime`] machine code.
+#[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn test_build_aarch64_vdso_resolver_probe() -> Result<Vec<u8>, AotError> {
+    let mut asm = Arm64Asm::with_capacity(1024);
+    asm.stp_pre(X28_META, X30_LR, SP, -16);
+    asm.mov_x(X28_META, X0);
+    asm.str_x_uoff(X1, X28_META, SC_INIT_RSP_OFF as u32);
+    asm.str_x_uoff(XZR, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+    emit_a64_resolve_vdso_clock_gettime(&mut asm)?;
+    asm.ldr_x_uoff(X0, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+    asm.ldp_post(X28_META, X30_LR, SP, 16);
+    asm.ret();
+    Ok(asm.code)
+}
+
+/// Test-only helper emitting an AAPCS64 C-ABI probe function:
+/// `uint64_t resolve_cpu_features_probe(void *meta_page_4k, void *init_sp)`
+/// wrapping the exact production [`emit_a64_resolve_startup_auxv`] `AT_HWCAP` code.
+#[cfg(test)]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+pub(crate) fn test_build_aarch64_cpu_features_probe() -> Result<Vec<u8>, AotError> {
+    let mut asm = Arm64Asm::with_capacity(512);
+    asm.stp_pre(X28_META, X30_LR, SP, -16);
+    asm.mov_x(X28_META, X0);
+    asm.str_x_uoff(X1, X28_META, SC_INIT_RSP_OFF as u32);
+    asm.str_x_uoff(XZR, X28_META, SC_CPU_FEATURES_OFF as u32);
+    emit_a64_resolve_startup_auxv(&mut asm, false, true)?;
+    asm.ldr_x_uoff(X0, X28_META, SC_CPU_FEATURES_OFF as u32);
+    asm.ldp_post(X28_META, X30_LR, SP, 16);
+    asm.ret();
+    Ok(asm.code)
+}
+
+/// Appends the 16-byte-aligned 256-byte `SHA256_K` constant table to `rodata` and returns its
+/// relative byte offset inside `rodata`.
+fn append_sha256_k_table(rodata: &mut Vec<u8>) -> usize {
+    while (rodata.len() & 15) != 0 {
+        rodata.push(0);
+    }
+    let rel = rodata.len();
+    for &k in &SHA256_K {
+        rodata.extend_from_slice(&k.to_le_bytes());
+    }
+    rel
+}
+
+/// Emits a lowered `AArch64` SHA-256 block compression function with:
+/// - Exact Rul `x27` depth + stack-unit budget accounting (`func_frame_units`),
+/// - Exact upfront `OOB (71)` bounds checks on `r_h` and `r_w`,
+/// - Runtime feature dispatch (`AT_HWCAP` `HWCAP_SHA2` on Linux ELF64; baseline ARMv8.2+ SHA2
+///   on Apple Silicon macOS Darwin),
+/// - Hardware `ARMv8 Crypto` fast path (`sha256h`, `sha256h2`, `sha256su0`, `sha256su1`) using
+///   strictly caller-saved vector registers `v0..v7` and `v16..v18` (zero `v8..v15` clobbers), and
+/// - Compact 64-round scalar loop fallback sharing the 256-byte `SHA256_K` rodata table.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained AArch64 ARMv8 Crypto fast path and compact scalar loop fallback"
+)]
+fn emit_a64_sha256_compress_func(
+    asm: &mut Arm64Asm,
+    unit_nodes: &[NodeFrame],
+    plan: Sha256CompressPlan,
+    patches: &mut A64PatchLists,
+    static_arm_sha2: bool,
+) -> Result<(), AotError> {
+    let fn_frame_units = func_frame_units(unit_nodes.len());
+    let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
+
+    // 1. Exact Rul packed depth + stack-unit budget check.
+    emit_a64_budget_sub_check(asm, budget_delta_u32, patches);
+
+    // 2. Upfront bounds checks matching Tier 0 OOB trap (`exit(71)`).
+    let h_req = plan
+        .h_base
+        .checked_add(8)
+        .ok_or(AotError::UnsupportedGraph("SHA-256 H offset overflow"))?;
+    let w_req = plan
+        .w_base
+        .checked_add(16)
+        .ok_or(AotError::UnsupportedGraph("SHA-256 W offset overflow"))?;
+
+    let emit_len_check =
+        |asm: &mut Arm64Asm, slot: usize, req: u64, patches: &mut A64PatchLists| {
+            asm.ldr_x_uoff(X9, X28_META, sc_region_off(slot, 8) as u32);
+            if req <= 4095 {
+                asm.cmp_imm(X9, req as u16);
+            } else {
+                asm.mov_imm64(X16, req);
+                asm.cmp_x(X9, X16);
+            }
+            let oob_p = asm.b_cond_placeholder(CC_LO);
+            patches
+                .stub_patches
+                .push((oob_p, A64StubKind::ExitOob71, true));
+        };
+
+    if plan.h_slot == plan.w_slot {
+        emit_len_check(asm, plan.h_slot, h_req.max(w_req), patches);
+    } else {
+        emit_len_check(asm, plan.h_slot, h_req, patches);
+        emit_len_check(asm, plan.w_slot, w_req, patches);
+    }
+
+    // Compute `X0 = &H[0]`, `X1 = &W[0]`, `X2 = &SHA256_K[0]`.
+    asm.ldr_x_uoff(X0, X28_META, sc_region_off(plan.h_slot, 0) as u32);
+    if plan.h_base > 0 {
+        let h_bytes = plan
+            .h_base
+            .checked_mul(8)
+            .ok_or(AotError::UnsupportedGraph("SHA-256 H byte offset overflow"))?;
+        if h_bytes <= 4095 {
+            asm.add_imm(X0, X0, h_bytes as u16);
+        } else {
+            asm.mov_imm64(X16, h_bytes);
+            asm.add_x(X0, X0, X16);
+        }
+    }
+    asm.ldr_x_uoff(X1, X28_META, sc_region_off(plan.w_slot, 0) as u32);
+    if plan.w_base > 0 {
+        let w_bytes = plan
+            .w_base
+            .checked_mul(8)
+            .ok_or(AotError::UnsupportedGraph("SHA-256 W byte offset overflow"))?;
+        if w_bytes <= 4095 {
+            asm.add_imm(X1, X1, w_bytes as u16);
+        } else {
+            asm.mov_imm64(X16, w_bytes);
+            asm.add_x(X1, X1, X16);
+        }
+    }
+    let adrp_k = asm.adrp_add_placeholder(X2);
+    patches.sha256_k_adrp_patches.push(adrp_k);
+
+    let direct_hw = static_arm_sha2 && !test_force_sha256_scalar_fallback();
+    // 3. Runtime hardware SHA2 feature dispatch (omitted when `arm_sha2` is guaranteed statically).
+    let fallback_p = if direct_hw {
+        None
+    } else {
+        if asm.is_macos {
+            // Apple Silicon (`arm64` Darwin) guarantees ARMv8.2+ SHA2 Crypto extensions.
+            let feat = if test_force_sha256_scalar_fallback() {
+                SC_CPU_FEAT_PROBED as u16
+            } else {
+                (SC_CPU_FEAT_PROBED | SC_CPU_FEAT_SHA256) as u16
+            };
+            asm.movz(X9, feat, 0);
+        } else {
+            asm.ldr_x_uoff(X9, X28_META, SC_CPU_FEATURES_OFF as u32);
+            if test_force_sha256_scalar_fallback() {
+                asm.and_low_bits(X9, X9, 1);
+            }
+        }
+        asm.tst_bit(X9, 1); // SC_CPU_FEAT_SHA256
+        Some(asm.b_cond_placeholder(CC_EQ))
+    };
+
+    // 4. Hardware `ARMv8 Crypto` fast path.
+    //    Uses ONLY caller-saved vector registers `v0..v7` and `v16..v18` (zero `v8..v15` touches):
+    //      v0 = ABCD, v1 = EFGH, v2 = ABCD_SAVE, v3 = EFGH_SAVE,
+    //      v4..v7 = W0..W3, v16 = WK, v17 = TMP_ABCD, v18 = K_VEC.
+    for i in 0..4u32 {
+        asm.ldr_w_uoff(X9, X0, i * 8);
+        asm.ins_vs_w(0, i as u8, X9);
+    }
+    for i in 0..4u32 {
+        asm.ldr_w_uoff(X9, X0, (4 + i) * 8);
+        asm.ins_vs_w(1, i as u8, X9);
+    }
+    asm.mov_v16b(2, 0);
+    asm.mov_v16b(3, 1);
+
+    // Load all 16 message words `W[0..16]` BEFORE any write to `H[0..8]` (exact aliasing parity).
+    for g in 0..4u32 {
+        let vreg = (4 + g) as u8;
+        for j in 0..4u32 {
+            asm.ldr_w_uoff(X9, X1, (g * 4 + j) * 8);
+            asm.ins_vs_w(vreg, j as u8, X9);
+        }
+    }
+
+    // 16 groups x 4 rounds = 64 rounds of FIPS 180-4 SHA-256 (`v4..v7` = `W0..W3`).
+    for k in 0..16usize {
+        let ma = 4u8 + (k & 3) as u8;
+        let mb = 4u8 + ((k + 1) & 3) as u8;
+        let mc = 4u8 + ((k + 2) & 3) as u8;
+        let md = 4u8 + ((k + 3) & 3) as u8;
+
+        asm.ldr_q_uoff(18, X2, (k * 16) as u32); // v18 = K[4k..4k+3]
+        asm.add_v4s(16, ma, 18); // v16 = W[4k..4k+3] + K[4k..4k+3]
+        asm.mov_v16b(17, 0); // v17 = old ABCD
+        asm.sha256h(0, 1, 16); // v0 = new ABCD
+        asm.sha256h2(1, 17, 16); // v1 = new EFGH
+        if k < 12 {
+            asm.sha256su0(ma, mb);
+            asm.sha256su1(ma, mc, md);
+        }
+    }
+
+    // Add initial state modulo 2^32 and store 8 zero-extended `u32 -> i64` words to `H[0..8]`.
+    asm.add_v4s(0, 0, 2);
+    asm.add_v4s(1, 1, 3);
+    for i in 0..4u32 {
+        asm.umov_w_vs(X9, 0, i as u8);
+        asm.str_x_uoff(X9, X0, i * 8);
+    }
+    for i in 0..4u32 {
+        asm.umov_w_vs(X9, 1, i as u8);
+        asm.str_x_uoff(X9, X0, (4 + i) * 8);
+    }
+
+    // Shared function epilogue: return 0 in `X0`, restore `X27_BUDGET`, `ret`.
+    let epilogue_pos = asm.pos();
+    asm.movz(X0, 0, 0);
+    asm.mov_imm64(X16, u64::from(budget_delta_u32));
+    asm.add_x(X27_BUDGET, X27_BUDGET, X16);
+    asm.ret();
+
+    // When `arm_sha2` is statically guaranteed, omit the unreachable scalar fallback loop.
+    let Some(fallback_p) = fallback_p else {
+        return Ok(());
+    };
+
+    // 5. Compact 64-round scalar loop fallback (for Linux AArch64 CPUs without `HWCAP_SHA2`
+    //    or `rlfx` shared libraries where `auxv` is unavailable).
+    //    Stack frame (304B, 16B-aligned): `[SP+0..256) = u32 W[64]`, `[SP+256..288) = u32 H_init[8]`.
+    let fallback_pos = asm.pos();
+    asm.patch_b_cond(fallback_p, fallback_pos)?;
+
+    asm.stp_pre(X19, X20, SP, -16);
+    asm.stp_pre(X21, X22, SP, -16);
+    asm.stp_pre(X23, X24, SP, -16);
+    asm.stp_pre(X25, X26, SP, -16);
+    asm.sub_sp(304);
+
+    // Copy `W[0..16]` (low 32 bits of `[X1 + i*8]`) into `[SP + i*4]`.
+    asm.movz(X10, 0, 0);
+    let load_w_loop = asm.pos();
+    asm.ldr_w_post8(X9, X1);
+    asm.str_w_reg_lsl2(X9, SP, X10);
+    asm.add_imm(X10, X10, 1);
+    asm.cmp_imm(X10, 16);
+    asm.b_cond_to(CC_LO, load_w_loop)?;
+
+    // Expand `W[16..64]` (`X10` is already `16`).
+    let expand_w_loop = asm.pos();
+    // s0(W[t - 15]) -> W13
+    asm.sub_imm(X11, X10, 15);
+    asm.ldr_w_reg_lsl2(X12, SP, X11);
+    asm.ror_w_imm(X13, X12, 7);
+    asm.ror_w_imm(X14, X12, 18);
+    asm.eor_w(X13, X13, X14);
+    asm.lsr_w_imm(X14, X12, 3);
+    asm.eor_w(X13, X13, X14);
+    // s1(W[t - 2]) -> W14
+    asm.sub_imm(X11, X10, 2);
+    asm.ldr_w_reg_lsl2(X12, SP, X11);
+    asm.ror_w_imm(X14, X12, 17);
+    asm.ror_w_imm(X15, X12, 19);
+    asm.eor_w(X14, X14, X15);
+    asm.lsr_w_imm(X15, X12, 10);
+    asm.eor_w(X14, X14, X15);
+    // W[t] = s0 + s1 + W[t - 16] + W[t - 7]
+    asm.add_w(X13, X13, X14);
+    asm.sub_imm(X11, X10, 16);
+    asm.ldr_w_reg_lsl2(X12, SP, X11);
+    asm.add_w(X13, X13, X12);
+    asm.sub_imm(X11, X10, 7);
+    asm.ldr_w_reg_lsl2(X12, SP, X11);
+    asm.add_w(X13, X13, X12);
+    asm.str_w_reg_lsl2(X13, SP, X10);
+    asm.add_imm(X10, X10, 1);
+    asm.cmp_imm(X10, 64);
+    asm.b_cond_to(CC_LO, expand_w_loop)?;
+
+    // Load `a..h` into `W19..W26` and save `H_init[0..8]` to `[SP + 256..288)`.
+    let state_regs: [u8; 8] = [X19, X20, X21, X22, X23, X24, X25, X26];
+    for (i, &sreg) in state_regs.iter().enumerate() {
+        asm.ldr_w_uoff(sreg, X0, (i * 8) as u32);
+        asm.str_w_uoff(sreg, SP, 256 + (i * 4) as u32);
+    }
+
+    // 64-round compression loop (`X10 = 0..64`, `X2 = &K[0]`).
+    asm.movz(X10, 0, 0);
+    let round_loop = asm.pos();
+    // BigSigma1(e = W23) -> W11
+    asm.ror_w_imm(X11, X23, 6);
+    asm.ror_w_imm(X12, X23, 11);
+    asm.eor_w(X11, X11, X12);
+    asm.ror_w_imm(X12, X23, 25);
+    asm.eor_w(X11, X11, X12);
+    // Ch(e=W23, f=W24, g=W25) = g ^ (e & (f ^ g)) -> W12
+    asm.eor_w(X12, X24, X25);
+    asm.and_w(X12, X12, X23);
+    asm.eor_w(X12, X12, X25);
+    // T1 = BigSigma1 + Ch + h(W26) + K[t] + W[t] -> W11
+    asm.add_w(X11, X11, X12);
+    asm.add_w(X11, X11, X26);
+    asm.ldr_w_reg_lsl2(X12, X2, X10);
+    asm.add_w(X11, X11, X12);
+    asm.ldr_w_reg_lsl2(X12, SP, X10);
+    asm.add_w(X11, X11, X12);
+    // BigSigma0(a = W19) -> W12
+    asm.ror_w_imm(X12, X19, 2);
+    asm.ror_w_imm(X13, X19, 13);
+    asm.eor_w(X12, X12, X13);
+    asm.ror_w_imm(X13, X19, 22);
+    asm.eor_w(X12, X12, X13);
+    // Maj(a=W19, b=W20, c=W21) = (a & b) ^ (c & (a ^ b)) -> W13
+    asm.and_w(X13, X19, X20);
+    asm.eor_w(X14, X19, X20);
+    asm.and_w(X14, X14, X21);
+    asm.eor_w(X13, X13, X14);
+    // T2 = BigSigma0 + Maj -> W12
+    asm.add_w(X12, X12, X13);
+    // Shift working state `[a,b,c,d,e,f,g,h] = [T1+T2, a, b, c, d+T1, e, f, g]`
+    asm.mov_w(X26, X25); // h = g
+    asm.mov_w(X25, X24); // g = f
+    asm.mov_w(X24, X23); // f = e
+    asm.add_w(X23, X22, X11); // e = d + T1
+    asm.mov_w(X22, X21); // d = c
+    asm.mov_w(X21, X20); // c = b
+    asm.mov_w(X20, X19); // b = a
+    asm.add_w(X19, X11, X12); // a = T1 + T2
+    asm.add_imm(X10, X10, 1);
+    asm.cmp_imm(X10, 64);
+    asm.b_cond_to(CC_LO, round_loop)?;
+
+    // Add `H_init[0..8]` (32-bit `ADD W` zero-extends into `X`) and store to `[X0 + i*8]`.
+    for (i, &sreg) in state_regs.iter().enumerate() {
+        asm.ldr_w_uoff(X9, SP, 256 + (i * 4) as u32);
+        asm.add_w(sreg, sreg, X9);
+        asm.str_x_uoff(sreg, X0, (i * 8) as u32);
+    }
+
+    asm.add_sp(304);
+    asm.ldp_post(X25, X26, SP, 16);
+    asm.ldp_post(X23, X24, SP, 16);
+    asm.ldp_post(X21, X22, SP, 16);
+    asm.ldp_post(X19, X20, SP, 16);
+    asm.b_to(epilogue_pos)
+}
+
+/// Emits `SysClockGettime(clock_id)` returning nanoseconds in `X0`.
+///
+/// On Linux ELF standalone binaries where `AT_SYSINFO_EHDR` resolved `__kernel_clock_gettime`,
+/// invokes the vDSO user-space fast path preserving `(x29, x30)` on a 16-byte aligned stack;
+/// otherwise falls back to `SYS_clock_gettime (113)` (or Darwin `clock_gettime` on macOS).
 fn emit_a64_sys_clock_gettime(
     asm: &mut Arm64Asm,
     clock_id_home: ScHome,
@@ -7278,8 +8756,21 @@ fn emit_a64_sys_clock_gettime(
         asm.patch_b_cond(clk_ok, clk_after)?;
         asm.ldp_post(X29_FP, X30_LR, SP, 16);
     } else {
+        asm.ldr_x_uoff(X16, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+        let fallback_p = asm.cbz_placeholder(X16);
+        asm.stp_pre(X29_FP, X30_LR, SP, -16);
+        asm.blr(X16);
+        asm.sxtw(X0, X0);
+        asm.ldp_post(X29_FP, X30_LR, SP, 16);
+        let vdso_done_p = asm.b_placeholder();
+
+        let fallback_pos = asm.pos();
+        asm.patch_b_cond(fallback_p, fallback_pos)?;
         asm.movz(X8, SYS_CLOCK_GETTIME as u16, 0);
         asm.svc0();
+
+        let check_ret_pos = asm.pos();
+        asm.patch_b(vdso_done_p, check_ret_pos)?;
     }
     asm.cmp_imm(X0, 0);
     let err_done_p = asm.b_cond_placeholder(CC_LT);
@@ -7301,7 +8792,13 @@ fn emit_a64_sys_clock_gettime(
 }
 
 /// Emits `SysExit(code)` clamping `code` to `0..=63` and invoking `SYS_exit_group (94)`.
-fn emit_a64_sys_exit_clamped(asm: &mut Arm64Asm, code_home: ScHome, spill_base: u32) {
+fn emit_a64_sys_exit_clamped(
+    asm: &mut Arm64Asm,
+    code_home: ScHome,
+    spill_base: u32,
+    has_epoll_create: bool,
+    patches: &mut A64PatchLists,
+) {
     a64_load_home_gpr(asm, X0, code_home, spill_base);
     asm.cmp_imm(X0, 0);
     asm.csel_x(X0, XZR, X0, CC_LT);
@@ -7312,6 +8809,14 @@ fn emit_a64_sys_exit_clamped(asm: &mut Arm64Asm, code_home: ScHome, spill_base: 
         let bl = asm.bl_placeholder();
         asm.darwin_exit_calls.push(bl);
     } else {
+        if has_epoll_create {
+            asm.mov_x(X19, X0); // preserve clamped exit code across IoUringFlushAll
+            let bl_pos = asm.bl_placeholder();
+            patches
+                .stub_patches
+                .push((bl_pos, A64StubKind::IoUringFlushAll, false));
+            asm.mov_x(X0, X19);
+        }
         asm.movz(X8, SYS_EXIT_GROUP as u16, 0);
         asm.svc0();
     }
@@ -7891,6 +9396,11 @@ fn emit_a64_sys_accept(
     asm.orr_x(X9, X9, X10);
     if asm.is_macos {
         asm.orr_x_imm_bit(X9, X9, A64_VFD_SOCK_TCP_ACTIVE_BIT);
+    } else {
+        asm.orr_x_imm_bit(X9, X9, crate::aot_io_uring::VFD_SOCK_ACCEPTED_BIT);
+        asm.tst_bit(X20, 11); // SOCK_NONBLOCK = 0x800
+        asm.b_cond_insns(CC_EQ, 2);
+        asm.orr_x_imm_bit(X9, X9, crate::aot_io_uring::VFD_SOCK_NONBLOCK_BIT);
     }
     emit_a64_vfd_publish_x24(asm, X0, X9);
     asm.mov_x(X0, X24);
@@ -8011,6 +9521,7 @@ fn emit_a64_sys_sendto_or_recvfrom(
     asm: &mut Arm64Asm,
     is_send: bool,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     buf_slot: usize,
     fd_home: ScHome,
     buf_off_home: ScHome,
@@ -8019,6 +9530,7 @@ fn emit_a64_sys_sendto_or_recvfrom(
     addr_off_home: Option<ScHome>,
     addr_len_home: Option<ScHome>,
     spill_base: u32,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     a64_load_home_gpr(asm, X16, fd_home, spill_base);
     asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
@@ -8102,6 +9614,31 @@ fn emit_a64_sys_sendto_or_recvfrom(
         asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
         asm.add_x(X19, X19, X20); // buf_ptr
         asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF); // buf_len
+                                                         // A send with an address also enters `IoUringWrite`, with `len = -1`: the stub drains any
+                                                         // staged bytes first, forgets the socket's send credit and falls through.
+        if !asm.is_macos && has_epoll_create && (is_send || addr_slot_opt.is_none()) {
+            asm.mov_x(X0, X22); // guest vfd
+            asm.mov_x(X1, X19); // buf_ptr
+            if addr_slot_opt.is_some() {
+                asm.movn(X2, 0, 0); // -1
+            } else {
+                asm.mov_x(X2, X21); // buf_len
+            }
+            asm.mov_x(X3, X9); // tag_flags
+            let bl_pos = asm.bl_placeholder();
+            patches.stub_patches.push((
+                bl_pos,
+                if is_send {
+                    A64StubKind::IoUringWrite
+                } else {
+                    A64StubKind::IoUringRead
+                },
+                false,
+            ));
+            asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            asm.cmp_x(X0, X10);
+            done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+        }
 
         let retry_pos = asm.pos();
         asm.mov_x(X0, X23);
@@ -8165,11 +9702,13 @@ fn emit_a64_sys_sendto_or_recvfrom(
     Ok(())
 }
 
-/// Emits `SysEpollCreate(flags)` via `SYS_epoll_create1 (20)`.
+/// Emits `SysEpollCreate(flags)` probing Linux `io_uring` first (with automatic fallback to
+/// `SYS_epoll_create1 (20)`).
 fn emit_a64_sys_epoll_create(
     asm: &mut Arm64Asm,
     flags_home: ScHome,
     spill_base: u32,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     a64_load_home_gpr(asm, X16, flags_home, spill_base);
     asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
@@ -8216,6 +9755,15 @@ fn emit_a64_sys_epoll_create(
         asm.movz(X9, A64_VFD_KIND_EPOLL as u16, 0);
         emit_a64_vfd_publish_x24(asm, X25, X9);
     } else {
+        // Probe Linux io_uring first; fall back cleanly to SYS_epoll_create1 on any error or RUL_IO_URING=0.
+        asm.mov_x(X0, X24);
+        let bl_pos = asm.bl_placeholder();
+        patches
+            .stub_patches
+            .push((bl_pos, A64StubKind::IoUringCreate, false));
+        asm.cmp_imm(X0, 0);
+        let io_uring_ok = asm.b_cond_placeholder(CC_GE);
+
         asm.mov_imm64(X9, SYS_EPOLL_CLOEXEC.cast_unsigned());
         asm.orr_x(X0, X22, X9);
         asm.movz(X8, SYS_EPOLL_CREATE1 as u16, 0);
@@ -8225,6 +9773,8 @@ fn emit_a64_sys_epoll_create(
         release_fail_patches.push((asm.b_cond_placeholder(CC_LT), true));
         emit_a64_relocate_os_fd_ge3(asm, &mut release_fail_patches)?;
 
+        let pub_pos = asm.pos();
+        asm.patch_b_cond(io_uring_ok, pub_pos)?;
         asm.movz(X9, A64_VFD_KIND_EPOLL as u16, 0);
         emit_a64_vfd_publish_x24(asm, X0, X9);
     }
@@ -8254,7 +9804,12 @@ fn emit_a64_sys_epoll_create(
     clippy::too_many_lines,
     reason = "handles both Linux SYS_epoll_ctl and macOS kqueue/kevent64 ADD/MOD/DEL semantics"
 )]
-fn emit_a64_sys_epoll_ctl_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Result<(), AotError> {
+fn emit_a64_sys_epoll_ctl_body(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    has_epoll_create: bool,
+    patches: &mut A64PatchLists,
+) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
 
     let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
@@ -8490,6 +10045,30 @@ fn emit_a64_sys_epoll_ctl_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Resul
 
             let do_ctl_pos = asm.pos();
             asm.patch_b(do_ctl_p, do_ctl_pos)?;
+            if has_epoll_create {
+                asm.mov_x(X24, X1); // preserve op
+                asm.mov_x(X25, X2); // preserve os_target_fd
+                asm.mov_x(X26, X3); // preserve epoll_event ptr / NULL
+                asm.mov_x(X0, X20); // guest epfd
+                asm.mov_x(X1, X24); // op
+                asm.mov_x(X2, X22); // target_vfd
+                asm.mov_x(X3, X25); // os_target_fd
+                asm.ldr_x_uoff(X4, X28_META, A64_SYS_ARG3_OFF); // events
+                asm.ldr_x_uoff(X5, X28_META, A64_SYS_ARG4_OFF); // token
+                asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+                asm.add_x_lsl(X10, X10, X22, 3);
+                asm.ldr_w_uoff(X6, X10, 4); // target tag_flags
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringCtl, false));
+                asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+                asm.cmp_x(X0, X10);
+                done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+                asm.mov_x(X1, X24);
+                asm.mov_x(X2, X25);
+                asm.mov_x(X3, X26);
+            }
             asm.mov_x(X0, X23);
             asm.movz(X8, SYS_EPOLL_CTL as u16, 0);
             asm.svc0();
@@ -8525,12 +10104,14 @@ fn emit_a64_sys_epoll_ctl_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Resul
 fn emit_a64_sys_epoll_wait(
     asm: &mut Arm64Asm,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     out_slot: usize,
     epfd_home: ScHome,
     out_off_home: ScHome,
     max_events_home: ScHome,
     timeout_ms_home: ScHome,
     spill_base: u32,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     a64_load_home_gpr(asm, X16, epfd_home, spill_base);
     asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
@@ -8832,6 +10413,19 @@ fn emit_a64_sys_epoll_wait(
             asm.mov_x(X0, X13);
             done_patches.push((asm.b_placeholder(), false));
         } else {
+            if has_epoll_create {
+                asm.mov_x(X0, X22); // guest epfd
+                asm.add_x_lsl(X1, X19, X20, 3); // out_ptr = out.base + out_off*8
+                asm.ldr_x_uoff(X2, X28_META, A64_SYS_ARG2_OFF); // full max_events
+                asm.mov_x(X3, X25); // clamped timeout_ms
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringWait, false));
+                asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+                asm.cmp_x(X0, X10);
+                done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+            }
             let retry_pos = asm.pos();
             asm.mov_x(X0, X23);
             asm.addr_uoff(X1, X28_META, A64_EPOLL_EVENTS_OFF);
@@ -10272,6 +11866,12 @@ fn emit_a64_task_spawn(
         asm.str_x_uoff(X9, X23, A64_VFD_BASE_OFF);
         asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
         asm.str_x_uoff(X9, X23, SC_INIT_RSP_OFF as u32);
+        if !asm.is_macos {
+            asm.ldr_x_uoff(X9, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+            asm.str_x_uoff(X9, X23, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+        }
+        asm.ldr_x_uoff(X9, X28_META, SC_CPU_FEATURES_OFF as u32);
+        asm.str_x_uoff(X9, X23, SC_CPU_FEATURES_OFF as u32);
         asm.str_x_uoff(X21, X23, A64_TASK_SELF_OFF);
         asm.str_x_uoff(X19, X23, SC_WORKER_SLOT_PTR_OFF as u32);
 
@@ -10395,6 +11995,10 @@ fn emit_a64_task_spawn(
         asm.str_x_uoff(X9, X23, A64_VFD_BASE_OFF);
         asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
         asm.str_x_uoff(X9, X23, SC_INIT_RSP_OFF as u32);
+        asm.ldr_x_uoff(X9, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+        asm.str_x_uoff(X9, X23, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+        asm.ldr_x_uoff(X9, X28_META, SC_CPU_FEATURES_OFF as u32);
+        asm.str_x_uoff(X9, X23, SC_CPU_FEATURES_OFF as u32);
         asm.str_x_uoff(X21, X23, A64_TASK_SELF_OFF);
 
         // 5. Build 64-byte startup frame at `X1 = stack_mmap_base + stack_total_bytes - 64` (16-byte aligned).
@@ -11351,6 +12955,7 @@ fn emit_a64_shared_host_epilogue_ret(asm: &mut Arm64Asm) {
 fn emit_a64_shared_trap_and_epilogue(
     asm: &mut Arm64Asm,
     needs_vfd_table: bool,
+    has_epoll_create: bool,
     tables: &AotDispatchTables,
     stack_total_bytes: u64,
     patches: &mut A64PatchLists,
@@ -11545,7 +13150,7 @@ fn emit_a64_shared_trap_and_epilogue(
             asm.b_cond_to(CC_LO, vfd_loop)?;
         } else {
             asm.addr_uoff(X21, X28_META, A64_VFD_TABLE_OFF + 24);
-            asm.movz(X22, (A64_VFD_MAX_FDS - 3) as u16, 0);
+            asm.movz(X22, 3, 0); // guest vfd index 3..1024
             let vfd_loop = asm.pos();
             asm.ldr_w_uoff(X9, X21, 4); // tag_flags
             asm.tst_bit(X9, 31); // skip CLAIMING (0x8000_0000)
@@ -11553,6 +13158,17 @@ fn emit_a64_shared_trap_and_epilogue(
             asm.movz(X10, 0x0F, 0);
             asm.tst_x(X9, X10);
             let skip_vfd_1 = asm.b_cond_placeholder(CC_EQ);
+            let mut skip_vfd_io_uring: Option<usize> = None;
+            if has_epoll_create {
+                asm.mov_x(X0, X22);
+                asm.mov_x(X1, X9);
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringClose, false));
+                asm.tst_bit(X0, 0); // bit 0: ring fd already closed
+                skip_vfd_io_uring = Some(asm.b_cond_placeholder(CC_NE));
+            }
             asm.ldrsw_uoff(X0, X21, 0); // os_fd (sign-extended)
             asm.tst_bit(X0, 31);
             let skip_vfd_2 = asm.b_cond_placeholder(CC_NE);
@@ -11561,11 +13177,27 @@ fn emit_a64_shared_trap_and_epilogue(
             let vfd_next = asm.pos();
             asm.patch_b_cond(skip_vfd_0, vfd_next)?;
             asm.patch_b_cond(skip_vfd_1, vfd_next)?;
+            if let Some(p) = skip_vfd_io_uring {
+                asm.patch_b_cond(p, vfd_next)?;
+            }
             asm.patch_b_cond(skip_vfd_2, vfd_next)?;
             asm.add_imm(X21, X21, 8);
-            asm.sub_imm(X22, X22, 1);
-            let back = asm.cbnz_placeholder(X22);
-            asm.patch_b_cond(back, vfd_loop)?;
+            asm.add_imm(X22, X22, 1);
+            asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+            asm.b_cond_to(CC_LO, vfd_loop)?;
+            // N5: Unmap the 16 KiB `IoUringGlobal` table if lazily allocated during this `ET_DYN` call.
+            if has_epoll_create {
+                asm.ldr_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
+                let skip_iou_g1 = asm.cbz_placeholder(X9);
+                asm.ldr_x_uoff(X0, X9, crate::aot_io_uring::VFD_HDR_GLOBAL_PTR_OFF as u32);
+                let skip_iou_g2 = asm.cbz_placeholder(X0);
+                asm.str_x_uoff(XZR, X9, crate::aot_io_uring::VFD_HDR_GLOBAL_PTR_OFF as u32);
+                asm.mov_imm64(X1, u64::from(crate::aot_io_uring::GLOBAL_MMAP_BYTES));
+                asm.sys_munmap_x0_x1();
+                let skip_iou_g_pos = asm.pos();
+                asm.patch_b_cond(skip_iou_g1, skip_iou_g_pos)?;
+                asm.patch_b_cond(skip_iou_g2, skip_iou_g_pos)?;
+            }
         }
     }
 
@@ -13259,6 +14891,7 @@ fn sc_emit_unit_aarch64(
         local_used,
         local_score,
         has_x87,
+        has_ssa_barrier_span,
     } = sc_analyze_unit(
         unit_nodes,
         regions,
@@ -13297,11 +14930,20 @@ fn sc_emit_unit_aarch64(
     fp_slice.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut local_home: [ScLocalHome; 64] = [ScLocalHome::Unused; 64];
+    let mut local_cache_end: [u32; 64] = [u32::MAX; 64];
     let mut free_gpr_mask = A64_ALLOC_GPR_MASK;
     let mut free_fp_mask = A64_ALLOC_FP_MASK;
     let mut used_callee_saved_mask: u32 = 0;
 
-    let max_pinned_gpr = if has_any_barrier { 6usize } else { 10usize };
+    let max_pinned_gpr = if has_any_barrier {
+        if has_ssa_barrier_span {
+            6usize
+        } else {
+            8usize
+        }
+    } else {
+        10usize
+    };
     let winner_count = gpr_slice.len().min(max_pinned_gpr);
     let gpr_winners = gpr_slice.get(..winner_count).unwrap_or(&[]);
 
@@ -13426,6 +15068,7 @@ fn sc_emit_unit_aarch64(
     let fn_frame_units = func_frame_units(len);
     let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
     let mut next_barrier_cursor = 0usize;
+    let mut loop_info_cursor = 0usize;
 
     for (idx, frame) in unit_nodes.iter().enumerate() {
         let a_idx = frame.in_a as usize;
@@ -13479,7 +15122,8 @@ fn sc_emit_unit_aarch64(
                 if uc > 0 {
                     let slot = frame.in_a as usize;
                     let nls = scratch.nodes.get(idx).map_or(u32::MAX, |n| n.aux) as usize;
-                    let can_alias = eff_lu < nls;
+                    let cache_end = local_cache_end.get(slot).copied().unwrap_or(u32::MAX) as usize;
+                    let can_alias = eff_lu < nls && eff_lu < cache_end;
                     let lh = local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused);
                     let dst = match lh {
                         ScLocalHome::Gpr(r) if can_alias => ScHome::AliasGpr(r),
@@ -13678,6 +15322,25 @@ fn sc_emit_unit_aarch64(
                 )?;
                 scratch.set_home(idx, dst)?;
             }
+            Opcode::BitOr if scratch.rot.get(idx) == Some(&SC_ROT_JOIN) => {
+                if uc > 0 {
+                    // The paired `ShrU` already holds the rotated value.
+                    let (src, src_idx) = if scratch.rot.get(a_idx) == Some(&SC_ROT_DEAD) {
+                        (home_b, b_idx)
+                    } else {
+                        (home_a, a_idx)
+                    };
+                    let dst = alloc
+                        .try_reuse_gpr(src_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| {
+                            alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch)
+                        });
+                    let dr = dst.gpr_reg().unwrap_or(X16);
+                    a64_load_home_gpr(&mut body, dr, src, spill_base_slot);
+                    a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
             Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor | Opcode::MaskAnd | Opcode::MaskOr => {
                 if uc > 0 {
                     let elem = scratch.node_elem(idx);
@@ -13700,20 +15363,32 @@ fn sc_emit_unit_aarch64(
                 }
             }
             Opcode::Shl | Opcode::ShrU | Opcode::ShrS => {
-                if uc > 0 {
+                let rot = scratch.rot.get(idx).copied().unwrap_or(0);
+                if uc > 0 && rot != SC_ROT_DEAD {
                     let elem_a = scratch.node_elem(a_idx);
                     let dst = alloc
                         .try_reuse_gpr(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
                         .unwrap_or_else(|| alloc.alloc_home(elem_a, eff_lu, spans_bar, scratch));
-                    emit_a64_shift(
-                        &mut body,
-                        frame.opcode,
-                        elem_a,
-                        home_a,
-                        home_b,
-                        dst,
-                        spill_base_slot,
-                    );
+                    if rot == 0 {
+                        emit_a64_shift(
+                            &mut body,
+                            frame.opcode,
+                            elem_a,
+                            home_a,
+                            home_b,
+                            dst,
+                            spill_base_slot,
+                        );
+                    } else {
+                        let dr = dst.gpr_reg().unwrap_or(X16);
+                        if let Some(ra) = home_a.gpr_reg() {
+                            body.ror_w_imm(dr, ra, rot);
+                        } else {
+                            a64_load_home_gpr(&mut body, dr, home_a, spill_base_slot);
+                            body.ror_w_imm(dr, dr, rot);
+                        }
+                        a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    }
                     scratch.set_home(idx, dst)?;
                 }
             }
@@ -13984,10 +15659,12 @@ fn sc_emit_unit_aarch64(
                             if unit_nodes.get(end_node_idx).is_some_and(|ef| ef.in_b == 0)
                     )
                 });
+                let mut had_bulk_fast_path = false;
                 if enclosing_block_no_result {
                     if let Some(bulk_info) = detect_bulk_u8_loop(
                         unit_nodes, scratch, regions, program, tables, cur_sig, idx, end_idx,
                     ) {
+                        had_bulk_fast_path = true;
                         let block_exit_patches = emit_a64_bulk_u8_loop(
                             &mut body,
                             unit_nodes,
@@ -14041,12 +15718,111 @@ fn sc_emit_unit_aarch64(
                 } else {
                     false
                 };
+                let mut cache = LoopCacheSet::EMPTY;
+                while scratch
+                    .loop_infos
+                    .get(loop_info_cursor)
+                    .is_some_and(|l| (l.loop_node_idx as usize) < idx)
+                {
+                    loop_info_cursor += 1;
+                }
+                if let Some(&loop_info) = scratch
+                    .loop_infos
+                    .get(loop_info_cursor)
+                    .filter(|l| l.loop_node_idx as usize == idx)
+                {
+                    loop_info_cursor += 1;
+                    if !had_bulk_fast_path {
+                        let mut cands = [(0u16, false, 0usize, 0i32); 64];
+                        let mut cand_len = 0usize;
+                        let mut um = loop_info.used_mask;
+                        while um != 0 {
+                            let slot = um.trailing_zeros() as usize;
+                            um &= um - 1;
+                            if local_elem.get(slot).copied() == Some(ElemType::F64) {
+                                continue;
+                            }
+                            if let Some(ScLocalHome::Slot(slot_off)) = local_home.get(slot).copied()
+                            {
+                                let weight =
+                                    loop_info.access_weight.get(slot).copied().unwrap_or(0);
+                                let dirty = (loop_info.dirty_mask & (1u64 << slot)) != 0;
+                                if (!dirty && weight >= 2) || (dirty && weight >= 3) {
+                                    if let Some(dst) = cands.get_mut(cand_len) {
+                                        *dst = (weight, dirty, slot, slot_off);
+                                        cand_len += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if cand_len > 0 {
+                            let cand_slice = cands.get_mut(..cand_len).unwrap_or(&mut []);
+                            cand_slice.sort_by(|a, b| {
+                                b.0.cmp(&a.0)
+                                    .then_with(|| a.1.cmp(&b.1))
+                                    .then_with(|| a.2.cmp(&b.2))
+                            });
+                            let min_scratch =
+                                MIN_LOOP_SCRATCH_GPRS_A64.max(u32::from(loop_info.peak_ssa_gprs));
+                            let (pool, max_from_pool): (&[u8], usize) = if !loop_info.has_barrier {
+                                (
+                                    &A64_ALL_GPRS_ORDER,
+                                    alloc.free_gpr_mask.count_ones().saturating_sub(min_scratch)
+                                        as usize,
+                                )
+                            } else {
+                                let avail_cs =
+                                    (alloc.free_gpr_mask & A64_CALLEE_SAVED_MASK).count_ones();
+                                let reserve_cs = u32::from(loop_info.has_ssa_barrier_span);
+                                let avail_total =
+                                    alloc.free_gpr_mask.count_ones().saturating_sub(min_scratch);
+                                (
+                                    &A64_CALLEE_SAVED_GPRS,
+                                    avail_cs.saturating_sub(reserve_cs).min(avail_total) as usize,
+                                )
+                            };
+                            let budget = max_from_pool.min(MAX_LOOP_CACHE_REGS);
+                            let end_u32 = u32::try_from(end_idx).unwrap_or(u32::MAX);
+                            for &(_weight, dirty, slot, slot_off) in cand_slice.iter().take(budget)
+                            {
+                                if let Some(reg) = pool
+                                    .iter()
+                                    .copied()
+                                    .find(|&r| (alloc.free_gpr_mask & (1u32 << r)) != 0)
+                                {
+                                    alloc.free_gpr_mask &= !(1u32 << reg);
+                                    if (A64_CALLEE_SAVED_MASK & (1u32 << reg)) != 0 {
+                                        alloc.used_callee_saved_mask |= 1u32 << reg;
+                                    }
+                                    body.ldr_x_uoff(reg, SP, slot_off.cast_unsigned());
+                                    if let Some(lh) = local_home.get_mut(slot) {
+                                        *lh = ScLocalHome::Gpr(reg);
+                                    }
+                                    if let Some(ce) = local_cache_end.get_mut(slot) {
+                                        *ce = end_u32;
+                                    }
+                                    cache.push(LoopCachedLocal {
+                                        slot: u8::try_from(slot).unwrap_or(0),
+                                        reg,
+                                        slot_disp: slot_off,
+                                        dirty,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 let body_start_offset = body.pos();
+                if cache.has_dirty {
+                    scratch.dirty_loop_indices.push(ctrl_stack.len());
+                }
                 ctrl_stack.push(A64CtrlFrame {
                     kind: A64CtrlKind::Loop {
                         body_start_offset,
                         loop_node_idx: idx,
                         bounded,
+                        cache,
+                        exit_wb_patches: Vec::new(),
                     },
                     end_patches: Vec::new(),
                     table_patches: Vec::new(),
@@ -14171,7 +15947,105 @@ fn sc_emit_unit_aarch64(
                                 end_pos,
                             )?;
                         }
-                        A64CtrlKind::Loop { .. } => {
+                        A64CtrlKind::Loop {
+                            cache,
+                            exit_wb_patches,
+                            ..
+                        } => {
+                            if cache.has_dirty {
+                                let _ = scratch.dirty_loop_indices.pop();
+                            }
+                            let prev_terminates = idx > 0
+                                && unit_nodes.get(idx - 1).is_some_and(|pf| {
+                                    matches!(
+                                        pf.opcode,
+                                        Opcode::Br
+                                            | Opcode::BrTable
+                                            | Opcode::Return
+                                            | Opcode::SysExit
+                                    )
+                                });
+                            let falls_to_parent_block_end =
+                                ctrl_stack.last().is_some_and(|parent| {
+                                    matches!(
+                                        parent.kind,
+                                        A64CtrlKind::Block { end_node_idx }
+                                            if end_node_idx == idx.saturating_add(1)
+                                                && unit_nodes
+                                                    .get(end_node_idx)
+                                                    .is_some_and(|ef| ef.in_b == 0)
+                                    )
+                                });
+                            if exit_wb_patches.is_empty() {
+                                if cache.has_dirty && !prev_terminates {
+                                    for e in cache.as_slice() {
+                                        if e.dirty {
+                                            body.str_x_uoff(e.reg, SP, e.slot_disp.cast_unsigned());
+                                        }
+                                    }
+                                }
+                            } else if falls_to_parent_block_end {
+                                let wb_pad_pos = body.pos();
+                                for (p, is_cond) in exit_wb_patches {
+                                    if is_cond {
+                                        body.patch_b_cond(p, wb_pad_pos)?;
+                                    } else {
+                                        body.patch_b(p, wb_pad_pos)?;
+                                    }
+                                }
+                                for e in cache.as_slice() {
+                                    if e.dirty {
+                                        body.str_x_uoff(e.reg, SP, e.slot_disp.cast_unsigned());
+                                    }
+                                }
+                            } else {
+                                let mut skip_pad_patch = None;
+                                if !prev_terminates {
+                                    if cache.has_dirty {
+                                        for e in cache.as_slice() {
+                                            if e.dirty {
+                                                body.str_x_uoff(
+                                                    e.reg,
+                                                    SP,
+                                                    e.slot_disp.cast_unsigned(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    skip_pad_patch = Some(body.b_placeholder());
+                                }
+                                let wb_pad_pos = body.pos();
+                                for (p, is_cond) in exit_wb_patches {
+                                    if is_cond {
+                                        body.patch_b_cond(p, wb_pad_pos)?;
+                                    } else {
+                                        body.patch_b(p, wb_pad_pos)?;
+                                    }
+                                }
+                                for e in cache.as_slice() {
+                                    if e.dirty {
+                                        body.str_x_uoff(e.reg, SP, e.slot_disp.cast_unsigned());
+                                    }
+                                }
+                                if let Some(parent) = ctrl_stack.last_mut() {
+                                    let p = body.b_placeholder();
+                                    parent.end_patches.push((p, false));
+                                }
+                                if let Some(sp) = skip_pad_patch {
+                                    let after_pad = body.pos();
+                                    body.patch_b(sp, after_pad)?;
+                                }
+                            }
+                            for e in cache.as_slice() {
+                                let slot = usize::from(e.slot);
+                                if let Some(lh) = local_home.get_mut(slot) {
+                                    *lh = ScLocalHome::Slot(e.slot_disp);
+                                }
+                                if let Some(ce) = local_cache_end.get_mut(slot) {
+                                    *ce = u32::MAX;
+                                }
+                                alloc.free_gpr_mask |= 1u32 << e.reg;
+                            }
                             let end_pos = body.pos();
                             patch_ctrl_end(
                                 &mut body,
@@ -14262,27 +16136,56 @@ fn sc_emit_unit_aarch64(
                     .len()
                     .checked_sub(1 + depth)
                     .ok_or(AotError::UnsupportedGraph("Br depth overflow"))?;
-                let target = ctrl_stack
-                    .get_mut(pos)
-                    .ok_or(AotError::UnsupportedGraph("Br target missing"))?;
-                match target.kind {
-                    A64CtrlKind::Loop {
-                        body_start_offset,
-                        loop_node_idx,
-                        bounded,
-                    } => {
-                        let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
-                        emit_a64_loop_backedge_jump(
-                            &mut body,
-                            body_start_offset,
-                            fuel_home,
-                            spill_base_slot,
-                            bounded,
-                        )?;
+                let target_is_non_loop = ctrl_stack
+                    .get(pos)
+                    .is_some_and(|f| !matches!(f.kind, A64CtrlKind::Loop { .. }));
+                let use_shared_wb = target_is_non_loop
+                    && !a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
+                    && ctrl_stack.get(pos + 1).is_some_and(
+                        |f| matches!(&f.kind, A64CtrlKind::Loop { cache, .. } if cache.has_dirty),
+                    );
+                if use_shared_wb {
+                    let p = body.b_placeholder();
+                    if let Some(A64CtrlFrame {
+                        kind:
+                            A64CtrlKind::Loop {
+                                exit_wb_patches, ..
+                            },
+                        ..
+                    }) = ctrl_stack.get_mut(pos + 1)
+                    {
+                        exit_wb_patches.push((p, false));
                     }
-                    A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
-                        let p = body.b_placeholder();
-                        target.end_patches.push((p, false));
+                } else {
+                    emit_a64_loop_cache_writebacks(
+                        &mut body,
+                        &ctrl_stack,
+                        &scratch.dirty_loop_indices,
+                        pos + 1,
+                    );
+                    let target = ctrl_stack
+                        .get_mut(pos)
+                        .ok_or(AotError::UnsupportedGraph("Br target missing"))?;
+                    match target.kind {
+                        A64CtrlKind::Loop {
+                            body_start_offset,
+                            loop_node_idx,
+                            bounded,
+                            ..
+                        } => {
+                            let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
+                            emit_a64_loop_backedge_jump(
+                                &mut body,
+                                body_start_offset,
+                                fuel_home,
+                                spill_base_slot,
+                                bounded,
+                            )?;
+                        }
+                        A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
+                            let p = body.b_placeholder();
+                            target.end_patches.push((p, false));
+                        }
                     }
                 }
             }
@@ -14293,11 +16196,13 @@ fn sc_emit_unit_aarch64(
                     .checked_sub(1 + depth)
                     .ok_or(AotError::UnsupportedGraph("BrIf depth overflow"))?;
 
+                let needs_wb = a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 1);
                 let target_loop = match ctrl_stack.get(pos).map(|f| &f.kind) {
                     Some(A64CtrlKind::Loop {
                         body_start_offset,
                         loop_node_idx,
                         bounded,
+                        ..
                     }) => Some((*body_start_offset, *loop_node_idx, *bounded)),
                     Some(A64CtrlKind::Block { .. } | A64CtrlKind::If { .. }) => None,
                     None => return Err(AotError::UnsupportedGraph("BrIf target missing")),
@@ -14320,20 +16225,60 @@ fn sc_emit_unit_aarch64(
                     );
                     let true_cc = if inverted { cc ^ 1 } else { cc };
                     if let Some((body_start_offset, loop_node_idx, bounded)) = target_loop {
-                        if bounded {
+                        if bounded || needs_wb {
                             let skip_patch = body.b_cond_placeholder(true_cc ^ 1);
+                            if needs_wb {
+                                emit_a64_loop_cache_writebacks(
+                                    &mut body,
+                                    &ctrl_stack,
+                                    &scratch.dirty_loop_indices,
+                                    pos + 1,
+                                );
+                            }
                             let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
                             emit_a64_loop_backedge_jump(
                                 &mut body,
                                 body_start_offset,
                                 fuel_home,
                                 spill_base_slot,
-                                true,
+                                bounded,
                             )?;
                             let after = body.pos();
                             body.patch_b_cond(skip_patch, after)?;
                         } else {
                             body.b_cond_to(true_cc, body_start_offset)?;
+                        }
+                    } else if needs_wb {
+                        let use_shared_wb = !a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
+                            && ctrl_stack.get(pos + 1).is_some_and(
+                                |f| matches!(&f.kind, A64CtrlKind::Loop { cache, .. } if cache.has_dirty),
+                            );
+                        if use_shared_wb {
+                            let p = body.b_cond_placeholder(true_cc);
+                            if let Some(A64CtrlFrame {
+                                kind:
+                                    A64CtrlKind::Loop {
+                                        exit_wb_patches, ..
+                                    },
+                                ..
+                            }) = ctrl_stack.get_mut(pos + 1)
+                            {
+                                exit_wb_patches.push((p, true));
+                            }
+                        } else {
+                            let skip_patch = body.b_cond_placeholder(true_cc ^ 1);
+                            emit_a64_loop_cache_writebacks(
+                                &mut body,
+                                &ctrl_stack,
+                                &scratch.dirty_loop_indices,
+                                pos + 1,
+                            );
+                            if let Some(target) = ctrl_stack.get_mut(pos) {
+                                let p = body.b_placeholder();
+                                target.end_patches.push((p, false));
+                            }
+                            let after = body.pos();
+                            body.patch_b_cond(skip_patch, after)?;
                         }
                     } else if let Some(target) = ctrl_stack.get_mut(pos) {
                         let p = body.b_cond_placeholder(true_cc);
@@ -14347,21 +16292,61 @@ fn sc_emit_unit_aarch64(
                         X16
                     };
                     if let Some((body_start_offset, loop_node_idx, bounded)) = target_loop {
-                        if bounded {
+                        if bounded || needs_wb {
                             let skip_patch = body.cbz_placeholder(rc);
+                            if needs_wb {
+                                emit_a64_loop_cache_writebacks(
+                                    &mut body,
+                                    &ctrl_stack,
+                                    &scratch.dirty_loop_indices,
+                                    pos + 1,
+                                );
+                            }
                             let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
                             emit_a64_loop_backedge_jump(
                                 &mut body,
                                 body_start_offset,
                                 fuel_home,
                                 spill_base_slot,
-                                true,
+                                bounded,
                             )?;
                             let after = body.pos();
                             body.patch_b_cond(skip_patch, after)?;
                         } else {
                             let p = body.cbnz_placeholder(rc);
                             body.patch_b_cond(p, body_start_offset)?;
+                        }
+                    } else if needs_wb {
+                        let use_shared_wb = !a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
+                            && ctrl_stack.get(pos + 1).is_some_and(
+                                |f| matches!(&f.kind, A64CtrlKind::Loop { cache, .. } if cache.has_dirty),
+                            );
+                        if use_shared_wb {
+                            let p = body.cbnz_placeholder(rc);
+                            if let Some(A64CtrlFrame {
+                                kind:
+                                    A64CtrlKind::Loop {
+                                        exit_wb_patches, ..
+                                    },
+                                ..
+                            }) = ctrl_stack.get_mut(pos + 1)
+                            {
+                                exit_wb_patches.push((p, true));
+                            }
+                        } else {
+                            let skip_patch = body.cbz_placeholder(rc);
+                            emit_a64_loop_cache_writebacks(
+                                &mut body,
+                                &ctrl_stack,
+                                &scratch.dirty_loop_indices,
+                                pos + 1,
+                            );
+                            if let Some(target) = ctrl_stack.get_mut(pos) {
+                                let p = body.b_placeholder();
+                                target.end_patches.push((p, false));
+                            }
+                            let after = body.pos();
+                            body.patch_b_cond(skip_patch, after)?;
                         }
                     } else if let Some(target) = ctrl_stack.get_mut(pos) {
                         let p = body.cbnz_placeholder(rc);
@@ -14399,18 +16384,24 @@ fn sc_emit_unit_aarch64(
                     .len()
                     .checked_sub(1 + spec.default_depth)
                     .ok_or(AotError::UnsupportedGraph("BrTable default depth overflow"))?;
+                let def_needs_wb = a64_has_dirty_cache(&scratch.dirty_loop_indices, def_pos + 1);
                 let def_patch = body.b_cond_placeholder(CC_HS);
-                let def_target = ctrl_stack
-                    .get_mut(def_pos)
-                    .ok_or(AotError::UnsupportedGraph("BrTable default target missing"))?;
-                match def_target.kind {
-                    A64CtrlKind::Loop {
-                        body_start_offset, ..
-                    } => {
-                        body.patch_b_cond(def_patch, body_start_offset)?;
-                    }
-                    A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
-                        def_target.end_patches.push((def_patch, true));
+                let mut wb_trampolines: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+                if def_needs_wb {
+                    wb_trampolines.push((def_pos, Some(def_patch), Vec::new()));
+                } else {
+                    let def_target = ctrl_stack
+                        .get_mut(def_pos)
+                        .ok_or(AotError::UnsupportedGraph("BrTable default target missing"))?;
+                    match def_target.kind {
+                        A64CtrlKind::Loop {
+                            body_start_offset, ..
+                        } => {
+                            body.patch_b_cond(def_patch, body_start_offset)?;
+                        }
+                        A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
+                            def_target.end_patches.push((def_patch, true));
+                        }
                     }
                 }
 
@@ -14427,24 +16418,75 @@ fn sc_emit_unit_aarch64(
                         .len()
                         .checked_sub(1 + depth)
                         .ok_or(AotError::UnsupportedGraph("BrTable case depth overflow"))?;
-                    let target = ctrl_stack
-                        .get_mut(pos)
-                        .ok_or(AotError::UnsupportedGraph("BrTable case target missing"))?;
-                    match target.kind {
-                        A64CtrlKind::Loop {
-                            body_start_offset, ..
-                        } => {
-                            entries.push(A64BrTableEntry::Resolved(body_start_offset));
+                    if a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 1) {
+                        entries.push(A64BrTableEntry::Pending);
+                        if wb_trampolines.len() <= 32 {
+                            if let Some((_, _, ent_list)) =
+                                wb_trampolines.iter_mut().find(|(p, _, _)| *p == pos)
+                            {
+                                ent_list.push(ent_idx);
+                            } else {
+                                wb_trampolines.push((pos, None, vec![ent_idx]));
+                            }
+                        } else {
+                            wb_trampolines.push((pos, None, vec![ent_idx]));
                         }
-                        A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
-                            entries.push(A64BrTableEntry::Pending);
-                            target.table_patches.push((bt_idx, ent_idx));
+                    } else {
+                        let target = ctrl_stack
+                            .get_mut(pos)
+                            .ok_or(AotError::UnsupportedGraph("BrTable case target missing"))?;
+                        match target.kind {
+                            A64CtrlKind::Loop {
+                                body_start_offset, ..
+                            } => {
+                                entries.push(A64BrTableEntry::Resolved(body_start_offset));
+                            }
+                            A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
+                                entries.push(A64BrTableEntry::Pending);
+                                target.table_patches.push((bt_idx, ent_idx));
+                            }
                         }
                     }
                 }
                 patches
                     .br_tables
                     .push(A64PendingBrTable { adrp_pos, entries });
+
+                // Emit deduplicated write-back trampolines after the unreachable `br x17`.
+                for (pos, opt_def_patch, ent_indices) in wb_trampolines {
+                    let tramp_pos = body.pos();
+                    if let Some(dp) = opt_def_patch {
+                        body.patch_b_cond(dp, tramp_pos)?;
+                    }
+                    if let Some(bt) = patches.br_tables.get_mut(bt_idx) {
+                        for ent_idx in ent_indices {
+                            if let Some(slot) = bt.entries.get_mut(ent_idx) {
+                                *slot = A64BrTableEntry::Resolved(tramp_pos);
+                            }
+                        }
+                    }
+                    emit_a64_loop_cache_writebacks(
+                        &mut body,
+                        &ctrl_stack,
+                        &scratch.dirty_loop_indices,
+                        pos + 1,
+                    );
+                    let target = ctrl_stack.get_mut(pos).ok_or(AotError::UnsupportedGraph(
+                        "BrTable trampoline target missing",
+                    ))?;
+                    match target.kind {
+                        A64CtrlKind::Loop {
+                            body_start_offset, ..
+                        } => {
+                            let bp = body.b_placeholder();
+                            body.patch_b(bp, body_start_offset)?;
+                        }
+                        A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
+                            let bp = body.b_placeholder();
+                            target.end_patches.push((bp, false));
+                        }
+                    }
+                }
             }
             Opcode::ConstDataLen => {
                 if uc > 0 {
@@ -14912,7 +16954,9 @@ fn sc_emit_unit_aarch64(
                         &mut body,
                         program.capability_mask,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         Some(dst_slot as usize),
+                        patches,
                     )?;
                 }
                 alloc.expire_at(idx, scratch);
@@ -14947,7 +16991,9 @@ fn sc_emit_unit_aarch64(
                         &mut body,
                         program.capability_mask,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         Some(src_slot as usize),
+                        patches,
                     )?;
                 }
                 alloc.expire_at(idx, scratch);
@@ -14969,8 +17015,10 @@ fn sc_emit_unit_aarch64(
                     emit_a64_sys_close_body(
                         &mut body,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         flags.has_chan_bind_eventfd,
                         &tables.chans,
+                        patches,
                     )?;
                 }
                 alloc.expire_at(idx, scratch);
@@ -15047,7 +17095,13 @@ fn sc_emit_unit_aarch64(
                 continue;
             }
             Opcode::SysExit => {
-                emit_a64_sys_exit_clamped(&mut body, home_a, spill_base_slot);
+                emit_a64_sys_exit_clamped(
+                    &mut body,
+                    home_a,
+                    spill_base_slot,
+                    flags.has_epoll_create,
+                    patches,
+                );
                 alloc.expire_at(idx, scratch);
                 continue;
             }
@@ -15211,6 +17265,7 @@ fn sc_emit_unit_aarch64(
                     &mut body,
                     frame.opcode == Opcode::SysSendTo,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     buf_slot as usize,
                     fd_home,
                     buf_off_home,
@@ -15219,6 +17274,7 @@ fn sc_emit_unit_aarch64(
                     addr_off_home,
                     addr_len_home,
                     spill_base_slot,
+                    patches,
                 )?;
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
@@ -15229,7 +17285,7 @@ fn sc_emit_unit_aarch64(
                 continue;
             }
             Opcode::SysEpollCreate => {
-                emit_a64_sys_epoll_create(&mut body, home_a, spill_base_slot)?;
+                emit_a64_sys_epoll_create(&mut body, home_a, spill_base_slot, patches)?;
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
                     let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
@@ -15265,7 +17321,12 @@ fn sc_emit_unit_aarch64(
                         .stub_patches
                         .push((bl_pos, A64StubKind::SysEpollCtl, false));
                 } else {
-                    emit_a64_sys_epoll_ctl_body(&mut body, flags.needs_vfd_table)?;
+                    emit_a64_sys_epoll_ctl_body(
+                        &mut body,
+                        flags.needs_vfd_table,
+                        flags.has_epoll_create,
+                        patches,
+                    )?;
                 }
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
@@ -15288,12 +17349,14 @@ fn sc_emit_unit_aarch64(
                 emit_a64_sys_epoll_wait(
                     &mut body,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     out_slot as usize,
                     epfd_home,
                     home_b,
                     max_events_home,
                     timeout_ms_home,
                     spill_base_slot,
+                    patches,
                 )?;
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
@@ -15703,6 +17766,13 @@ fn sc_emit_unit_aarch64(
         if map_x28 {
             emit_a64_map_x28(asm, flags.needs_path_scratch, flags.needs_vfd_table);
             asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
+            if !asm.is_macos
+                && unit_nodes
+                    .iter()
+                    .any(|n| n.opcode == Opcode::SysClockGettime)
+            {
+                emit_a64_resolve_vdso_clock_gettime(asm)?;
+            }
             if has_any_region {
                 emit_a64_region_startup(asm, regions)?;
             }
@@ -17509,6 +19579,7 @@ fn emit_sc_columnar_func_aarch64(
 // =========================================================================
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single-pass AArch64 structured/function/bridged ELF64 compiler with PF_R rodata"
 )]
@@ -17520,6 +19591,9 @@ fn compile_aarch64_structured(
     export_meta: Option<&ExportMetadata>,
     target: AotTarget,
     dylib_id: Option<&str>,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     let is_macos = target.is_macho();
     let shared_lib = export_meta.is_some();
@@ -17766,6 +19840,27 @@ fn compile_aarch64_structured(
         func_proof_windows,
     };
 
+    let mut sha256_plans: Vec<Option<Sha256CompressPlan>> = vec![None; func_count];
+    let mut has_any_sha256 = false;
+    if flags.func_mode {
+        for &(func_id, fn_start, fn_end, is_columnar_kernel) in &scan.func_spans {
+            if is_columnar_kernel {
+                continue;
+            }
+            if let (Some(sig), Some(unit_slice)) = (
+                func_sigs.get(func_id).copied().flatten(),
+                program.nodes.get(fn_start..=fn_end),
+            ) {
+                if let Some(plan) = detect_sha256_compress_func(unit_slice, &regions, sig) {
+                    if let Some(slot) = sha256_plans.get_mut(func_id) {
+                        *slot = Some(plan);
+                        has_any_sha256 = true;
+                    }
+                }
+            }
+        }
+    }
+
     let has_any_ln_or_exp = program
         .nodes
         .iter()
@@ -17773,7 +19868,8 @@ fn compile_aarch64_structured(
     let has_rodata = !program.const_data.is_empty()
         || !tables.br_tables.is_empty()
         || !tables.call_tables.is_empty()
-        || has_any_ln_or_exp;
+        || has_any_ln_or_exp
+        || has_any_sha256;
 
     let dyn_prep = if is_macos {
         None
@@ -17820,6 +19916,7 @@ fn compile_aarch64_structured(
         shared_fini_adrp_patches: Vec::new(),
         shared_dso_hdr_adrp_patches: Vec::new(),
         br_tables: Vec::new(),
+        sha256_k_adrp_patches: Vec::new(),
     };
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
     thread_local! {
@@ -17884,6 +19981,7 @@ fn compile_aarch64_structured(
             let epilogue_off = emit_a64_shared_trap_and_epilogue(
                 &mut asm,
                 flags.needs_vfd_table,
+                flags.has_epoll_create,
                 &tables,
                 stack_total_bytes,
                 &mut patches,
@@ -17919,6 +20017,27 @@ fn compile_aarch64_structured(
             }
             emit_a64_map_x28(&mut asm, flags.needs_path_scratch, flags.needs_vfd_table);
             asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
+            let need_runtime_sha_probe =
+                has_any_sha256 && !(cpu_features.arm_sha2 && !test_force_sha256_scalar_fallback());
+            if is_macos {
+                if need_runtime_sha_probe {
+                    let feat = if test_force_sha256_scalar_fallback() {
+                        SC_CPU_FEAT_PROBED as u16
+                    } else {
+                        (SC_CPU_FEAT_PROBED | SC_CPU_FEAT_SHA256) as u16
+                    };
+                    asm.movz(X9, feat, 0);
+                    asm.str_x_uoff(X9, X28_META, SC_CPU_FEATURES_OFF as u32);
+                }
+            } else {
+                let need_vdso = program
+                    .nodes
+                    .iter()
+                    .any(|n| n.opcode == Opcode::SysClockGettime);
+                if need_vdso || need_runtime_sha_probe {
+                    emit_a64_resolve_startup_auxv(&mut asm, need_vdso, need_runtime_sha_probe)?;
+                }
+            }
 
             // 2. Map private stack (`8 * MAX_STACK_UNITS + guard_bytes`) with bottom `PROT_NONE` guard page.
             asm.mov_imm64(X1, stack_total_bytes);
@@ -17969,6 +20088,14 @@ fn compile_aarch64_structured(
                 .ok_or(AotError::UnsupportedGraph("empty function table"))?;
             let bl_entry = asm.bl_placeholder();
             patches.call_patches.push((bl_entry, entry_func_id));
+            if flags.has_epoll_create && !is_macos {
+                asm.mov_x(X19, X0); // preserve return value across IoUringFlushAll
+                let bl_fl = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_fl, A64StubKind::IoUringFlushAll, false));
+                asm.mov_x(X0, X19);
+            }
 
             if let Some(out_slot) = output_region_slot {
                 asm.ldr_x_uoff(X9, X28_META, sc_region_off(out_slot, 0) as u32);
@@ -18018,6 +20145,14 @@ fn compile_aarch64_structured(
                 if used_neon {
                     any_simd_vectorized = true;
                 }
+            } else if let Some(plan) = sha256_plans.get(func_id).copied().flatten() {
+                emit_a64_sha256_compress_func(
+                    &mut asm,
+                    unit_slice,
+                    plan,
+                    &mut patches,
+                    cpu_features.arm_sha2,
+                )?;
             } else {
                 sc_emit_unit_aarch64(
                     &mut asm,
@@ -18077,7 +20212,7 @@ fn compile_aarch64_structured(
             pthread_trampoline_off = Some(tramp_off);
         } else {
             emit_a64_worker_trampoline(&mut asm)?;
-            for patch_pos in patches.worker_trampoline_patches {
+            for &patch_pos in &patches.worker_trampoline_patches {
                 asm.patch_b_cond(patch_pos, tramp_off)?;
             }
         }
@@ -18090,6 +20225,32 @@ fn compile_aarch64_structured(
         }
     }
     let mut stub_offsets: [Option<usize>; A64_STUB_COUNT] = [None; A64_STUB_COUNT];
+    if flags.has_epoll_create && !is_macos {
+        let single_threaded = !flags.has_task_spawn_or_join && !shared_lib;
+        let io_uring_offs =
+            crate::aot_io_uring::emit_aarch64_io_uring_bundle(&mut asm.code, single_threaded)?;
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringCreate as usize) {
+            *s = Some(io_uring_offs.create);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringCtl as usize) {
+            *s = Some(io_uring_offs.ctl);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringWait as usize) {
+            *s = Some(io_uring_offs.wait);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringRead as usize) {
+            *s = Some(io_uring_offs.read);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringWrite as usize) {
+            *s = Some(io_uring_offs.write);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringClose as usize) {
+            *s = Some(io_uring_offs.close);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringFlushAll as usize) {
+            *s = Some(io_uring_offs.flush_all);
+        }
+    }
     let mut math_adrp_patches: Vec<usize> = Vec::new();
     let all_stubs = [
         A64StubKind::RegionNew,
@@ -18112,6 +20273,10 @@ fn compile_aarch64_structured(
         A64StubKind::ChanClose,
         A64StubKind::BulkCopyU8,
         A64StubKind::BulkEqU8,
+        A64StubKind::BulkScanU8x1,
+        A64StubKind::BulkScanU8x2,
+        A64StubKind::BulkScanU8x3,
+        A64StubKind::BulkScanU8x4,
     ];
     for kind in all_stubs {
         if !used_stubs.get(kind as usize).copied().unwrap_or(false) {
@@ -18137,7 +20302,9 @@ fn compile_aarch64_structured(
                     &mut asm,
                     program.capability_mask,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     None,
+                    &mut patches,
                 )?;
                 asm.ret();
             }
@@ -18146,7 +20313,9 @@ fn compile_aarch64_structured(
                     &mut asm,
                     program.capability_mask,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     None,
+                    &mut patches,
                 )?;
                 asm.ret();
             }
@@ -18154,8 +20323,10 @@ fn compile_aarch64_structured(
                 emit_a64_sys_close_body(
                     &mut asm,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     flags.has_chan_bind_eventfd,
                     &tables.chans,
+                    &mut patches,
                 )?;
                 asm.ret();
             }
@@ -18164,7 +20335,12 @@ fn compile_aarch64_structured(
                 asm.ret();
             }
             A64StubKind::SysEpollCtl => {
-                emit_a64_sys_epoll_ctl_body(&mut asm, flags.needs_vfd_table)?;
+                emit_a64_sys_epoll_ctl_body(
+                    &mut asm,
+                    flags.needs_vfd_table,
+                    flags.has_epoll_create,
+                    &mut patches,
+                )?;
                 asm.ret();
             }
             A64StubKind::ChanSendRegion => {
@@ -18193,6 +20369,25 @@ fn compile_aarch64_structured(
             A64StubKind::BulkEqU8 => {
                 emit_a64_bulk_eq_u8_stub(&mut asm)?;
             }
+            A64StubKind::BulkScanU8x1 => {
+                emit_a64_bulk_scan_u8_stub(&mut asm, 1)?;
+            }
+            A64StubKind::BulkScanU8x2 => {
+                emit_a64_bulk_scan_u8_stub(&mut asm, 2)?;
+            }
+            A64StubKind::BulkScanU8x3 => {
+                emit_a64_bulk_scan_u8_stub(&mut asm, 3)?;
+            }
+            A64StubKind::BulkScanU8x4 => {
+                emit_a64_bulk_scan_u8_stub(&mut asm, 4)?;
+            }
+            A64StubKind::IoUringCreate
+            | A64StubKind::IoUringCtl
+            | A64StubKind::IoUringWait
+            | A64StubKind::IoUringRead
+            | A64StubKind::IoUringWrite
+            | A64StubKind::IoUringClose
+            | A64StubKind::IoUringFlushAll => {}
         }
     }
 
@@ -18315,6 +20510,14 @@ fn compile_aarch64_structured(
             }
         }
 
+        // 7d2. Optional 16-byte-aligned 256-byte `SHA256_K` constant table.
+        if !patches.sha256_k_adrp_patches.is_empty() {
+            let k_rel = append_sha256_k_table(&mut rodata);
+            for adrp_pos in patches.sha256_k_adrp_patches {
+                const_relocs.push((adrp_pos, k_rel as u64));
+            }
+        }
+
         // 7e. Optional 128-byte Darwin-to-portable errno translation table.
         if let Some(adrp_pos) = errno_adrp {
             let err_off = rodata.len() as u64;
@@ -18359,6 +20562,9 @@ fn compile_aarch64_structured(
             verify_ns,
             codegen_ns,
             total_compile_ns: verify_ns.saturating_add(codegen_ns),
+            rl_sha256,
+            target_cpu,
+            cpu_features,
         };
         return Ok((macho, report));
     }
@@ -18533,6 +20739,20 @@ fn compile_aarch64_structured(
                 }
             }
 
+            // 7d2. Optional 16-byte-aligned 256-byte `SHA256_K` constant table.
+            if !patches.sha256_k_adrp_patches.is_empty() {
+                let k_rel = append_sha256_k_table(&mut rodata);
+                let k_vaddr = rodata_vaddr.saturating_add(k_rel as u64);
+                for adrp_pos in patches.sha256_k_adrp_patches {
+                    patch_adrp_add_vaddr(
+                        &mut elf,
+                        code_offset.saturating_add(adrp_pos),
+                        text_vaddr.saturating_add(adrp_pos as u64),
+                        k_vaddr,
+                    )?;
+                }
+            }
+
             if rodata.is_empty() {
                 rodata.resize(16, 0);
             }
@@ -18582,6 +20802,9 @@ fn compile_aarch64_structured(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }

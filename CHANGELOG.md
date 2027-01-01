@@ -10,6 +10,14 @@ match `SERVER_VERSION` in `mcp/src/lib.rs` and `server.json` —
 
 ### Changed
 
+- **Rul engine refresh (`e63c76b5` → `8cbb4f44`, `v1.3.4`).** Refreshed
+  vendored `vendor/rul` to the official `rul-lang/rul` `v1.3.4` release
+  (`8cbb4f446a695b0d4310beebbb5e6b20b84698a2`), picking up fused
+  `>=`/`<=`/`<` predicates (`#132`), faster `stdlib/json_tape.rul` hot
+  paths (`#146`) and zoned/unzoned conditional sums that are bit-identical
+  (`#154`). An unzoned conditional sum over more than 1,024 elements can
+  differ from `v1.3.3` where summation order matters.
+
 - **Rul engine refresh (`bd5af990` → `e63c76b5`, `v1.3.3`).** Refreshed
   vendored `vendor/rul` to official upstream `rul-lang/rul` `main`
   (`e63c76b5af0c539a3f598c9ca81a812d28ad1fe4`), picking up `#114`–`#128`
