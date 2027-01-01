@@ -185,14 +185,17 @@ amortized over every call the process ever serves.
 The bench is now a gate, not just a record: `tools/bench_gate.py`
 (runs in CI on every push, and via `tools/verify.sh --bench`) runs
 the bench binary and compares **medians** against the checked-in
-baseline `docs/bench-baseline.json` (recorded 2026-12-10, same VM
-context as the Slice-3 section: shared sandbox, ~1.5 vCPU effective).
+baseline `docs/bench-baseline.json` (first recorded 2026-12-10, same
+VM context as the Slice-3 section: shared sandbox, ~1.5 vCPU
+effective; **re-recorded 2027-01-01 on the CI runner class by issue
+#32 — see the #32 addendum at the end of this file, which supersedes
+the baseline values and the factor below**).
 
 **Thresholds.**
 - Each gated median FAILS at **> 4.0× its baseline median**
-  (`max_factor` in the baseline file). Gated rows: SEARCH,
-  EXECUTE BEFORE, EXECUTE AFTER, EXECUTE legacy era, EXECUTE
-  modern era.
+  (`max_factor` in the baseline file; **2.5× since issue #32**).
+  Gated rows: SEARCH, EXECUTE BEFORE, EXECUTE AFTER, EXECUTE
+  legacy era, EXECUTE modern era.
 - One exact, machine-independent invariant: in the same run,
   EXECUTE AFTER (fn_id/frame) median must be **strictly less** than
   EXECUTE BEFORE (JSON/by-name) median — the dispatch win is
@@ -214,6 +217,10 @@ recording VM and CI runners, and pretending otherwise would make
 the gate flaky and dishonest. If the baseline machine changes,
 re-record the baseline in one session and update the JSON with the
 new context string; never edit a single number in isolation.
+*(This paragraph states the original 2026-12-10 reasoning. Issue
+#32 removed the runner-class difference by recording the baseline
+on the CI runners themselves, which is what allowed the factor to
+tighten to 2.5× — see the #32 addendum.)*
 
 ---
 
@@ -490,3 +497,73 @@ the unchanged O(frame) guest work. Register/unregister are
 O(pool × admission) / O(pool + registry) under the registry write
 lock — mutations are rare; the write lock is what makes the
 no-half-registered guarantee hold (ADR-011).
+
+---
+
+# BENCH — Issue #32 addendum: baseline re-recorded on the current engine (2027-01-01)
+
+The 2026-12-10 baseline predated the verify-once handle
+(`Arc<VerifiedProgram>`, #14/#23/#24) and every engine refresh
+since. At `max_factor` 4.0 a gated median had to be 4× slower than
+that stale number to fail — and the execute rows had since improved
+~7–30×, so in practice a regression of ~10–30× against the current
+engine would have passed unnoticed. This addendum re-records the
+baseline and tightens the factor. The factor is only ever tightened
+here, never loosened.
+
+**Recording method (per the issue's Scope: same runner class CI
+uses).** Each new value is the **median of the bench-gate job
+medians from 3 GitHub Actions CI runs** of the v1.3.4 code, all run
+2027-01-01: runs `53133550070` and `53149906846` (PR #33 head) and
+`53150273635` (main, merge commit `2c0430a`). Run count = 3.
+
+**Machine / versions.** GitHub-hosted `ubuntu-latest` runners:
+Ubuntu 26.04.1, runner images `ubuntu-26.04` 20261214.36.1 and
+20261220.41.1 (Azure centralus / AWS us-west-2 — the hosted pool is
+not single-cloud, which is part of the measured spread) ·
+rustc 1.101.0 (CI stable) · wasmtime 51.0.1 · rul 1.3.4
+(vendor pin `8cbb4f44`).
+
+| Gated row (µs, median) | CI run 53133550070 | CI run 53149906846 | CI run 53150273635 (main) | **New baseline (median of 3)** | Old baseline 2026-12-10 |
+|---|---|---|---|---|---|
+| search_1000 | 80.5 | 47.7 | 37.1 | **47.7** | 132.4 |
+| execute_before_json | 4.4 | 3.8 | 2.9 | **3.8** | 9.3 |
+| execute_after_fn_id | 0.7 | 0.5 | 0.4 | **0.5** | 3.3 |
+| execute_legacy_era | 3.4 | 3.2 | 2.4 | **3.2** | 8.1 |
+| execute_modern_era | 4.9 | 4.4 | 3.2 | **4.4** | 10.3 |
+| guest_load (recorded only) | 588,845.6 | 536,645.3 | 465,545.9 | **536,645.3** | 2,798,881.8 |
+| guest_load_warm (recorded only) | 1,535.3 | 1,391.4 | 1,240.3 | **1,391.4** | 2,314.4 |
+
+**Spread, and why the factor is 2.5.** Same-code CI spread
+(max/min across the 3 runs): search 2.17×, execute_after_fn_id
+1.75×, execute_modern_era 1.53×, execute_before_json 1.52×,
+execute_legacy_era 1.42×. Against the median-of-3, the worst single
+run was 1.69× above it (search). A same-day local run on the old
+recording VM (shared sandbox, rustc 1.100.1) gave medians search
+85.0 / before 7.1 / after 1.1 / legacy 6.0 / modern 8.2 µs — a
+cross-machine ratio of up to ~2.2× vs the CI median-of-3 on the
+execute rows, and it passes the new gate on every row. So:
+
+- **2.0× would be flaky**: the local after_fn_id median (1.1 µs)
+  already exceeds 2.0 × 0.5, and the worst CI search run sits at
+  84% of a 2.0× limit.
+- **2.5×** clears the worst observed same-code run by ~1.48×
+  headroom (search), clears the cross-machine local run on every
+  row, and still fails any regression > 2.5× against the current
+  engine — a ~4–12× tighter tripwire on the execute rows than the
+  stale 4.0×-of-2026-12-10 gate it replaces.
+- The interpreter-class regression this gate was built to catch
+  (~11×, Slice 3) still fails by a wide margin.
+
+**Gate sensitivity check (planted slowdown).** With a temporary
+baseline whose `execute_after_fn_id` median is lowered to 0.42 µs
+— arithmetically identical to that row regressing to 2.62× the new
+baseline, just above the 2.5 factor — `tools/bench_gate.py
+--baseline <temp>` FAILs on exactly that row; with the checked-in
+baseline it PASSes. (The temp baseline is a probe artifact, not
+committed.)
+
+**Big O note.** No runtime code changes in this issue: SEARCH stays
+O(registry), EXECUTE O(frame) + program cost, guest load a one-time
+O(module size) compile. Only the gate's reference numbers, its
+factor, and this record changed.

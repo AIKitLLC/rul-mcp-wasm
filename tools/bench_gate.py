@@ -7,11 +7,16 @@ Gate rules (see docs/BENCH.md for the reasoning):
     runners are heavy-tailed (multi-ms scheduling spikes) and would
     make the gate flaky; medians are stable across runs.
   * A gated median FAILS when it exceeds baseline_median * max_factor
-    (checked into the baseline file; currently 4.0). The factor is
-    deliberately wide: absolute times differ between the recording VM
-    and CI runners, so this gate exists to catch LARGE regressions
-    (e.g. an accidental fall back to an interpreter-class execute
-    path, ~11x at the median) — not to police small constant drift.
+    (checked into the baseline file; currently 2.5, tightened from
+    4.0 by issue #32 on 2027-01-01 when the baseline was re-recorded
+    on the CI runner class itself). The factor is deliberately wide:
+    absolute times differ between machines, so this gate exists to
+    catch LARGE regressions (e.g. an accidental fall back to an
+    interpreter-class execute path, ~11x at the median) — not to
+    police small constant drift. The 2.5 value is set from measured
+    spread, not taste: across the 3 recording runs the worst
+    same-code max/min was 2.17x (search_1000); see docs/BENCH.md,
+    issue #32 addendum.
   * One machine-independent invariant is gated exactly:
     execute-after (fn_id/frame) median < execute-before (JSON) median
     in the same run.

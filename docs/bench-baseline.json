@@ -1,20 +1,20 @@
 {
- "comment": "Bench gate baseline for tools/bench_gate.py. Medians measured 2026-12-10 in one session on the shared sandbox VM (AMD EPYC 9D25, ~1.5 vCPU effective, rustc 1.100.1, wasmtime 51). Medians are the gated statistic (means are heavy-tailed under shared-runner noise). Guest load is recorded but NOT gated: it is a one-time O(module) Cranelift compile whose absolute time is dominated by runner class, not by code changes. See docs/BENCH.md, gate section. guest_load_warm_median added 2026-12-10 (issue #7): recorded-only in the JSON; the enforceable warm gate (<100 ms absolute + warm < cold same-run) lives in tools/bench_gate.py.",
- "context": "shared sandbox VM, AMD EPYC 9D25, ~1.5 vCPU effective, rustc 1.100.1, wasmtime 51.0.1",
+ "comment": "Bench gate baseline for tools/bench_gate.py. Re-recorded 2027-01-01 (issue #32) on the current engine (rul 1.3.4, vendor 8cbb4f44, wasmtime 51.0.1): each value is the MEDIAN of the bench-gate job medians from 3 GitHub Actions CI runs of the v1.3.4 code (runs 53133550070, 53149906846, 53150273635; GitHub-hosted ubuntu-26.04 runners, rustc 1.101.0) \u2014 the same runner class the gate runs on. Observed CI spread across those 3 runs (max/min): search_1000 2.17x, execute_after_fn_id 1.75x, execute_before_json 1.52x, execute_modern_era 1.53x, execute_legacy_era 1.42x. max_factor was therefore tightened from 4.0 to 2.5 (never loosened): 2.5x sits above the worst observed same-code spread (search max was 1.69x above the median-of-3) and above the local shared-VM / CI cross-machine ratio observed the same day (~2.2x on execute_after_fn_id), while catching any regression larger than 2.5x against the current engine \u2014 the old baseline (2026-12-10, pre-verify-once engine) at 4.0x would have let a ~10-30x regression on the execute rows pass. Medians are the gated statistic (means are heavy-tailed under shared-runner noise). Guest load is recorded but NOT gated: it is a one-time O(module) Cranelift compile whose absolute time is dominated by runner class, not by code changes. See docs/BENCH.md, issue #32 addendum. guest_load_warm is additionally held to the issue #7 absolute gate (<100 ms + warm < cold same-run) inside tools/bench_gate.py.",
+ "context": "GitHub-hosted CI runners (ubuntu-26.04 images 20261214.36.1 / 20261220.41.1), rustc 1.101.0, wasmtime 51.0.1, rul 1.3.4 (vendor 8cbb4f44); median of 3 CI bench-gate runs, 2027-01-01",
  "invariants": [
   "execute_after_fn_id median must be strictly less than execute_before_json median in the same run (the fn_id/frame dispatch win is structural and machine-independent)"
  ],
- "max_factor": 4.0,
+ "max_factor": 2.5,
  "medians_us": {
-  "execute_after_fn_id": 3.3,
-  "execute_before_json": 9.3,
-  "execute_legacy_era": 8.1,
-  "execute_modern_era": 10.3,
-  "search_1000": 132.4
+  "execute_after_fn_id": 0.5,
+  "execute_before_json": 3.8,
+  "execute_legacy_era": 3.2,
+  "execute_modern_era": 4.4,
+  "search_1000": 47.7
  },
- "recorded": "2026-12-10",
+ "recorded": "2027-01-01",
  "recorded_only_us": {
-  "guest_load_median": 2798881.8,
-  "guest_load_warm_median": 2314.4
+  "guest_load_median": 536645.3,
+  "guest_load_warm_median": 1391.4
  }
 }
