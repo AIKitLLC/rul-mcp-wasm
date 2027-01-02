@@ -190,3 +190,7 @@ cargo run --release -p rul-mcp-wasm --bin bench
 - Registration over MCP is opt-in (`--enable-register`, ADR-004);
   registry persistence is likewise opt-in (`--registry-file`,
   ADR-005) and off by default.
+
+## More from AI Kit
+
+- [Game & Product Design Skills](https://aikitllc.github.io/game-product-design-skills/) — searchable game design, economy, UX and polish catalogs your AI coding agent can query before it builds. Install: `npx skills add AIKitLLC/game-product-design-skills`.
